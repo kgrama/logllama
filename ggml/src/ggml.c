@@ -651,6 +651,12 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = sizeof(int16_t),
         .is_quantized             = false,
     },
+    [GGML_TYPE_PTLF16] = {
+        .type_name                = "ptlf16",
+        .blck_size                = 1,
+        .type_size                = sizeof(uint16_t),
+        .is_quantized             = false,
+    },
     [GGML_TYPE_I32] = {
         .type_name                = "i32",
         .blck_size                = 1,

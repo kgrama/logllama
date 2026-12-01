@@ -153,3 +153,13 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# Rocq / Coq build artifacts
+*.vo
+*.vok
+*.vos
+*.glob
+.*.aux
+.lia.cache
+.nia.cache
+.nra.cache
