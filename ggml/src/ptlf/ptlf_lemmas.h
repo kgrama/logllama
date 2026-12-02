@@ -50,7 +50,7 @@ static inline int64_t p16_div_rnd(int64_t num, int64_t den) {
     return q;
 }
 static inline uint16_t zt_pack_pos(int neg, int32_t q, ptlf_zt_t u, int64_t D) {
-    for (int i = 0; i < 2; ++i) { if (D * PTLF_TR_FP <= zt_fp(u)) { u = zt_dn(u); q += 1; } else break; }
+    for (int i = 0; i < 32; ++i) { if (D * PTLF_TR_FP <= zt_fp(u)) { u = zt_dn(u); q += 1; } else break; }
     for (int i = 0; i < 12; ++i) { if (zt_fp(u) < D * PTLF_FP_ONE) { u = zt_up(u); q -= 1; } else break; }
     ptlf_zt_t w = zt_scale(PTLF_RUNGS16 / 2, zt_mul((ptlf_zt_t){1, 0, -1}, zt_sub(u, (ptlf_zt_t){0, 0, D})));
     int64_t k_raw = p16_div_rnd(zt_fp(w), D * PTLF_FP_ONE);
@@ -96,40 +96,42 @@ static inline uint16_t p16_add(uint16_t c1, uint16_t c2) {
     return (r2 <= r1) ? p16_combine_ge(n1, r1, same, r2) : p16_combine_ge(n2, r2, same, r1);
 }
 static inline uint16_t p16_sub(uint16_t c1, uint16_t c2) { return p16_add(c1, p16_neg(c2)); }
-static inline uint16_t p16_sum32(const uint16_t * v) {
+static inline uint16_t p16_sum_n(const uint16_t * v, size_t n) {
     uint16_t r_max = 0;
-    for (int i = 0; i < 32; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         uint16_t r = (uint16_t)(v[i] & PTLF_CODE_MAX16);
         if (r > r_max) r_max = r;
     }
     if (r_max == 0) return 0;
-    static const int64_t trib_t[28] = {
+    static const int64_t trib_t[39] = {
         0, 0, 1, 1, 2, 4, 7, 13, 24, 44, 81, 149,
         274, 504, 927, 1705, 3136, 5768, 10609, 19513, 35890, 66012,
-        121415, 223317, 410744, 755476, 1389537, 2555757
+        121415, 223317, 410744, 755476, 1389537, 2555757, 4700770, 8646064,
+        15902591, 29249425, 53798080, 98950096, 181997601, 334745777,
+        615693474, 1132436852, 2082876103
     };
     int32_t e_max = (int32_t)r_max - PTLF_BIAS16;
     int32_t q_max = p16_q(e_max);
     int64_t sum = 0;
-    for (int i = 0; i < 32; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         uint16_t c = v[i], r = (uint16_t)(c & PTLF_CODE_MAX16);
         if (r == 0) continue;
         int32_t e = (int32_t)r - PTLF_BIAS16, q = p16_q(e), d = q_max - q;
-        if (d >= PTLF_ADD_CUTOFF) continue;
+        if (d > 22) continue;
         int32_t k = e - q * PTLF_RUNGS16;
-        int64_t tm0 = trib_t[18 - d], tm1 = trib_t[19 - d];
+        int64_t tm0 = trib_t[24 - d], tm1 = trib_t[25 - d];
         int64_t val = (int64_t)PTLF_RUNGS16 * tm0 + (int64_t)k * (tm1 - tm0);
         sum += (c & PTLF_SIGN16) ? -val : val;
     }
     if (sum == 0) return 0;
     int neg = sum < 0;
     int64_t s = neg ? -sum : sum;
-    int m = 18; int32_t q_out = q_max;
-    while (m < 26 && s >= (int64_t)PTLF_RUNGS16 * trib_t[m + 1]) { ++m; ++q_out; }
+    int m = 24; int32_t q_out = q_max;
+    while (m < 37 && s >= (int64_t)PTLF_RUNGS16 * trib_t[m + 1]) { ++m; ++q_out; }
     while (m > 2  && s <  (int64_t)PTLF_RUNGS16 * trib_t[m])     { --m; --q_out; }
     if (s < (int64_t)PTLF_RUNGS16 * trib_t[2]) {
         uint16_t acc = 0;
-        for (int i = 0; i < 32; ++i) acc = p16_add(acc, v[i]);
+        for (size_t i = 0; i < n; ++i) acc = p16_add(acc, v[i]);
         return acc;
     }
     int64_t tm = trib_t[m], step = trib_t[m + 1] - tm;
@@ -139,6 +141,7 @@ static inline uint16_t p16_sum32(const uint16_t * v) {
     uint16_t r_out = (uint16_t)(r_raw < 1 ? 1 : (r_raw > PTLF_CODE_MAX16 ? PTLF_CODE_MAX16 : r_raw));
     return neg ? (uint16_t)(PTLF_SIGN16 | r_out) : r_out;
 }
+static inline uint16_t p16_sum32(const uint16_t * v) { return p16_sum_n(v, 32); }
 static inline uint16_t p16_mul(uint16_t c1, uint16_t c2) {
     uint16_t r1 = p16_code_r(c1), r2 = p16_code_r(c2);
     if (r1 == 0 || r2 == 0) return 0;
@@ -247,8 +250,9 @@ static inline uint16_t p16_parseval_block_dot(const uint16_t * w, const uint16_t
     uint16_t acc = 0; size_t off = 0;
     for (int k = 5; k >= 0; --k) {
         if ((n >> k) & 1) {
-            size_t len = (size_t)1 << k; uint16_t d = 0;
-            for (size_t i = 0; i < len; ++i) d = p16_add(d, p16_mul(w[off + i], a[off + i]));
+            size_t len = (size_t)1 << k; uint16_t prods[32];
+            for (size_t i = 0; i < len; ++i) prods[i] = p16_mul(w[off + i], a[off + i]);
+            uint16_t d = p16_sum_n(prods, len);
             acc = p16_add(acc, p16_mul(had_trib_corr_c(k), d));
             off += len;
         }

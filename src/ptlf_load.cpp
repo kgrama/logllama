@@ -12,6 +12,19 @@
 #include <mutex>
 #include <unordered_map>
 
+static inline const uint16_t * ptlf_load_1d_p16(const struct ggml_tensor * t) {
+    if (!t || !t->data) return nullptr;
+    if (t->type == GGML_TYPE_PTLF16) return (const uint16_t *) t->data;
+    if (t->type == GGML_TYPE_F32) {
+        const size_t n = (size_t) ggml_nelements(t);
+        const float * src = (const float *) t->data;
+        uint16_t * dst = (uint16_t *) malloc(n * sizeof(uint16_t));
+        for (size_t i = 0; i < n; ++i) dst[i] = ptlf_encode_f64((double) src[i]);
+        return dst;
+    }
+    return nullptr;
+}
+
 static inline void ptlf_pack_ggml_2d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_quant_tensor_t * out) {
     if (!t || !t->data) return;
     ptlf_pack_tensor_from_ptlf16_gamma(B_user, 2, name, (const uint16_t *) t->data, gamma, (size_t) t->ne[1], (size_t) t->ne[0], out);
@@ -51,12 +64,13 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
             pm->n_head     = (int) model.hparams.n_head();
             pm->n_head_kv  = (int) model.hparams.n_head_kv();
             pm->head_dim   = pm->n_embd / pm->n_head;
+            pm->rope_type  = (int) model.hparams.rope_type;
             pm->n_vocab    = (int) model.vocab.n_tokens();
             pm->freq_base  = model.hparams.rope_freq_base_train;
-            pm->eps_p16    = 1;
+            pm->eps_p16    = ptlf_encode_f64((double) model.hparams.f_norm_rms_eps);
             pm->attn_scale = p16_inv_sqrt_dim(pm->head_dim);
-            pm->tok_embd    = (const uint16_t *) model.tok_embd->data;
-            pm->output_norm = model.output_norm ? (const uint16_t *) model.output_norm->data : nullptr;
+            pm->tok_embd    = ptlf_load_1d_p16(model.tok_embd);
+            pm->output_norm = ptlf_load_1d_p16(model.output_norm);
             const ggml_tensor * out_t = model.output ? model.output : model.tok_embd;
             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
             pm->layers = (ptlf_packed_layer_t *) calloc((size_t) pm->n_layer, sizeof(ptlf_packed_layer_t));
@@ -68,11 +82,11 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
                 dst_l.head_dim   = pm->head_dim;
                 dst_l.attn_scale = pm->attn_scale;
                 dst_l.kv_heads   = (ptlf_radix_m7_head_t *) calloc((size_t) pm->n_head_kv, sizeof(ptlf_radix_m7_head_t));
-                dst_l.attn_norm  = src_l.attn_norm ? (const uint16_t *) src_l.attn_norm->data : nullptr;
-                dst_l.ffn_norm   = src_l.ffn_norm  ? (const uint16_t *) src_l.ffn_norm->data  : nullptr;
-                dst_l.bq = src_l.wq_b ? (const uint16_t *) src_l.wq_b->data : nullptr;
-                dst_l.bk = src_l.wk_b ? (const uint16_t *) src_l.wk_b->data : nullptr;
-                dst_l.bv = src_l.wv_b ? (const uint16_t *) src_l.wv_b->data : nullptr;
+                dst_l.attn_norm  = ptlf_load_1d_p16(src_l.attn_norm);
+                dst_l.ffn_norm   = ptlf_load_1d_p16(src_l.ffn_norm);
+                dst_l.bq = ptlf_load_1d_p16(src_l.wq_b);
+                dst_l.bk = ptlf_load_1d_p16(src_l.wk_b);
+                dst_l.bv = ptlf_load_1d_p16(src_l.wv_b);
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", src_l.wv, dst_l.attn_norm, &dst_l.wv);

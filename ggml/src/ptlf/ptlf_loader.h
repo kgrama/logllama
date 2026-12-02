@@ -59,6 +59,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     out->row_scales = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
     out->blocks     = (ptlf_m32_block_t *) calloc((n_rows && nb) ? n_rows * nb : 1, sizeof(ptlf_m32_block_t));
     out->corr_rots  = (uint16_t *) calloc(n_rows ? n_rows * 32 : 32, sizeof(uint16_t));
+    out->sum_rots   = (uint16_t *) calloc(n_rows ? n_rows * 32 : 32, sizeof(uint16_t));
 
 #ifdef _OPENMP
 #pragma omp parallel if(n_rows >= 32)
@@ -83,6 +84,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
         for (size_t c = 0; c < n_cols; ++c) r2[c] = p16_div(r1[c], s_r);
 
         ptlf_m32_block_t * row_blks = out->blocks + r * nb;
+        uint16_t * sum_dst = out->sum_rots + r * 32;
         for (size_t b = 0; b < nb; ++b) {
             size_t off = b * 32;
             size_t len = (n_cols - off) < 32 ? (n_cols - off) : 32;
@@ -95,6 +97,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
                 row_blks[b].qs[i] = m32_quant_elem(B, row_blks[b].scale, rot[i]);
                 uint16_t rhat = m32_dequant_elem(B, row_blks[b].scale, row_blks[b].qs[i]);
                 res_all[b * 32 + i] = p16_sub(rot[i], rhat);
+                if (len == 32) sum_dst[i] = p16_add(sum_dst[i], rhat);
             }
         }
 
