@@ -54,11 +54,10 @@ static inline std::mutex & ptlf_model_registry_mutex() {
     return mtx;
 }
 
-ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_params & params) {
+void * ptlf_get_or_init_packed_model(const llama_model & model) {
     if (model.tok_embd == nullptr || model.tok_embd->type != GGML_TYPE_PTLF16) {
         return nullptr;
     }
-
     ptlf_packed_model_t * pm = nullptr;
     {
         std::lock_guard<std::mutex> lock(ptlf_model_registry_mutex());
@@ -123,6 +122,14 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
         } else {
             pm = it->second;
         }
+    }
+    return pm;
+}
+
+ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_params & params) {
+    ptlf_packed_model_t * pm = (ptlf_packed_model_t *) ptlf_get_or_init_packed_model(model);
+    if (!pm) {
+        return nullptr;
     }
 
     auto llm = std::make_unique<llm_graph_context>(params);

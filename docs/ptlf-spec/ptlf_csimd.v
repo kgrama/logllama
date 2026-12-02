@@ -457,6 +457,7 @@ Definition ptlf_simd_h_lines : list string :=
     "static inline void ptlf_p16_gemv(";
     "        uint16_t * dst, const uint16_t * W, const uint16_t * x,";
     "        size_t n_rows, size_t n_cols, size_t r0, size_t r1) {";
+    "    (void) n_rows;";
     "    for (size_t r = r0; r < r1; ++r) {";
     "        dst[r] = ptlf_p16_dot_vec(W + r * n_cols, x, n_cols);";
     "    }";

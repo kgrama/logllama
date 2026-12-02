@@ -7,3 +7,4 @@ struct llama_model;
 struct llm_graph_params;
 
 ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_params & params);
+void * ptlf_get_or_init_packed_model(const llama_model & model);

@@ -789,7 +789,7 @@ Definition ptlf_graph_h_lines : list string :=
     "static inline struct ggml_tensor * ptlf_graph_bias_add(struct ggml_context * ctx, struct ggml_tensor * x, const uint16_t * bias) {";
     "    ptlf_graph_check(x);";
     "    if (!bias) return x;";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_bias_add_op, GGML_N_TASKS_MAX, (void *) bias);";
+    "    return ggml_map_custom1(ctx, x, ptlf_graph_bias_add_op, GGML_N_TASKS_MAX, (void *)(intptr_t) bias);";
     "}";
     "";
     "/* Graph Op 6: RoPE per-token per-head using vk_rope */";
@@ -850,7 +850,7 @@ Definition ptlf_graph_h_lines : list string :=
     "";
     "static inline struct ggml_tensor * ptlf_graph_rope_pos(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * t_pos, const ptlf_rope_args_t * args) {";
     "    ptlf_graph_check(x);";
-    "    return ggml_map_custom2(ctx, x, t_pos, ptlf_graph_rope_pos_op, GGML_N_TASKS_MAX, (void *) args);";
+    "    return ggml_map_custom2(ctx, x, t_pos, ptlf_graph_rope_pos_op, GGML_N_TASKS_MAX, (void *)(intptr_t) args);";
     "}";
     "";
     "/* Graph Op 7: Radix prefix KV cache push (parallel over KV heads) */";
