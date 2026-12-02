@@ -25,6 +25,16 @@ static inline const uint16_t * ptlf_load_1d_p16(const struct ggml_tensor * t) {
     return nullptr;
 }
 
+static inline ptlf_native_tensor_t ptlf_wrap_native_2d(const struct ggml_tensor * t) {
+    ptlf_native_tensor_t out = { nullptr, 0, 0 };
+    if (t) {
+        out.data   = (const uint16_t *) t->data;
+        out.n_rows = (size_t) t->ne[1];
+        out.n_cols = (size_t) t->ne[0];
+    }
+    return out;
+}
+
 static inline void ptlf_pack_ggml_2d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_quant_tensor_t * out) {
     if (!t || !t->data) return;
     ptlf_pack_tensor_from_ptlf16_gamma(B_user, 2, name, (const uint16_t *) t->data, gamma, (size_t) t->ne[1], (size_t) t->ne[0], out);
@@ -54,10 +64,10 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
         std::lock_guard<std::mutex> lock(ptlf_model_registry_mutex());
         auto & reg = ptlf_model_registry();
         auto it = reg.find(&model);
-        if (it == reg.end()) {
+        if (it == reg.end() || it->second->tok_embd == nullptr) {
             pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
             const char * bpw_env = std::getenv("PTLF_BPW");
-            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 7;
+            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 0;
             pm->n_layer    = (int) model.hparams.n_layer();
             pm->n_embd     = (int) model.hparams.n_embd;
             pm->n_ff       = (int) model.hparams.n_ff();
@@ -72,7 +82,10 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
             pm->tok_embd    = ptlf_load_1d_p16(model.tok_embd);
             pm->output_norm = ptlf_load_1d_p16(model.output_norm);
             const ggml_tensor * out_t = model.output ? model.output : model.tok_embd;
-            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
+            pm->output_w_raw = ptlf_wrap_native_2d(out_t);
+            if (pm->bpw_user > 0) {
+                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
+            }
             pm->layers = (ptlf_packed_layer_t *) calloc((size_t) pm->n_layer, sizeof(ptlf_packed_layer_t));
             for (int l = 0; l < pm->n_layer; ++l) {
                 const auto & src_l = model.layers[l];
@@ -81,19 +94,30 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
                 dst_l.n_head_kv  = pm->n_head_kv;
                 dst_l.head_dim   = pm->head_dim;
                 dst_l.attn_scale = pm->attn_scale;
-                dst_l.kv_heads   = (ptlf_radix_m7_head_t *) calloc((size_t) pm->n_head_kv, sizeof(ptlf_radix_m7_head_t));
                 dst_l.attn_norm  = ptlf_load_1d_p16(src_l.attn_norm);
                 dst_l.ffn_norm   = ptlf_load_1d_p16(src_l.ffn_norm);
                 dst_l.bq = ptlf_load_1d_p16(src_l.wq_b);
                 dst_l.bk = ptlf_load_1d_p16(src_l.wk_b);
                 dst_l.bv = ptlf_load_1d_p16(src_l.wv_b);
-                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
-                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
-                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", src_l.wv, dst_l.attn_norm, &dst_l.wv);
-                ptlf_pack_ggml_2d(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
-                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
-                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
-                ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                dst_l.wq_raw     = ptlf_wrap_native_2d(src_l.wq);
+                dst_l.wk_raw     = ptlf_wrap_native_2d(src_l.wk);
+                dst_l.wv_raw     = ptlf_wrap_native_2d(src_l.wv);
+                dst_l.wo_raw     = ptlf_wrap_native_2d(src_l.wo);
+                dst_l.w_gate_raw = ptlf_wrap_native_2d(src_l.ffn_gate);
+                dst_l.w_up_raw   = ptlf_wrap_native_2d(src_l.ffn_up);
+                dst_l.w_down_raw = ptlf_wrap_native_2d(src_l.ffn_down);
+                if (pm->bpw_user > 0) {
+                    dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) pm->n_head_kv, sizeof(ptlf_radix_m7_head_t));
+                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
+                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
+                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", src_l.wv, dst_l.attn_norm, &dst_l.wv);
+                    ptlf_pack_ggml_2d(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
+                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
+                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
+                    ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                } else {
+                    dst_l.kv_heads_p16 = (ptlf_radix_p16_head_t *) calloc((size_t) pm->n_head_kv, sizeof(ptlf_radix_p16_head_t));
+                }
             }
             reg[&model] = pm;
         } else {
@@ -108,7 +132,9 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
     inp_tok->tokens = t_tokens;
     llm->res->add_input(std::move(inp_tok));
     ggml_tensor * t_pos = llm->build_inp_pos();
-    llm->res->t_logits = ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs);
+    llm->res->t_logits = (pm->bpw_user > 0)
+        ? ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs)
+        : ptlf_llama_build_native_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs);
     llm->build_logits();
     llm->res->set_outputs(params);
     return llm->res->get_gf();

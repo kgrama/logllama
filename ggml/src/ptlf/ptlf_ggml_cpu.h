@@ -7,6 +7,7 @@
 #include "../ggml-cpu/common.h"
 
 #include "ptlf.h"
+#include "ptlf_simd.h"
 
 typedef void (*ptlf_unary_fn)(uint16_t * dst, const uint16_t * src, size_t n);
 
@@ -18,8 +19,8 @@ static inline ptlf_unary_fn ptlf_ggml_cpu_unary_fn(const ggml_tensor * dst) {
         return NULL;
     }
     switch (ggml_get_unary_op(dst)) {
-        case GGML_UNARY_OP_NEG:  return ptlf_neg;
-        case GGML_UNARY_OP_RELU: return ptlf_relu;
+        case GGML_UNARY_OP_NEG:  return ptlf_p16_neg_vec;
+        case GGML_UNARY_OP_RELU: return ptlf_p16_relu_vec;
         default:                 return NULL;
     }
 }

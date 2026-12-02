@@ -16,6 +16,7 @@ for f in ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats ptlf_quant ptlf_ops ptlf_k
     rocq compile -Q . PTLF "$f.v"
 done
 rocq compile -Q . PTLF ptlf_clemmas.v > emit.out
+rocq compile -Q . PTLF ptlf_csimd.v >> emit.out
 rocq compile -Q . PTLF ptlf_cgraph.v >> emit.out
 
 mkdir -p "$out_dir"

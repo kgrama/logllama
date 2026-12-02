@@ -89,15 +89,14 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
             size_t off = b * 32;
             size_t len = (n_cols - off) < 32 ? (n_cols - off) : 32;
             uint16_t rot[32];
-            memcpy(rot, r2 + off, len * sizeof(uint16_t));
-            p16_block_rot(rot, len);
-            row_blks[b].len = (uint8_t) len;
-            row_blks[b].scale = p16_max_r_vec(rot, len);
-            for (size_t i = 0; i < len; ++i) {
+            p16_pad_rot32(rot, r2 + off, len);
+            row_blks[b].len = 32;
+            row_blks[b].scale = p16_max_r_vec(rot, 32);
+            for (size_t i = 0; i < 32; ++i) {
                 row_blks[b].qs[i] = m32_quant_elem(B, row_blks[b].scale, rot[i]);
                 uint16_t rhat = m32_dequant_elem(B, row_blks[b].scale, row_blks[b].qs[i]);
                 res_all[b * 32 + i] = p16_sub(rot[i], rhat);
-                if (len == 32) sum_dst[i] = p16_add(sum_dst[i], rhat);
+                sum_dst[i] = p16_add(sum_dst[i], rhat);
             }
         }
 
