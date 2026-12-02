@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
+#include "ptlf_load.h"
+
+#include "llama-model.h"
+#include "llama-graph.h"
+#include "../ggml/src/ptlf/ptlf_graph.h"
+#include "../ggml/src/ptlf/ptlf_loader.h"
+
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+static inline const uint16_t * ptlf_load_1d_p16(const struct ggml_tensor * t) {
+    if (!t || !t->data) return nullptr;
+    if (t->type == GGML_TYPE_PTLF16) return (const uint16_t *) t->data;
+    if (t->type == GGML_TYPE_F32) {
+        const size_t n = (size_t) ggml_nelements(t);
+        const float * src = (const float *) t->data;
+        uint16_t * dst = (uint16_t *) malloc(n * sizeof(uint16_t));
+        for (size_t i = 0; i < n; ++i) dst[i] = ptlf_encode_f64((double) src[i]);
+        return dst;
+    }
+    return nullptr;
+}
+
+static inline ptlf_native_tensor_t ptlf_wrap_native_2d(const struct ggml_tensor * t) {
+    ptlf_native_tensor_t out = { nullptr, 0, 0 };
+    if (t) {
+        out.data   = (const uint16_t *) t->data;
+        out.n_rows = (size_t) t->ne[1];
+        out.n_cols = (size_t) t->ne[0];
+    }
+    return out;
+}
+
+static inline ptlf_moe_native_tensor_t ptlf_wrap_native_3d(const struct ggml_tensor * t) {
+    ptlf_moe_native_tensor_t out = { nullptr, 0, 0, 0 };
+    if (t) {
+        out.data      = (const uint16_t *) t->data;
+        out.n_cols    = (size_t) t->ne[0];
+        out.n_rows    = (size_t) t->ne[1];
+        out.n_experts = (size_t) t->ne[2];
+    }
+    return out;
+}
+
+static inline void ptlf_pack_ggml_3d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_moe_quant_tensor_t * out) {
+    if (!t || !t->data) return;
+    out->n_rows    = (size_t) t->ne[1];
+    out->n_experts = (size_t) t->ne[2];
+    ptlf_pack_tensor_from_ptlf16_gamma(B_user, 3, name, (const uint16_t *) t->data, gamma, out->n_rows * out->n_experts, (size_t) t->ne[0], &out->flat);
+}
+
+static inline void ptlf_pack_ggml_2d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_quant_tensor_t * out) {
+    if (!t || !t->data) return;
+    ptlf_pack_tensor_from_ptlf16_gamma(B_user, 2, name, (const uint16_t *) t->data, gamma, (size_t) t->ne[1], (size_t) t->ne[0], out);
+}
+
+static inline void ptlf_pack_ggml_2d(int B_user, const char * name, const struct ggml_tensor * t, ptlf_quant_tensor_t * out) {
+    ptlf_pack_ggml_2d_gamma(B_user, name, t, nullptr, out);
+}
+
+static inline std::unordered_map<const void *, ptlf_packed_model_t *> & ptlf_model_registry() {
+    static std::unordered_map<const void *, ptlf_packed_model_t *> reg;
+    return reg;
+}
+
+static inline std::mutex & ptlf_model_registry_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+void * ptlf_get_or_init_packed_model(const llama_model & model) {
+    if (model.tok_embd == nullptr || model.tok_embd->type != GGML_TYPE_PTLF16) {
+        return nullptr;
+    }
+    ptlf_packed_model_t * pm = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ptlf_model_registry_mutex());
+        auto & reg = ptlf_model_registry();
+        auto it = reg.find(&model);
+        if (it == reg.end() || it->second->tok_embd == nullptr) {
+            (void) p16_log1p_table();
+            (void) p16_log1m_table();
+            (void) ptlf_m32_level_i8_table(7);
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
+            (void) ptlf_amx_enable_once();
+#endif
+            pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
+            const char * bpw_env = std::getenv("PTLF_BPW");
+            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 0;
+            pm->n_layer    = (int) model.hparams.n_layer();
+            pm->n_embd     = (int) model.hparams.n_embd;
+            pm->n_ff       = (int) model.hparams.n_ff();
+            int first_attn_l = 0;
+            for (int l = 0; l < pm->n_layer; ++l) {
+                if (!model.hparams.is_recr(l)) { first_attn_l = l; break; }
+            }
+            pm->n_head     = (int) model.hparams.n_head(first_attn_l);
+            pm->n_head_kv  = (int) model.hparams.n_head_kv(first_attn_l);
+            pm->head_dim   = model.hparams.n_embd_head_k() ? (int) model.hparams.n_embd_head_k() : (pm->n_head > 0 ? pm->n_embd / pm->n_head : 0);
+            pm->n_rot      = model.hparams.n_rot(first_attn_l) ? (int) model.hparams.n_rot(first_attn_l) : pm->head_dim;
+            pm->rope_type  = (int) model.hparams.rope_type;
+            pm->n_vocab    = (int) model.vocab.n_tokens();
+            pm->freq_base_p16 = ptlf_encode_f64((double) model.hparams.rope_freq_base_train);
+            {
+                const int half = pm->n_rot / 2;
+                const ggml_tensor * rf_t = (first_attn_l < (int) model.layers.size()) ? model.layers[first_attn_l].rope_freqs : nullptr;
+                const float * rf = (rf_t && rf_t->type == GGML_TYPE_F32) ? (const float *) rf_t->data : nullptr;
+                pm->rope_step = (uint32_t *) calloc((size_t)(half > 0 ? half : 1), sizeof(uint32_t));
+                const double bam_per_rad = 4294967296.0 / (2.0 * 3.14159265358979323846);
+                for (int j = 0; j < half; ++j) {
+                    double omega = pow((double) model.hparams.rope_freq_base_train, -(double)(2 * j) / (double) pm->n_rot);
+                    if (rf && rf[j] != 0.0f) omega /= (double) rf[j];
+                    double scaled = fmod(omega * bam_per_rad, 4294967296.0);
+                    if (scaled < 0.0) scaled += 4294967296.0;
+                    pm->rope_step[j] = (uint32_t) llround(scaled);
+                }
+                pm->sin_qtr = (uint16_t *) calloc(1025, sizeof(uint16_t));
+                for (int i = 0; i <= 1024; ++i) {
+                    pm->sin_qtr[i] = ptlf_encode_f64(sin((double) i * (3.14159265358979323846 / 2048.0)));
+                }
+            }
+            const bool is_gemma  = (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_GEMMA3 || model.arch == LLM_ARCH_GEMMA2);
+            const bool has_ple_or_altup = (model.per_layer_tok_embd != nullptr || model.altup_proj != nullptr);
+            pm->eps_p16    = ptlf_encode_f64((double) model.hparams.f_norm_rms_eps);
+            pm->attn_scale = (model.arch == LLM_ARCH_GEMMA4 || model.altup_proj != nullptr) ? PTLF_ONE16 : p16_inv_sqrt_dim(pm->head_dim);
+            pm->embd_scale_p16    = (is_gemma || has_ple_or_altup) ? p16_sqrt(p16_of_pos_int(pm->n_embd)) : 0;
+            pm->final_softcap_p16 = (model.hparams.f_final_logit_softcapping > 0.0f) ? ptlf_encode_f64((double) model.hparams.f_final_logit_softcapping) : 0;
+            pm->tok_embd    = ptlf_load_1d_p16(model.tok_embd);
+            pm->output_norm = ptlf_load_1d_p16(model.output_norm);
+            if (model.per_layer_tok_embd && model.per_layer_model_proj) {
+                pm->n_embd_per_layer         = model.per_layer_proj_norm ? (int) model.per_layer_proj_norm->ne[0] : (int) (model.per_layer_tok_embd->ne[0] / pm->n_layer);
+                pm->per_layer_tok_embd       = ptlf_load_1d_p16(model.per_layer_tok_embd);
+                pm->per_layer_model_proj_raw = ptlf_wrap_native_2d(model.per_layer_model_proj);
+                pm->per_layer_proj_norm      = ptlf_load_1d_p16(model.per_layer_proj_norm);
+            }
+            if (model.altup_proj && model.altup_unembd_proj) {
+                pm->n_altup               = (int) model.altup_proj->ne[2] + 1;
+                pm->i_altup_act           = (int) model.hparams.i_altup_act;
+                pm->altup_proj_raw        = ptlf_wrap_native_3d(model.altup_proj);
+                pm->altup_unembd_proj_raw = ptlf_wrap_native_3d(model.altup_unembd_proj);
+            }
+            const ggml_tensor * out_t = model.output ? model.output : model.tok_embd;
+            pm->output_w_raw = ptlf_wrap_native_2d(out_t);
+            if (pm->bpw_user > 0) {
+                ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
+            }
+            pm->layers = (ptlf_packed_layer_t *) calloc((size_t) pm->n_layer, sizeof(ptlf_packed_layer_t));
+            for (int l = 0; l < pm->n_layer; ++l) {
+                const auto & src_l = model.layers[l];
+                ptlf_packed_layer_t & dst_l = pm->layers[l];
+                dst_l.n_head     = (int) model.hparams.n_head(l);
+                dst_l.n_head_kv  = (int) model.hparams.n_head_kv(l);
+                dst_l.head_dim   = model.hparams.n_embd_head_k(l) ? (int) model.hparams.n_embd_head_k(l) : pm->head_dim;
+                dst_l.attn_scale = pm->attn_scale;
+                dst_l.kv_src_layer = (!model.hparams.has_kv(l) && (int) model.hparams.kv_source(l) < l) ? (int) model.hparams.kv_source(l) : -1;
+                if (dst_l.kv_src_layer >= 0) {
+                    dst_l.n_head_kv = pm->layers[dst_l.kv_src_layer].n_head_kv;
+                    dst_l.head_dim  = pm->layers[dst_l.kv_src_layer].head_dim;
+                }
+                dst_l.attn_norm      = ptlf_load_1d_p16(src_l.attn_norm);
+                dst_l.ffn_norm       = src_l.ffn_norm ? ptlf_load_1d_p16(src_l.ffn_norm) : ptlf_load_1d_p16(src_l.attn_post_norm);
+                dst_l.attn_post_norm = src_l.ffn_norm ? ptlf_load_1d_p16(src_l.attn_post_norm) : nullptr;
+                dst_l.ffn_post_norm  = ptlf_load_1d_p16(src_l.ffn_post_norm);
+                dst_l.ffn_pre_norm_2  = ptlf_load_1d_p16(src_l.ffn_pre_norm_2);
+                dst_l.ffn_post_norm_1 = ptlf_load_1d_p16(src_l.ffn_post_norm_1);
+                dst_l.ffn_post_norm_2 = ptlf_load_1d_p16(src_l.ffn_post_norm_2);
+                dst_l.ffn_gate_inp_s  = ptlf_load_1d_p16(src_l.ffn_gate_inp_s);
+                dst_l.out_scale       = ptlf_load_1d_p16(src_l.out_scale);
+                dst_l.attn_q_norm    = ptlf_load_1d_p16(src_l.attn_q_norm);
+                dst_l.attn_k_norm    = ptlf_load_1d_p16(src_l.attn_k_norm);
+                dst_l.use_geglu      = (is_gemma || has_ple_or_altup) ? 1 : 0;
+                dst_l.laurel_l_raw           = ptlf_wrap_native_2d(src_l.laurel_l);
+                dst_l.laurel_r_raw           = ptlf_wrap_native_2d(src_l.laurel_r);
+                dst_l.laurel_post_norm       = ptlf_load_1d_p16(src_l.laurel_post_norm);
+                dst_l.per_layer_inp_gate_raw = ptlf_wrap_native_2d(src_l.per_layer_inp_gate);
+                dst_l.per_layer_proj_raw     = ptlf_wrap_native_2d(src_l.per_layer_proj);
+                dst_l.per_layer_post_norm    = ptlf_load_1d_p16(src_l.per_layer_post_norm);
+                dst_l.altup_correct_coef_raw = ptlf_wrap_native_2d(src_l.altup_correct_coef);
+                dst_l.altup_correct_scale    = ptlf_load_1d_p16(src_l.altup_correct_scale);
+                dst_l.altup_predict_coef_raw = ptlf_wrap_native_2d(src_l.altup_predict_coef);
+                dst_l.altup_router_raw       = ptlf_wrap_native_2d(src_l.altup_router);
+                dst_l.altup_router_norm      = ptlf_load_1d_p16(src_l.altup_router_norm);
+                dst_l.is_recr        = (src_l.ssm_a != nullptr && src_l.ssm_conv1d != nullptr && src_l.ssm_out != nullptr) ? 1 : 0;
+                dst_l.has_q_gate     = (!dst_l.is_recr && src_l.wq != nullptr && dst_l.n_head > 0 && dst_l.head_dim > 0 && src_l.wq->ne[1] == (int64_t) 2 * dst_l.n_head * dst_l.head_dim) ? 1 : 0;
+                dst_l.bq = ptlf_load_1d_p16(src_l.wq_b);
+                dst_l.bk = ptlf_load_1d_p16(src_l.wk_b);
+                dst_l.bv = ptlf_load_1d_p16(src_l.wv_b);
+                dst_l.bo = ptlf_load_1d_p16(src_l.wo_b);
+                dst_l.attn_sinks = ptlf_load_1d_p16(src_l.attn_sinks);
+                const ggml_tensor * wv_t = src_l.wv ? src_l.wv : src_l.wk;
+                if (dst_l.is_recr) {
+                    dst_l.dn_d_conv     = src_l.ssm_conv1d ? (int) src_l.ssm_conv1d->ne[0] : (int) model.hparams.ssm_d_conv;
+                    dst_l.dn_head_k_dim = (int) model.hparams.ssm_d_state;
+                    dst_l.dn_n_k_heads  = (int) model.hparams.ssm_n_group;
+                    dst_l.dn_n_v_heads  = (int) model.hparams.ssm_dt_rank;
+                    dst_l.dn_head_v_dim = dst_l.dn_n_v_heads > 0 ? (int) (model.hparams.ssm_d_inner / dst_l.dn_n_v_heads) : dst_l.dn_head_k_dim;
+                    dst_l.dn_eps        = pm->eps_p16;
+                    dst_l.ssm_conv1d    = ptlf_load_1d_p16(src_l.ssm_conv1d);
+                    dst_l.ssm_dt        = ptlf_load_1d_p16(src_l.ssm_dt);
+                    dst_l.ssm_a         = ptlf_load_1d_p16(src_l.ssm_a);
+                    dst_l.ssm_norm      = ptlf_load_1d_p16(src_l.ssm_norm);
+                    dst_l.wqkv_raw      = ptlf_wrap_native_2d(src_l.wqkv);
+                    dst_l.wqkv_gate_raw = ptlf_wrap_native_2d(src_l.wqkv_gate);
+                    dst_l.wqkv_z_raw    = ptlf_wrap_native_2d(src_l.wqkv_z);
+                    dst_l.ssm_beta_raw  = ptlf_wrap_native_2d(src_l.ssm_beta);
+                    dst_l.ssm_alpha_raw = ptlf_wrap_native_2d(src_l.ssm_alpha);
+                    dst_l.ssm_ba_raw    = ptlf_wrap_native_2d(src_l.ssm_beta_alpha_cat);
+                    dst_l.ssm_out_raw   = ptlf_wrap_native_2d(src_l.ssm_out);
+                    const size_t conv_ch  = (size_t) dst_l.dn_head_k_dim * (size_t) dst_l.dn_n_k_heads * 2 + (size_t) dst_l.dn_head_v_dim * (size_t) dst_l.dn_n_v_heads;
+                    const size_t hist_len = dst_l.dn_d_conv > 1 ? (size_t) (dst_l.dn_d_conv - 1) : 0;
+                    if (conv_ch > 0 && hist_len > 0) {
+                        dst_l.dn_conv_state = (uint16_t *) calloc(conv_ch * hist_len, sizeof(uint16_t));
+                    }
+                    const size_t rec_sz = (size_t) dst_l.dn_n_v_heads * (size_t) dst_l.dn_head_k_dim * (size_t) dst_l.dn_head_v_dim;
+                    if (rec_sz > 0) {
+                        dst_l.dn_rec_state = (uint16_t *) calloc(rec_sz, sizeof(uint16_t));
+                    }
+                } else {
+                    dst_l.wq_raw = ptlf_wrap_native_2d(src_l.wq);
+                    dst_l.wk_raw = ptlf_wrap_native_2d(src_l.wk);
+                    dst_l.wv_raw = ptlf_wrap_native_2d(wv_t);
+                    dst_l.wo_raw = ptlf_wrap_native_2d(src_l.wo);
+                }
+                dst_l.w_gate_raw = ptlf_wrap_native_2d(src_l.ffn_gate);
+                dst_l.w_up_raw   = ptlf_wrap_native_2d(src_l.ffn_up);
+                dst_l.w_down_raw = ptlf_wrap_native_2d(src_l.ffn_down);
+                if (src_l.ffn_gate_exps && src_l.ffn_up_exps && src_l.ffn_down_exps && src_l.ffn_gate_inp) {
+                    dst_l.n_expert         = (int) src_l.ffn_gate_exps->ne[2];
+                    dst_l.n_expert_used    = (int) model.hparams.n_expert_used(l);
+                    dst_l.moe_norm_weights = (model.hparams.expert_weights_norm || src_l.ffn_gate_inp_b != nullptr || src_l.ffn_gate_inp_s != nullptr || model.arch == LLM_ARCH_QWEN3MOE) ? 1 : 0;
+                    dst_l.ffn_gate_inp_b   = ptlf_load_1d_p16(src_l.ffn_gate_inp_b);
+                    dst_l.w_gate_exps_b    = ptlf_load_1d_p16(src_l.ffn_gate_exps_b);
+                    dst_l.w_up_exps_b      = ptlf_load_1d_p16(src_l.ffn_up_exps_b);
+                    dst_l.w_down_exps_b    = ptlf_load_1d_p16(src_l.ffn_down_exps_b);
+                    if (src_l.ffn_gate_exps_b && src_l.ffn_up_exps_b) {
+                        dst_l.swiglu_alpha = ptlf_encode_f64(1.702);
+                        dst_l.swiglu_limit = ptlf_encode_f64(7.0);
+                    }
+                    dst_l.ffn_gate_inp_raw = ptlf_wrap_native_2d(src_l.ffn_gate_inp);
+                    dst_l.w_gate_exps_raw  = ptlf_wrap_native_3d(src_l.ffn_gate_exps);
+                    dst_l.w_up_exps_raw    = ptlf_wrap_native_3d(src_l.ffn_up_exps);
+                    dst_l.w_down_exps_raw  = ptlf_wrap_native_3d(src_l.ffn_down_exps);
+                    if (src_l.ffn_gate_shexp && src_l.ffn_up_shexp && src_l.ffn_down_shexp) {
+                        dst_l.w_gate_shexp_raw = ptlf_wrap_native_2d(src_l.ffn_gate_shexp);
+                        dst_l.w_up_shexp_raw   = ptlf_wrap_native_2d(src_l.ffn_up_shexp);
+                        dst_l.w_down_shexp_raw = ptlf_wrap_native_2d(src_l.ffn_down_shexp);
+                    }
+                }
+                if (pm->bpw_user > 0) {
+                    if (dst_l.is_recr) {
+                        if (src_l.wqkv_z) {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_qkvz.weight", src_l.wqkv_z, dst_l.attn_norm, &dst_l.wqkv_z);
+                        } else {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_qkv.weight",  src_l.wqkv,      dst_l.attn_norm, &dst_l.wqkv);
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_gate.weight", src_l.wqkv_gate, dst_l.attn_norm, &dst_l.wqkv_gate);
+                        }
+                        if (src_l.ssm_beta_alpha_cat) {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ssm_ba.weight", src_l.ssm_beta_alpha_cat, dst_l.attn_norm, &dst_l.ssm_ba);
+                        } else {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ssm_beta.weight",  src_l.ssm_beta,  dst_l.attn_norm, &dst_l.ssm_beta);
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ssm_alpha.weight", src_l.ssm_alpha, dst_l.attn_norm, &dst_l.ssm_alpha);
+                        }
+                        ptlf_pack_ggml_2d(pm->bpw_user, "ssm_out.weight", src_l.ssm_out, &dst_l.ssm_out);
+                    } else {
+                        if (dst_l.kv_src_layer >= 0) {
+                            dst_l.kv_heads = pm->layers[dst_l.kv_src_layer].kv_heads;
+                        } else if (dst_l.n_head_kv > 0) {
+                            dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_m7_head_t));
+                        }
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
+                        if (dst_l.kv_src_layer < 0) {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", wv_t,     dst_l.attn_norm, &dst_l.wv);
+                        }
+                        ptlf_pack_ggml_2d(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
+                    }
+                    if (dst_l.n_expert > 0) {
+                        const uint16_t * moe_norm = dst_l.ffn_pre_norm_2 ? dst_l.ffn_pre_norm_2 : dst_l.ffn_norm;
+                        const uint16_t * router_gamma = dst_l.ffn_gate_inp_s ? dst_l.ffn_gate_inp_s : moe_norm;
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate_inp.weight", src_l.ffn_gate_inp, router_gamma, &dst_l.ffn_gate_inp);
+                        ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_gate_exps.weight", src_l.ffn_gate_exps, moe_norm, &dst_l.w_gate_exps);
+                        ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_up_exps.weight",   src_l.ffn_up_exps,   moe_norm, &dst_l.w_up_exps);
+                        ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_down_exps.weight", src_l.ffn_down_exps, nullptr,  &dst_l.w_down_exps);
+                        if (src_l.ffn_gate && src_l.ffn_up && src_l.ffn_down) {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
+                            ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                        }
+                        if (src_l.ffn_gate_shexp && src_l.ffn_up_shexp && src_l.ffn_down_shexp) {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate_shexp.weight", src_l.ffn_gate_shexp, dst_l.ffn_norm, &dst_l.w_gate_shexp);
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up_shexp.weight",   src_l.ffn_up_shexp,   dst_l.ffn_norm, &dst_l.w_up_shexp);
+                            ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down_shexp.weight", src_l.ffn_down_shexp, &dst_l.w_down_shexp);
+                        }
+                    } else {
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
+                        ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                    }
+                } else if (!dst_l.is_recr && dst_l.n_head_kv > 0) {
+                    if (dst_l.kv_src_layer >= 0) {
+                        dst_l.kv_heads_p16 = pm->layers[dst_l.kv_src_layer].kv_heads_p16;
+                    } else {
+                        dst_l.kv_heads_p16 = (ptlf_radix_p16_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_p16_head_t));
+                    }
+                }
+            }
+            reg[&model] = pm;
+        } else {
+            pm = it->second;
+        }
+    }
+    return pm;
+}
+
+ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_params & params) {
+    ptlf_packed_model_t * pm = (ptlf_packed_model_t *) ptlf_get_or_init_packed_model(model);
+    if (!pm) {
+        return nullptr;
+    }
+
+    auto llm = std::make_unique<llm_graph_context>(params);
+    auto inp_tok = std::make_unique<llm_graph_input_embd>(pm->n_embd);
+    ggml_tensor * t_tokens = ggml_new_tensor_1d(llm->ctx0, GGML_TYPE_I32, llm->n_tokens);
+    ggml_set_input(t_tokens);
+    inp_tok->tokens = t_tokens;
+    llm->res->add_input(std::move(inp_tok));
+    ggml_tensor * t_pos = llm->build_inp_pos();
+    llm->res->t_logits = (pm->bpw_user > 0)
+        ? ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs)
+        : ptlf_llama_build_native_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs);
+    llm->build_logits();
+    llm->res->set_outputs(params);
+    return llm->res->get_gf();
+}

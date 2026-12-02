@@ -1,5 +1,7 @@
 #include "unary-ops.h"
 
+#include "../ptlf/ptlf_ggml_cpu.h"
+
 static inline float op_abs(float x) {
     return fabsf(x);
 }
@@ -243,6 +245,9 @@ void ggml_compute_forward_sgn(const ggml_compute_params * params, ggml_tensor * 
 }
 
 void ggml_compute_forward_neg(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (ptlf_ggml_cpu_unary(params, dst)) {
+        return;
+    }
     unary_op<op_neg>(params, dst);
 }
 
@@ -259,6 +264,9 @@ void ggml_compute_forward_elu(const ggml_compute_params * params, ggml_tensor * 
 }
 
 void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (ptlf_ggml_cpu_unary(params, dst)) {
+        return;
+    }
     unary_op<op_relu>(params, dst);
 }
 
@@ -283,6 +291,9 @@ void ggml_compute_forward_sqr(const ggml_compute_params * params, ggml_tensor * 
 }
 
 void ggml_compute_forward_sqrt(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (ptlf_ggml_cpu_unary(params, dst)) {
+        return;
+    }
     unary_op<op_sqrt>(params, dst);
 }
 
