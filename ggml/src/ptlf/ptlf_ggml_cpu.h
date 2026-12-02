@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 // Glue between ggml-cpu and the generated PTLF kernels of ptlf.h.
 // ggml-cpu calls ptlf_ggml_cpu_unary() and keeps no PTLF code of its own.
 #pragma once

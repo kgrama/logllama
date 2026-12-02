@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 // Test runner for the Rocq-emitted PTLF16, m32, ops, and mixed-m kernel C99 headers.
 #include "../ggml/src/ptlf/ptlf_lemmas.h"
 #include "../ggml/src/ptlf/ptlf_lemmas_tv.h"
+#include "../ggml/src/ptlf/ptlf_simd.h"
+#include "../ggml/src/ptlf/ptlf_radix_kv.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -240,6 +244,64 @@ int main(void) {
     uint16_t attn_rot[32];
     m7_rot_coeffs_1blk(attn_rot, &m7_attn_out);
     check_vec_u16("attn_head_step_rot", attn_rot, ptlf_tv_attn_rot, 2);
+
+    /* 8. Custom loader policy (PTLF16 on disk -> m7 / mB) vs Rocq VM */
+    const uint16_t got_bpw[10] = {
+        (uint16_t)ptlf_select_bpw(4, 1, PTLF_ROLE_NORM_1D),
+        (uint16_t)ptlf_select_bpw(4, 3, PTLF_ROLE_TENSOR_3D),
+        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_ALTUP),
+        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_MOE),
+        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_EMBED),
+        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_LMHEAD),
+        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_LORA),
+        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_LINEAR_2D),
+        (uint16_t)ptlf_select_bpw(2, 2, PTLF_ROLE_LINEAR_2D),
+        (uint16_t)ptlf_select_bpw(9, 2, PTLF_ROLE_LINEAR_2D),
+    };
+    check_vec_u16("ptlf_select_bpw", got_bpw, ptlf_tv_load_bpw, 10);
+
+    /* 9. SIMD ptlf_m32_mixed_rel_prod_vec bit-for-bit vs scalar across B=2..7 */
+    ptlf_m32_elem_t ws32[32], as32[32];
+    uint16_t simd_out[32];
+    for (size_t i = 0; i < 32; ++i) {
+        ws32[i].neg = (uint8_t) (i & 1);
+        ws32[i].mag = (uint8_t) (i % 4);
+        as32[i].neg = (uint8_t) ((i >> 1) & 1);
+        as32[i].mag = (uint8_t) ((i + 1) % 4);
+    }
+    for (int Bw = 2; Bw <= 7; ++Bw) {
+        for (int Ba = 2; Ba <= 7; ++Ba) {
+            ptlf_m32_mixed_rel_prod_vec(simd_out, Bw, Ba, ws32, as32, 32);
+            for (size_t i = 0; i < 32; ++i) {
+                check_eq_u16("ptlf_m32_mixed_rel_prod_vec", (size_t)(Bw * 100 + Ba) * 32 + i,
+                             simd_out[i], m32_mixed_rel_prod(Bw, Ba, ws32[i], as32[i]));
+            }
+        }
+    }
+
+    /* 10. Radix KV prefix cache over rotated m7 KV entries */
+    ptlf_radix_node_t * rroot = ptlf_radix_new();
+    const int32_t seq1[3] = { 10, 20, 30 };
+    const int32_t seq2[3] = { 10, 20, 40 };
+    ptlf_kv_entry_1blk_t kvs1[3], kvs_out[3];
+    for (size_t t = 0; t < 3; ++t) {
+        const uint16_t kv_raw[2] = { (uint16_t)(PTLF_ONE16 + (uint16_t)(t * 16)), PTLF_ONE16 };
+        m7_pack_1blk(&kvs1[t].k, kv_raw, 2);
+        m7_pack_1blk(&kvs1[t].v, kv_raw, 2);
+    }
+    ptlf_radix_insert(rroot, seq1, kvs1, 3);
+    size_t m_exact = ptlf_radix_lookup_prefix(rroot, seq1, 3, kvs_out);
+    if (m_exact != 3) {
+        fprintf(stderr, "FAIL ptlf_radix_lookup_prefix exact: got %zu, expected 3\n", m_exact);
+        g_failures++;
+    }
+    size_t m_pref = ptlf_radix_lookup_prefix(rroot, seq2, 3, kvs_out);
+    if (m_pref != 2) {
+        fprintf(stderr, "FAIL ptlf_radix_lookup_prefix prefix: got %zu, expected 2\n", m_pref);
+        g_failures++;
+    }
+    ptlf_radix_free(rroot);
+    free(rroot);
 
     if (g_failures > 0) {
         fprintf(stderr, "FAILED %d checks\n", g_failures);

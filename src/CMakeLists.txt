@@ -37,6 +37,7 @@ set(LLAMA_CORE_SOURCES
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp
+    ptlf_load.cpp
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp

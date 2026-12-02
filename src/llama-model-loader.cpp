@@ -1,5 +1,7 @@
 #include "llama-model-loader.h"
 
+#include "../ggml/src/ptlf/ptlf_loader.h"
+
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -867,6 +869,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_PTLF16:  ftype = LLAMA_FTYPE_MOSTLY_F16;     break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

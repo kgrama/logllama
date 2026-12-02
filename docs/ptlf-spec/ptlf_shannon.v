@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_shannon.v -- Theoretical energy loss and KLD error bounds for    *)
 (*                   PTLF16 and m32 (B = 7..2), with Q30 integer entries.*)

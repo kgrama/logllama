@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf16.v -- PTLF16, the 16-bit source code.                           *)
 (*                                                                       *)
@@ -501,6 +503,56 @@ Definition p16_neg (c : Z) : Z :=
 (* Rung cutoff for add/sub: for d >= 14, T^(1-d) is below half a mantissa step. *)
 Definition ADD_CUTOFF : Z := 14.
 
+(* Tribonacci integer sequence: t_0 = 0, t_1 = 0, t_2 = 1, t_n = t_{n-1}+t_{n-2}+t_{n-3}.
+   At base index M = 18 (t_18 = 10609), t_{m+1}/t_m approximates T to ~1e-6,
+   so add/sub needs only small integer tribonacci weights and zero Q30/Z[T] muls. *)
+Fixpoint trib_int_triple (n : nat) : Z * Z * Z :=
+  match n with
+  | O => (0, 0, 1)
+  | S n' =>
+      let '(a, b, c) := trib_int_triple n' in
+      (b, c, a + b + c)
+  end.
+
+Definition trib_int (n : Z) : Z :=
+  if n <? 2 then 0 else let '(a, _, _) := trib_int_triple (Z.to_nat (n - 2)) in a.
+
+Definition TRIB_BASE_M : Z := 18.
+
+Definition trib_mant_val (d k : Z) : Z :=
+  let tm  := trib_int (TRIB_BASE_M - d) in
+  let tm1 := trib_int (TRIB_BASE_M + 1 - d) in
+  RUNGS16 * tm + k * (tm1 - tm).
+
+Fixpoint trib_norm_hi (fuel : nat) (m q s : Z) : Z * Z :=
+  match fuel with
+  | O => (m, q)
+  | S f' =>
+      if RUNGS16 * trib_int (m + 1) <=? s
+      then trib_norm_hi f' (m + 1) (q + 1) s
+      else (m, q)
+  end.
+
+Fixpoint trib_norm_lo (fuel : nat) (m q s : Z) : Z * Z :=
+  match fuel with
+  | O => (m, q)
+  | S f' =>
+      if s <? RUNGS16 * trib_int m
+      then trib_norm_lo f' (m - 1) (q - 1) s
+      else (m, q)
+  end.
+
+Definition trib_pack (neg : bool) (q1 s : Z) : Z :=
+  let '(m1, q_hi) := trib_norm_hi 2 TRIB_BASE_M q1 s in
+  let '(mn, qn)   := trib_norm_lo 14 m1 q_hi s in
+  let tm   := trib_int mn in
+  let step := trib_int (mn + 1) - tm in
+  let k_raw := if step <=? 0 then 0 else div_rnd (s - RUNGS16 * tm) step in
+  let k := if k_raw <? 0 then 0 else if RUNGS16 <? k_raw then RUNGS16 else k_raw in
+  let r_raw := qn * RUNGS16 + k + BIAS16 in
+  let r := if r_raw <? 1 then 1 else if CODE_MAX16 <? r_raw then CODE_MAX16 else r_raw in
+  if neg then Z.lor SIGN16 r else r.
+
 Definition p16_combine_ge (neg1 : bool) (r1 : Z) (same_sign : bool) (r2 : Z) : Z :=
   if andb (negb same_sign) (r1 =? r2) then 0
   else
@@ -514,10 +566,10 @@ Definition p16_combine_ge (neg1 : bool) (r1 : Z) (same_sign : bool) (r2 : Z) : Z
     if ADD_CUTOFF <=? d then
       if neg1 then Z.lor SIGN16 r1 else r1
     else
-      let m1 := p16_mant_zt k1 in
-      let m2 := zt_dnn (Z.to_nat d) (p16_mant_zt k2) in
-      let u  := if same_sign then zt_add m1 m2 else zt_sub m1 m2 in
-      zt_pack_pos neg1 q1 u RUNGS16.
+      let v1 := trib_mant_val 0 k1 in
+      let v2 := trib_mant_val d k2 in
+      let s  := if same_sign then v1 + v2 else v1 - v2 in
+      trib_pack neg1 q1 s.
 
 Definition p16_add (c1 c2 : Z) : Z :=
   let r1 := code_r c1 in
@@ -860,6 +912,32 @@ Proof.
         rewrite H. reflexivity.
       - rewrite Z.pow2_bits_false by lia. apply Bool.andb_false_r. }
     rewrite H0, Z.lor_0_r. reflexivity.
+Qed.
+
+Theorem trib_pack_nonzero : forall neg q1 s,
+  1 <= code_r (trib_pack neg q1 s) <= CODE_MAX16.
+Proof.
+  intros neg q1 s. unfold trib_pack.
+  destruct (trib_norm_hi 2 TRIB_BASE_M q1 s) as [m1 q_hi].
+  destruct (trib_norm_lo 14 m1 q_hi s) as [mn qn].
+  set (tm := trib_int mn).
+  set (step := trib_int (mn + 1) - tm).
+  set (k_raw := if step <=? 0 then 0 else div_rnd (s - RUNGS16 * tm) step).
+  set (k := if k_raw <? 0 then 0 else if RUNGS16 <? k_raw then RUNGS16 else k_raw).
+  set (r_raw := qn * RUNGS16 + k + BIAS16).
+  set (r := if r_raw <? 1 then 1 else if CODE_MAX16 <? r_raw then CODE_MAX16 else r_raw).
+  assert (Hr : 1 <= r <= CODE_MAX16).
+  { unfold r, CODE_MAX16.
+    destruct (Z.ltb_spec r_raw 1); [lia|].
+    destruct (Z.ltb_spec 32767 r_raw); lia. }
+  destruct neg.
+  - pose proof (proj1 (bit16_lor_sign r Hr)) as Hc. rewrite Hc. exact Hr.
+  - unfold code_r, CODE_MAX16 in *.
+    assert (Hr2 : 1 <= r < 32768) by lia.
+    replace 32767 with (Z.ones 15) in * by reflexivity.
+    rewrite Z.land_ones by lia.
+    rewrite Z.mod_small by (change (2 ^ 15) with 32768; lia).
+    exact Hr.
 Qed.
 
 Theorem zt_pack_pos_nonzero : forall neg q u D,

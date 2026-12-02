@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_kernel.v -- Lane kernels for PTLF16 bit-level ops.               *)
 (*                                                                       *)

@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_mformats.v -- PTLF m32 block format, tribonacci Hadamard, and    *)
 (*                    B = 7..2 subcodes (no drop-out to float).          *)

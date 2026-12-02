@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_quant.v -- PTLF tensor quantization graph (no drop-out to float) *)
 (*                                                                       *)
@@ -183,11 +185,11 @@ Proof.
         rewrite <- Z.land_assoc.
         replace (Z.land 32767 32767) with 32767 by reflexivity.
         exact Hcr_ub.
-      * apply zt_pack_pos_nonzero.
+      * apply trib_pack_nonzero.
     + unfold p16_combine_ge. cbn [negb andb]. cbn zeta.
       destruct (ADD_CUTOFF <=? p16_q (16384 - BIAS16) - p16_q (code_r (p16_max_r v) - BIAS16)).
       * vm_compute. split; discriminate.
-      * apply zt_pack_pos_nonzero.
+      * apply trib_pack_nonzero.
 Qed.
 
 (* Quantized row: row scale s_r = mx + 1, list of B-bit m32 blocks, and

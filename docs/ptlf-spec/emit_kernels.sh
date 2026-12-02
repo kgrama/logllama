@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 # Build the PTLF spec and write the printed kernel headers.
 # usage: emit_kernels.sh [out_dir]   (default: ggml/src/ptlf)
 set -e
@@ -15,7 +17,7 @@ for f in ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats ptlf_quant ptlf_ops ptlf_k
 done
 coqc -Q . PTLF ptlf_emit.v > emit.out
 
-mkdir -p "$out_dir/scalar" "$out_dir/avx2" "$out_dir/avx512" "$out_dir/neon"
+mkdir -p "$out_dir"
 
 # each file text ends with one empty line from the Rocq message printer, drop it
 awk -v dir="$out_dir" '

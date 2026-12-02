@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 # Compile the PTLF Rocq specs and emit ptlf_lemmas.h + ptlf_lemmas_tv.h.
 # usage: emit_lemmas.sh [out_dir]   (default: ggml/src/ptlf)
 set -e
@@ -10,10 +12,11 @@ trap 'rm -rf "$build_dir"' EXIT
 
 cp "$spec_dir"/*.v "$build_dir"/
 cd "$build_dir"
-for f in ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats ptlf_quant ptlf_ops ptlf_kernels ptlf_graph_ffn ptlf_graph_attn ptlf_kernel ptlf_cprint; do
+for f in ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats ptlf_quant ptlf_ops ptlf_kernels ptlf_graph_ffn ptlf_graph_attn ptlf_radix_kv ptlf_loader ptlf_kernel ptlf_cprint; do
     rocq compile -Q . PTLF "$f.v"
 done
 rocq compile -Q . PTLF ptlf_clemmas.v > emit.out
+rocq compile -Q . PTLF ptlf_cgraph.v >> emit.out
 
 mkdir -p "$out_dir"
 awk -v dir="$out_dir" '

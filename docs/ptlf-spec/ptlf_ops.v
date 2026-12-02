@@ -1,3 +1,5 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_ops.v -- Transformer ops in pure PTLF16 / max-m8 log-float       *)
 (*               (no 32-bit float or 32-bit accumulation).               *)

@@ -1,13 +1,11 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 #include "ggml.h"
 #include "ggml-cpu.h"
 
 #include "../ggml/src/ptlf/ptlf.h"
 #include "../ggml/src/ptlf/ptlf_graph.h"
 #include "../ggml/src/ptlf/ptlf_test_vectors.h"
-
-#if defined(__AVX2__)
-#include "../ggml/src/ptlf/avx2/ptlf_kernels.h"
-#endif
 
 #include <cstdio>
 #include <cstring>
@@ -26,18 +24,25 @@ struct kernel_set {
     param_fn shift_rung;
 };
 
+// lane functions applied one code at a time, the reference for the array loops
+template <uint16_t (*F)(uint16_t)>
+static void lane_loop(uint16_t * dst, const uint16_t * src, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        volatile uint16_t x = src[i];
+        dst[i] = F(x);
+    }
+}
+
+static void lane_shift_rung(uint16_t * dst, const uint16_t * src, size_t n, uint16_t p) {
+    for (size_t i = 0; i < n; i++) {
+        volatile uint16_t x = src[i];
+        dst[i] = ptlf_shift_rung_1(x, p);
+    }
+}
+
 static const kernel_set sets[] = {
-    { "scalar", ptlf_relu_scalar, ptlf_neg_scalar, ptlf_sqrt_scalar, ptlf_rsqrt_scalar, ptlf_shift_rung_scalar },
-#if defined(__AVX2__)
-    { "avx2", ptlf_relu_avx2, ptlf_neg_avx2, ptlf_sqrt_avx2, ptlf_rsqrt_avx2, ptlf_shift_rung_avx2 },
-#endif
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-    { "avx512", ptlf_relu_avx512, ptlf_neg_avx512, ptlf_sqrt_avx512, ptlf_rsqrt_avx512, ptlf_shift_rung_avx512 },
-#endif
-#if defined(__ARM_NEON)
-    { "neon", ptlf_relu_neon, ptlf_neg_neon, ptlf_sqrt_neon, ptlf_rsqrt_neon, ptlf_shift_rung_neon },
-#endif
-    { "dispatch", ptlf_relu, ptlf_neg, ptlf_sqrt, ptlf_rsqrt, ptlf_shift_rung },
+    { "lane", lane_loop<ptlf_relu_1>, lane_loop<ptlf_neg_1>, lane_loop<ptlf_sqrt_1>, lane_loop<ptlf_rsqrt_1>, lane_shift_rung },
+    { "loop", ptlf_relu, ptlf_neg, ptlf_sqrt, ptlf_rsqrt, ptlf_shift_rung },
 };
 
 static int n_fail = 0;
@@ -72,7 +77,7 @@ static void test_vectors(const kernel_set & ks) {
     }
 }
 
-// each kernel set against the scalar kernels on all 65536 codes
+// each kernel set against the lane functions on all 65536 codes
 // the odd length and the offset make the tail loop run
 static void test_exhaustive(const kernel_set & ks) {
     const size_t n = 65535;
@@ -129,8 +134,6 @@ static void test_ggml(const char * name, const unary_builder & op, const uint16_
 }
 
 int main(void) {
-    printf("ptlf isa: %s\n", PTLF_ISA);
-
     for (const kernel_set & ks : sets) {
         test_vectors(ks);
         test_exhaustive(ks);

@@ -1,16 +1,18 @@
+(* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
+(* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_cprint.v -- C printer for the lane kernels of ptlf_kernel.v.     *)
 (*                                                                       *)
-(* Prints each kernel expression as C for scalar, AVX2, AVX-512BW, and   *)
-(* NEON, one header per ISA, plus a dispatch header and a header of      *)
-(* test vectors.  The test vector outputs come from the spec ops, not    *)
-(* from the kernels.  ptlf_emit.v writes the text out.                   *)
+(* Prints each kernel expression as plain C with no intrinsics, one      *)
+(* lane function and one loop per kernel, plus a header of test vectors. *)
+(* The test vector outputs come from the spec ops, not from the kernels. *)
+(* ptlf_emit.v writes the text out.                                      *)
 (*                                                                       *)
 (* Covers:                                                               *)
 (*   1. Strings and numbers                                              *)
 (*   2. Kernel table and its correctness                                 *)
-(*   3. Expression printer per ISA                                       *)
-(*   4. Kernel, dispatch, and test vector headers                        *)
+(*   3. Expression printer                                               *)
+(*   4. Kernel and test vector headers                                   *)
 (* ===================================================================== *)
 
 From Stdlib Require Import List ZArith String Ascii.
@@ -89,153 +91,28 @@ Qed.
 (* 3. Expression printer                                                 *)
 (* --------------------------------------------------------------------- *)
 
-Inductive isa : Type := IScalar | IAvx2 | IAvx512 | INeon.
+Definition pr_bin (f a b : string) : string := call f [a; b].
 
-Definition isa_name (i : isa) : string :=
-  match i with
-  | IScalar => "scalar" | IAvx2 => "avx2" | IAvx512 => "avx512" | INeon => "neon"
-  end.
-
-Definition isa_vec (i : isa) : string :=
-  match i with
-  | IScalar => "uint16_t" | IAvx2 => "__m256i" | IAvx512 => "__m512i"
-  | INeon => "uint16x8_t"
-  end.
-
-Definition isa_lanes (i : isa) : Z :=
-  match i with IScalar => 1 | IAvx2 => 16 | IAvx512 => 32 | INeon => 8 end.
-
-Definition isa_include (i : isa) : string :=
-  match i with
-  | IScalar => "" | IAvx2 | IAvx512 => "<immintrin.h>" | INeon => "<arm_neon.h>"
-  end.
-
-Definition isa_guard (i : isa) : string :=
-  match i with
-  | IScalar => "1"
-  | IAvx2   => "defined(__AVX2__)"
-  | IAvx512 => "defined(__AVX512F__) && defined(__AVX512BW__)"
-  | INeon   => "defined(__ARM_NEON)"
-  end.
-
-Inductive kop : Type :=
-  OAnd | OOr | OXor | OAndNot | OAdd | OSub | OAddSat | OMaxS | OCmpEq.
-
-Definition scalar_op (o : kop) : string :=
-  match o with
-  | OAnd => "ptlf_and16" | OOr => "ptlf_or16" | OXor => "ptlf_xor16"
-  | OAndNot => "ptlf_andnot16" | OAdd => "ptlf_add16" | OSub => "ptlf_sub16"
-  | OAddSat => "ptlf_adds16" | OMaxS => "ptlf_maxs16" | OCmpEq => "ptlf_cmpeq16"
-  end.
-
-Definition avx2_op (o : kop) : string :=
-  match o with
-  | OAnd => "_mm256_and_si256" | OOr => "_mm256_or_si256"
-  | OXor => "_mm256_xor_si256" | OAndNot => "_mm256_andnot_si256"
-  | OAdd => "_mm256_add_epi16" | OSub => "_mm256_sub_epi16"
-  | OAddSat => "_mm256_adds_epi16" | OMaxS => "_mm256_max_epi16"
-  | OCmpEq => "_mm256_cmpeq_epi16"
-  end.
-
-Definition avx512_op (o : kop) : string :=
-  match o with
-  | OAnd => "_mm512_and_si512" | OOr => "_mm512_or_si512"
-  | OXor => "_mm512_xor_si512" | OAndNot => "_mm512_andnot_si512"
-  | OAdd => "_mm512_add_epi16" | OSub => "_mm512_sub_epi16"
-  | OAddSat => "_mm512_adds_epi16" | OMaxS => "_mm512_max_epi16"
-  | OCmpEq => "_mm512_cmpeq_epi16_mask"
-  end.
-
-Definition neon_op (o : kop) : string :=
-  match o with
-  | OAnd => "vandq_u16" | OOr => "vorrq_u16" | OXor => "veorq_u16"
-  | OAndNot => "vbicq_u16" | OAdd => "vaddq_u16" | OSub => "vsubq_u16"
-  | OAddSat => "vqaddq_s16" | OMaxS => "vmaxq_s16" | OCmpEq => "vceqq_u16"
-  end.
-
-(* NEON signed op on unsigned lanes. *)
-Definition neon_signed (f : string) (args : list string) : string :=
-  call "vreinterpretq_u16_s16"
-       [call f (map (fun a => call "vreinterpretq_s16_u16" [a]) args)].
-
-Definition pr_bin (i : isa) (o : kop) (a b : string) : string :=
-  match i with
-  | IScalar => call (scalar_op o) [a; b]
-  | IAvx2   => call (avx2_op o) [a; b]
-  | IAvx512 =>
-      match o with
-      | OCmpEq => call "_mm512_movm_epi16" [call (avx512_op o) [a; b]]
-      | _ => call (avx512_op o) [a; b]
-      end
-  | INeon =>
-      match o with
-      | OAndNot => call (neon_op o) [b; a]
-      | OAddSat | OMaxS => neon_signed (neon_op o) [a; b]
-      | _ => call (neon_op o) [a; b]
-      end
-  end.
-
-Definition pr_sra (i : isa) (n : Z) (a : string) : string :=
-  match i with
-  | IScalar => call "ptlf_sra16" [a; zstr n]
-  | IAvx2   => call "_mm256_srai_epi16" [a; zstr n]
-  | IAvx512 => call "_mm512_srai_epi16" [a; zstr n]
-  | INeon   => call "vreinterpretq_u16_s16"
-                    [call "vshrq_n_s16" [call "vreinterpretq_s16_u16" [a]; zstr n]]
-  end.
-
-Definition pr_const (i : isa) (z : Z) : string :=
-  match i with
-  | IScalar => cat ["(uint16_t)"; zstr (u16 z)]
-  | IAvx2   => call "_mm256_set1_epi16" [zstr (s16 (u16 z))]
-  | IAvx512 => call "_mm512_set1_epi16" [zstr (s16 (u16 z))]
-  | INeon   => call "vdupq_n_u16" [zstr (u16 z)]
-  end.
-
-Fixpoint pr (i : isa) (e : kexpr) : string :=
+Fixpoint pr (e : kexpr) : string :=
   match e with
   | KX          => "x"
   | KP          => "p"
-  | KConst z    => pr_const i z
-  | KAnd a b    => pr_bin i OAnd (pr i a) (pr i b)
-  | KOr a b     => pr_bin i OOr (pr i a) (pr i b)
-  | KXor a b    => pr_bin i OXor (pr i a) (pr i b)
-  | KAndNot a b => pr_bin i OAndNot (pr i a) (pr i b)
-  | KAdd a b    => pr_bin i OAdd (pr i a) (pr i b)
-  | KSub a b    => pr_bin i OSub (pr i a) (pr i b)
-  | KAddSat a b => pr_bin i OAddSat (pr i a) (pr i b)
-  | KMaxS a b   => pr_bin i OMaxS (pr i a) (pr i b)
-  | KSra n a    => pr_sra i n (pr i a)
-  | KCmpEq a b  => pr_bin i OCmpEq (pr i a) (pr i b)
+  | KConst z    => cat ["(uint16_t)"; zstr (u16 z)]
+  | KAnd a b    => pr_bin "ptlf_and16" (pr a) (pr b)
+  | KOr a b     => pr_bin "ptlf_or16" (pr a) (pr b)
+  | KXor a b    => pr_bin "ptlf_xor16" (pr a) (pr b)
+  | KAndNot a b => pr_bin "ptlf_andnot16" (pr a) (pr b)
+  | KAdd a b    => pr_bin "ptlf_add16" (pr a) (pr b)
+  | KSub a b    => pr_bin "ptlf_sub16" (pr a) (pr b)
+  | KAddSat a b => pr_bin "ptlf_adds16" (pr a) (pr b)
+  | KMaxS a b   => pr_bin "ptlf_maxs16" (pr a) (pr b)
+  | KSra n a    => call "ptlf_sra16" [pr a; zstr n]
+  | KCmpEq a b  => pr_bin "ptlf_cmpeq16" (pr a) (pr b)
   end.
 
 (* --------------------------------------------------------------------- *)
 (* 4. Headers                                                            *)
 (* --------------------------------------------------------------------- *)
-
-Definition pr_load (i : isa) : string :=
-  match i with
-  | IScalar => "src[i]"
-  | IAvx2   => "_mm256_loadu_si256((const __m256i *)(src + i))"
-  | IAvx512 => "_mm512_loadu_si512((const void *)(src + i))"
-  | INeon   => "vld1q_u16(src + i)"
-  end.
-
-Definition pr_store (i : isa) (v : string) : string :=
-  match i with
-  | IScalar => cat ["dst[i] = "; v]
-  | IAvx2   => cat ["_mm256_storeu_si256((__m256i *)(dst + i), "; v; ")"]
-  | IAvx512 => cat ["_mm512_storeu_si512((void *)(dst + i), "; v; ")"]
-  | INeon   => cat ["vst1q_u16(dst + i, "; v; ")"]
-  end.
-
-Definition pr_set1 (i : isa) (s : string) : string :=
-  match i with
-  | IScalar => s
-  | IAvx2   => cat ["_mm256_set1_epi16((short)"; s; ")"]
-  | IAvx512 => cat ["_mm512_set1_epi16((short)"; s; ")"]
-  | INeon   => cat ["vdupq_n_u16("; s; ")"]
-  end.
 
 Definition fname (k : kernel) (suffix : string) : string :=
   cat ["ptlf_"; k_name k; "_"; suffix].
@@ -250,13 +127,14 @@ Definition array_sig (k : kernel) (name p : string) : string :=
   cat ["static inline void "; name;
        "(uint16_t * dst, const uint16_t * src, size_t n"; sig_tail k p; ") {"].
 
-Definition pr_kernel_scalar (k : kernel) : string :=
+(* One lane function and one plain loop per kernel, no intrinsics. *)
+Definition pr_kernel (k : kernel) : string :=
   lines [
     cat ["static inline uint16_t "; fname k "1"; "(uint16_t x"; sig_tail k "p"; ") {"];
-    cat ["    return "; pr IScalar (k_body k); ";"];
+    cat ["    return "; pr (k_body k); ";"];
     "}";
     "";
-    array_sig k (fname k "scalar") "p";
+    array_sig k (cat ["ptlf_"; k_name k]) "p";
     "    for (size_t i = 0; i < n; i++) {";
     cat ["        dst[i] = "; fname k "1"; "(src[i]"; arg_tail k "p"; ");"];
     "    }";
@@ -264,26 +142,9 @@ Definition pr_kernel_scalar (k : kernel) : string :=
     ""
   ].
 
-Definition pr_kernel_vec (i : isa) (k : kernel) : string :=
-  let w := zstr (isa_lanes i) in
-  lines (app
-    [array_sig k (fname k (isa_name i)) "p0"]
-    (app
-      (if k_param k
-       then [cat ["    const "; isa_vec i; " p = "; pr_set1 i "p0"; ";"]]
-       else [])
-      [ "    size_t i = 0;";
-        cat ["    for (; i + "; w; " <= n; i += "; w; ") {"];
-        cat ["        const "; isa_vec i; " x = "; pr_load i; ";"];
-        cat ["        "; pr_store i (pr i (k_body k)); ";"];
-        "    }";
-        "    for (; i < n; i++) {";
-        cat ["        dst[i] = "; fname k "1"; "(src[i]"; arg_tail k "p0"; ");"];
-        "    }";
-        "}";
-        "" ])).
-
 Definition banner : list string := [
+  "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
+  "// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.";
   "// Generated by docs/ptlf-spec/ptlf_emit.v from ptlf_kernel.v. Do not edit.";
   "// Each kernel is proved equal to its spec op on every 16-bit code.";
   "#pragma once";
@@ -313,57 +174,21 @@ Definition scalar_prelude : list string := [
   ""
 ].
 
-Definition header (i : isa) : string :=
-  match i with
-  | IScalar =>
-      cat [lines (app banner scalar_prelude); cat (map pr_kernel_scalar kernels)]
-  | _ =>
-      cat [lines (app banner [
-             cat ["#include "; isa_include i];
-             "";
-             "#include ""../scalar/ptlf_kernels.h""";
-             "" ]);
-           cat (map (pr_kernel_vec i) kernels)]
-  end.
-
-Definition dispatch_case (kw : string) (i : isa) : list string := [
-  cat [kw; " "; isa_guard i];
-  cat ["#include """; isa_name i; "/ptlf_kernels.h"""];
-  cat ["#define PTLF_ISA """; isa_name i; """"];
-  cat ["#define PTLF_KERNEL(name) ptlf_##name##_"; isa_name i]
+Definition rung_delta_lines : list string := [
+  "// Lane parameter of ptlf_shift_rung for a shift of dq rungs.";
+  "static inline uint16_t ptlf_rung_delta(int dq) {";
+  cat ["    if (dq < "; zstr (- RUNG_SAT); ") { dq = "; zstr (- RUNG_SAT); "; }"];
+  cat ["    if (dq > "; zstr RUNG_SAT; ") { dq = "; zstr RUNG_SAT; "; }"];
+  cat ["    int d = dq * "; zstr RUNGS16; ";"];
+  "    if (d > 32767) { d = 32767; }";
+  "    return (uint16_t)d;";
+  "}";
+  ""
 ].
 
-Definition pr_wrapper (k : kernel) : string :=
-  lines [
-    array_sig k (cat ["ptlf_"; k_name k]) "p";
-    cat ["    PTLF_KERNEL("; k_name k; ")(dst, src, n"; arg_tail k "p"; ");"];
-    "}";
-    ""
-  ].
-
-Definition dispatch_header : string :=
-  cat [
-    lines (app banner (app
-      ["#include ""scalar/ptlf_kernels.h"""; ""]
-      (app (dispatch_case "#if" IAvx512)
-      (app (dispatch_case "#elif" IAvx2)
-      (app (dispatch_case "#elif" INeon)
-      [ "#else";
-        "#define PTLF_ISA ""scalar""";
-        "#define PTLF_KERNEL(name) ptlf_##name##_scalar";
-        "#endif";
-        "";
-        "// Lane parameter of ptlf_shift_rung for a shift of dq rungs.";
-        "static inline uint16_t ptlf_rung_delta(int dq) {";
-        cat ["    if (dq < "; zstr (- RUNG_SAT); ") { dq = "; zstr (- RUNG_SAT); "; }"];
-        cat ["    if (dq > "; zstr RUNG_SAT; ") { dq = "; zstr RUNG_SAT; "; }"];
-        cat ["    int d = dq * "; zstr RUNGS16; ";"];
-        "    if (d > 32767) { d = 32767; }";
-        "    return (uint16_t)d;";
-        "}";
-        "" ])))));
-    cat (map pr_wrapper kernels)
-  ].
+Definition header : string :=
+  cat [lines (app banner (app scalar_prelude rung_delta_lines));
+       cat (map pr_kernel kernels)].
 
 (* Edge codes, then 180 codes from a 31-bit LCG. *)
 Definition tv_edges : list Z := [
@@ -411,7 +236,9 @@ Definition tv_kernel (k : kernel) : list string :=
 
 Definition tv_header : string :=
   lines (app
-    [ "// Generated by docs/ptlf-spec/ptlf_emit.v. Do not edit.";
+    [ "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
+      "// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.";
+      "// Generated by docs/ptlf-spec/ptlf_emit.v. Do not edit.";
       "// Outputs are computed by the spec ops of ptlf_ops.v and ptlf_mformats.v.";
       "#pragma once";
       "";
@@ -425,10 +252,6 @@ Definition tv_header : string :=
 
 (* Path under ggml/src/ptlf, and the file text. *)
 Definition ptlf_files : list (string * string) := [
-  ("scalar/ptlf_kernels.h", header IScalar);
-  ("avx2/ptlf_kernels.h",   header IAvx2);
-  ("avx512/ptlf_kernels.h", header IAvx512);
-  ("neon/ptlf_kernels.h",   header INeon);
-  ("ptlf.h",                dispatch_header);
-  ("ptlf_test_vectors.h",   tv_header)
+  ("ptlf.h",              header);
+  ("ptlf_test_vectors.h", tv_header)
 ].
