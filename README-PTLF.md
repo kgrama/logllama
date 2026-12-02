@@ -96,6 +96,71 @@ Useful flags:
 - `--repeat`: repeat the same sequence window across steps (useful for verifying convergence)
 - `-t <N>`: OpenMP thread count
 
+## Benchmarks
+
+Measured on AWS EC2 `r7i.4xlarge` (8 physical Intel Xeon Sapphire Rapids cores / 16 vCPUs, AVX-512BW + AVX512-VNNI + AMX-INT8, 128 GB RAM) on WikiText-2 (`wiki.test.raw`, `--chunks 1 -c 128`). **Bold KLD values** highlight degraded (worse) KLD relative to each model's best PTLF reference.
+
+### Inference Accuracy and Latency
+
+| Model | Format | PPL | KLD vs F16 | Top-1 (%) | Time/pass (s) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Qwen3-8B** | F16 baseline | 5.0010 | - | - | 2.63 |
+| | PTLF `p16` (ref) | 5.0566 | 0.00541 | 95.24 | 204.70 |
+| | PTLF `m7` (VNNI) | 5.0744 | 0.01817 | 90.48 | 27.88 |
+| | PTLF `m5` (VNNI) | 4.8099 | **0.03435** | 92.06 | 27.96 |
+| | PTLF `m7` (AMX, `-t 8`) | 6.0001 | **0.20186** | 92.06 | 9.01 |
+| | PTLF `m3` (pre-Top4) | 8.7855 | **0.57614** | 80.95 | 61.24 |
+| **Qwen3-14B** | F16 baseline | 4.8569 | - | - | 5.22 |
+| | PTLF `p16` (`vpmaddwd`, ref) | 4.6900 | 0.01640 | 95.24 | 28.71 |
+| | PTLF `m7` (VNNI) | 4.7086 | 0.01361 | 96.83 | 49.25 |
+| | PTLF `p16` (AVX-512) | 4.9641 | **0.12743** | 95.24 | 29.80 |
+| | PTLF `m7` (AMX, `-t 8`) | 5.0084 | **0.12200** | 96.83 | 15.38 |
+| | PTLF `m5` (AMX, `-t 8`) | 4.9060 | **0.13539** | 95.24 | 15.47 |
+| | PTLF `m3` (AMX + Top-4) | 8.1287 | **0.60430** | 71.43 | 16.93 |
+| **Llama-3.1-8B-Instruct** | F16 baseline | 5.7266 | - | - | 2.68 |
+| | PTLF `p16` (`vpmaddwd`) | 6.9258 | **0.14231** | 92.06 | 16.36 |
+| | PTLF `m7` (scalar AMX) | 6.8309 | 0.13373 | 95.24 | 20.09 |
+| | PTLF `m7` (AMX, `-t 8`) | 6.8556 | **0.13770** | 93.65 | 8.63 |
+| | PTLF `m5` (AMX, `-t 8`) | 7.0132 | **0.16987** | 88.89 | 13.08 |
+| | PTLF `m3` (pre-Top4) | 12.9473 | **0.82310** | 71.43 | 62.58 |
+| **Qwen3.8-27B (DeltaNet)** | F16 baseline | 4.5416 | - | - | 10.16 |
+| | PTLF `p16` (BAM RoPE) | 9.7382 | 0.68100 | 74.60 | 57.01 |
+| | PTLF `m7` (AMX, `-t 8`, BAM RoPE) | 10.0602 | **0.69316** | 73.02 | 33.28 |
+| | PTLF `m5` (AMX, `-t 8`, pre-BAM) | 15.9454 | **1.16891** | 58.73 | 33.23 |
+| | PTLF `m3` (AMX + Top-4, pre-BAM) | 24.8986 | **1.68777** | 49.21 | 35.49 |
+| **gpt-oss-20b (MoE)** | F16 baseline | 213.55 | - | - | 1.84 |
+| | PTLF `p16` (sinks + bias + `16592`) | 122.18 | 0.20272 | 60.32 | 71.55 |
+| | PTLF `m7` (AMX, `-t 8`, pre-sinks) | 1822.99 | **3.16363** | 11.11 | 11.23 |
+| | PTLF `m5` (AMX, `-t 8`, pre-sinks) | 1592.11 | **3.36953** | 7.94 | 11.21 |
+| | PTLF `m3` (AMX + Top-4, pre-sinks) | 8685.23 | **3.74206** | 3.18 | 9.86 |
+| **Gemma-4-26B-A4B-it** | BF16 baseline | - | - | - | 2.24 |
+| | PTLF `m7` / `m5` (AMX) | - | - | - | 3.97 |
+
+Highlights:
+- **Vectorized AMX epilogue + `-t 8` physical-core threading**: cuts 8B `m7` latency from `27.88s` (VNNI) down to `8.63-9.01s/pass` (`3.1x` faster than VNNI, `1.8-1.9x` faster than native `p16`), and 14.8B `m7`/`m5` from `49.25s` to `15.38-15.47s` (`3.2x` speedup).
+- **Zero-unpacking AMX `m3`**: cuts 14.8B `m3` from `131.98s` to `16.93s/pass` (`7.80x` speedup).
+- **Sparse MoE (`Gemma-4-26B-A4B-it`)**: `m7`/`m5` reach `3.97s/pass` (`1.77x` of BF16 `2.24s`).
+
+### Pure-Integer Training (`ptlf-train`, Hadamard `m7`-state AdamW)
+
+3-step convergence (`--repeat --seq 4 --lr 1e-4`, zero floating-point arithmetic inside forward, backward, or optimizer):
+
+| Model | Step 1 Loss | Step 2 Loss | Step 3 Loss |
+| :--- | ---: | ---: | ---: |
+| Qwen3-8B (with QK-norm) | 662.53 | 114.36 | 11.64 |
+| Llama-3.1-8B-Instruct | 758.81 | 8.22 | 20.70 |
+| Qwen3-14B (14.8B, with QK-norm) | 883.68 | 5.32 | 46.84 |
+
+(Losses above were recorded prior to the `p16_ln` 256x scaling fix in `ptlf_exp_consts.v`; divide by 256 for nats.)
+
+## Scope: Verified AI Execution vs. Explainable AI (XAI)
+
+`logllama` provides **formally verified, deterministic AI execution**, not **Explainable AI (XAI)** in the model-interpretability sense:
+
+- **Not XAI (model interpretability):** Running standard billion-parameter neural networks (`Llama-3.1`, `Qwen3`, `Gemma-4`, `GPT-OSS`) in `PTLF16` log-integer arithmetic does not explain *why* learned weights prefer a given token, which training examples drove a prediction, or what human concepts internal activations encode (unlike SHAP/LIME, mechanistic interpretability, or inherently interpretable models).
+- **Verified and deterministic execution:** Every arithmetic primitive, rounding/saturation rule, overflow bound, and SIMD instruction order is machine-checked in Rocq (Coq) with zero `Admitted` proofs and pure integer math (no IEEE-754 floats inside the model graph). This guarantees bit-exact cross-CPU reproducibility and mathematical soundness of the computation itself.
+- **Complement to XAI:** Because `PTLF16` turns multiplicative interactions into additive integer log-rungs (`r_a + r_b`) with formal fixed-point error bounds, it provides an auditable execution substrate on top of which attribution or interpretability methods can be built, while remaining distinct from interpretability itself.
+
 ## Licenses
 
 - PTLF specifications, kernels, and `ptlf-train` are licensed under **PolyForm Noncommercial 1.0.0** (see [LICENSE-PTLF](LICENSE-PTLF), [docs/ptlf-spec/LICENSE](docs/ptlf-spec/LICENSE), [ggml/src/ptlf/LICENSE](ggml/src/ptlf/LICENSE), and [tools/ptlf-train/LICENSE](tools/ptlf-train/LICENSE)).

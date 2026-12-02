@@ -249,7 +249,7 @@ Qed.
 (* --------------------------------------------------------------------- *)
 
 (* PTLF16 code for 1 / ln(T) ~ 1.642579 (nearest to 1.641018 = BIAS16 + 196). *)
-Definition INV_LN_T16 : Z := 16580.
+Definition INV_LN_T16 : Z := 16592.
 
 (* Convert a PTLF16 code t = x / ln(T) into a biased PTLF16 exponent
    for exp(x) = T^(x / ln T), using small Z[T] power tpow q_t (no 32-bit acc). *)

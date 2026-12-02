@@ -1638,5 +1638,147 @@ Qed.
 
 End Top1HadamardCorr.
 
+(* ===================================================================== *)
+(* 7. Intel AMX-INT8 (_tile_dpbusd, 16x16x32) B-tile packing & partition *)
+(* ===================================================================== *)
 
+Section AMX_Tile.
 
+Open Scope nat_scope.
+
+(* AMX VNNI B-tile layout: 8 K-groups x 16 rows x 4 bytes = 512 bytes. *)
+Definition amx_b_idx (k4 ri j : nat) : nat := k4 * 64 + ri * 4 + j.
+
+Theorem amx_b_idx_in_range : forall k4 ri j,
+  k4 < 8 -> ri < 16 -> j < 4 -> amx_b_idx k4 ri j < 512.
+Proof. intros k4 ri j Hk Hr Hj. unfold amx_b_idx. lia. Qed.
+
+Theorem amx_b_idx_injective : forall k4 ri j k4' ri' j',
+  k4 < 8 -> ri < 16 -> j < 4 ->
+  k4' < 8 -> ri' < 16 -> j' < 4 ->
+  amx_b_idx k4 ri j = amx_b_idx k4' ri' j' ->
+  k4 = k4' /\ ri = ri' /\ j = j'.
+Proof.
+  intros k4 ri j k4' ri' j' Hk Hr Hj Hk' Hr' Hj' H.
+  unfold amx_b_idx in H.
+  assert (k4 = k4') by lia.
+  assert (ri = ri') by lia.
+  lia.
+Qed.
+
+Theorem amx_b_idx_surjective : forall idx,
+  idx < 512 ->
+  exists k4 ri j, k4 < 8 /\ ri < 16 /\ j < 4 /\ amx_b_idx k4 ri j = idx.
+Proof.
+  intros idx Hidx.
+  exists (idx / 64), ((idx / 4) mod 16), (idx mod 4).
+  pose proof (Nat.div_mod idx 64 ltac:(lia)) as Hdm64.
+  pose proof (Nat.mod_upper_bound idx 64 ltac:(lia)) as Hmb64.
+  pose proof (Nat.div_mod (idx mod 64) 4 ltac:(lia)) as Hdm4.
+  pose proof (Nat.mod_upper_bound (idx mod 64) 4 ltac:(lia)) as Hmb4.
+  assert (Hk4 : idx / 64 < 8) by (apply Nat.Div0.div_lt_upper_bound; lia).
+  assert (Hri : (idx / 4) mod 16 < 16) by (apply Nat.mod_upper_bound; lia).
+  assert (Hj  : idx mod 4 < 4) by (apply Nat.mod_upper_bound; lia).
+  assert (Heq1 : idx / 4 = (idx / 64) * 16 + (idx mod 64) / 4).
+  { rewrite Hdm64 at 1.
+    replace (64 * (idx / 64)) with (((idx / 64) * 16) * 4) by lia.
+    rewrite Nat.div_add_l by lia. lia. }
+  assert (Heq2 : (idx / 4) mod 16 = (idx mod 64) / 4).
+  { rewrite Heq1, Nat.add_comm, Nat.Div0.mod_add.
+    apply Nat.mod_small. apply Nat.Div0.div_lt_upper_bound; lia. }
+  assert (Heq3 : idx mod 4 = (idx mod 64) mod 4).
+  { rewrite Hdm64 at 1.
+    replace (64 * (idx / 64)) with (((idx / 64) * 16) * 4) by lia.
+    rewrite Nat.add_comm, Nat.Div0.mod_add. reflexivity. }
+  unfold amx_b_idx.
+  split; [exact Hk4 | split; [exact Hri | split; [exact Hj | lia]]].
+Qed.
+
+(* Inverse lookup: packed B-tile byte at idx recovers exact weight (ri, k). *)
+Definition amx_pack_b (w : nat -> nat -> Z) (idx : nat) : Z :=
+  w ((idx / 4) mod 16) ((idx / 64) * 4 + idx mod 4).
+
+Theorem amx_b_recovers_weight : forall w k4 ri j,
+  k4 < 8 -> ri < 16 -> j < 4 ->
+  amx_pack_b w (amx_b_idx k4 ri j) = w ri (k4 * 4 + j).
+Proof.
+  intros w k4 ri j Hk Hr Hj. unfold amx_pack_b, amx_b_idx.
+  assert (Hdiv64 : (k4 * 64 + ri * 4 + j) / 64 = k4).
+  { rewrite <- Nat.add_assoc, Nat.div_add_l by lia.
+    rewrite Nat.div_small by lia. lia. }
+  assert (Hdiv4 : (k4 * 64 + ri * 4 + j) / 4 = k4 * 16 + ri).
+  { replace (k4 * 64 + ri * 4 + j) with ((k4 * 16 + ri) * 4 + j) by lia.
+    rewrite Nat.div_add_l by lia. rewrite Nat.div_small by exact Hj. lia. }
+  assert (Hmod16 : (k4 * 16 + ri) mod 16 = ri).
+  { rewrite Nat.add_comm, Nat.Div0.mod_add. apply Nat.mod_small. exact Hr. }
+  assert (Hmod4 : (k4 * 64 + ri * 4 + j) mod 4 = j).
+  { replace (k4 * 64 + ri * 4 + j) with ((k4 * 16 + ri) * 4 + j) by lia.
+    rewrite Nat.add_comm, Nat.Div0.mod_add. apply Nat.mod_small. exact Hj. }
+  rewrite Hdiv64, Hdiv4, Hmod16, Hmod4. reflexivity.
+Qed.
+
+(* Splitting a 32-element Z sum into 8 K-groups of 4 elements. *)
+Lemma zsum_split4 : forall (f : nat -> Z) m,
+  zsum (fun k4 => zsum (fun j => f (k4 * 4 + j)) 4) m = zsum f (m * 4).
+Proof.
+  intros f m. induction m as [|m IH]; [reflexivity|].
+  change (zsum (fun k4 : nat => zsum (fun j : nat => f (k4 * 4 + j)) 4) (S m))
+    with (Z.add (zsum (fun k4 : nat => zsum (fun j : nat => f (k4 * 4 + j)) 4) m)
+                (zsum (fun j : nat => f (m * 4 + j)) 4)).
+  rewrite IH.
+  replace (S m * 4) with (S (S (S (S (m * 4))))) by lia.
+  cbn [zsum].
+  replace (m * 4 + 0) with (m * 4) by lia.
+  replace (m * 4 + 1) with (S (m * 4)) by lia.
+  replace (m * 4 + 2) with (S (S (m * 4))) by lia.
+  replace (m * 4 + 3) with (S (S (S (m * 4)))) by lia.
+  lia.
+Qed.
+
+Lemma zsum_ext_Z : forall (f g : nat -> Z) n,
+  (forall i, i < n -> f i = g i) -> zsum f n = zsum g n.
+Proof.
+  intros f g n. induction n as [|n IH]; intro H; [reflexivity|].
+  cbn [zsum]. rewrite IH by (intros; apply H; lia). rewrite H by lia. reflexivity.
+Qed.
+
+(* AMX _tile_dpbusd computes the exact 32-element dot product per (ti, ri). *)
+Theorem amx_dpbusd_exact_dot : forall (x : nat -> Z) (w : nat -> nat -> Z) ri,
+  ri < 16 ->
+  (zsum (fun k4 => zsum (fun j => (x (k4 * 4 + j)%nat + 128) * amx_pack_b w (amx_b_idx k4 ri j)) 4) 8
+   - 128 * zsum (fun k => w ri k) 32 =
+   zsum (fun k => x k * w ri k) 32)%Z.
+Proof.
+  intros x w ri Hri.
+  assert (Hrew : zsum (fun k4 => zsum (fun j => ((x (k4 * 4 + j)%nat + 128) * amx_pack_b w (amx_b_idx k4 ri j))%Z) 4) 8 =
+                 zsum (fun k => ((x k + 128) * w ri k)%Z) 32).
+  { replace 32 with (8 * 4) by reflexivity.
+    rewrite <- (zsum_split4 (fun k => ((x k + 128) * w ri k)%Z) 8).
+    apply zsum_ext_Z. intros k4 Hk4.
+    apply zsum_ext_Z. intros j Hj.
+    rewrite amx_b_recovers_weight by lia. reflexivity. }
+  rewrite Hrew.
+  apply dpbusd_shift_identity.
+Qed.
+
+(* Disjoint cover of [r0, r1) x [0, nt) by AMX prefix / main 16x16 / token tail / suffix. *)
+Theorem amx_row_token_partition : forall r0 r1 ra_s ra_e nt t_amx r t,
+  r0 <= ra_s -> ra_s <= ra_e -> ra_e <= r1 -> t_amx <= nt ->
+  r0 <= r < r1 -> t < nt ->
+  (r0 <= r < ra_s /\ t < nt) \/
+  (ra_s <= r < ra_e /\ t < t_amx) \/
+  (ra_s <= r < ra_e /\ t_amx <= t < nt) \/
+  (ra_e <= r < r1 /\ t < nt).
+Proof. intros. lia. Qed.
+
+Theorem amx_row_token_disjoint : forall r0 r1 ra_s ra_e nt t_amx r t,
+  ra_s <= ra_e ->
+  ~ ((r0 <= r < ra_s /\ t < nt) /\ (ra_s <= r < ra_e /\ t < t_amx)) /\
+  ~ ((r0 <= r < ra_s /\ t < nt) /\ (ra_s <= r < ra_e /\ t_amx <= t < nt)) /\
+  ~ ((r0 <= r < ra_s /\ t < nt) /\ (ra_e <= r < r1 /\ t < nt)) /\
+  ~ ((ra_s <= r < ra_e /\ t < t_amx) /\ (ra_s <= r < ra_e /\ t_amx <= t < nt)) /\
+  ~ ((ra_s <= r < ra_e /\ t < t_amx) /\ (ra_e <= r < r1 /\ t < nt)) /\
+  ~ ((ra_s <= r < ra_e /\ t_amx <= t < nt) /\ (ra_e <= r < r1 /\ t < nt)).
+Proof. intros. (repeat split); intros [[? ?] [? ?]]; lia. Qed.
+
+End AMX_Tile.

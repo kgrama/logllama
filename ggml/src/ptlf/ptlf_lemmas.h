@@ -15,7 +15,7 @@
 #define PTLF_ONE16       16384
 #define PTLF_CORR_BPW    7
 #define PTLF_ADD_CUTOFF  14
-#define PTLF_INV_LN_T16  16580
+#define PTLF_INV_LN_T16  16592
 
 typedef struct { uint8_t neg; uint8_t mag; } ptlf_m32_elem_t;
 typedef struct { uint16_t scale; uint8_t len; uint8_t qs[32]; } ptlf_m32_block_t;
@@ -301,6 +301,25 @@ static inline uint16_t p16_of_pos_int(int32_t n) {
     int32_t s = n << 11;
     while (s >= 3767) { s = ((s >> 4) * 2227) >> 8; ++q; }
     return p16_encode_mant(0, q, s << 11);
+}
+/* Exact PTLF16 natural log: ln(T^((r - BIAS16)/256)) = (r - BIAS16) / (256 / ln(T)) (ptlf_deltanet.v: r_ln_ptlf_scale) */
+/* 256 / ln(T) = 420.1006 -> PTLF16 code 18922 */
+static inline uint16_t p16_ln(uint16_t c) {
+    uint16_t r = p16_code_r(c);
+    if (r == 0) return (uint16_t)(PTLF_SIGN16 | PTLF_CODE_MAX16);
+    int32_t d = (int32_t)r - PTLF_BIAS16;
+    if (d == 0) return 0;
+    uint16_t abs_d = p16_of_pos_int(d < 0 ? -d : d);
+    uint16_t res = p16_div(abs_d, 18922);
+    return (d < 0) ? p16_neg(res) : res;
+}
+/* Overflow-free pure-PTLF16 softplus (ptlf_deltanet.v: r_softplus_stable) */
+static inline uint16_t p16_softplus(uint16_t x) {
+    if (p16_code_r(x) == 0) return p16_ln(p16_of_pos_int(2));
+    if (!p16_code_neg(x)) {
+        return p16_add(x, p16_ln(p16_add(PTLF_ONE16, p16_exp(p16_neg(x)))));
+    }
+    return p16_ln(p16_add(PTLF_ONE16, p16_exp(x)));
 }
 
 static inline int32_t had_trib_exp_c(int k) { static const int32_t t[6] = {0,1,1,2,2,3}; return t[k < 5 ? k : 5]; }

@@ -156,8 +156,10 @@ typedef struct {
     int8_t            * corr_i8;
     uint16_t          * corr_scales;
     int16_t           * corr_qsums;
+    int                 corr_k;
     uint16_t          * corr_rots;
     uint16_t          * sum_rots;
+    int8_t            * amx_b;
 } ptlf_quant_tensor_t;
 
 static inline void ptlf_m7_vec_free(ptlf_m7_vec_t * v) {
@@ -178,6 +180,7 @@ static inline void ptlf_quant_tensor_free(ptlf_quant_tensor_t * t) {
         free(t->corr_qsums);  t->corr_qsums  = NULL;
         free(t->corr_rots);   t->corr_rots   = NULL;
         free(t->sum_rots);    t->sum_rots    = NULL;
+        free(t->amx_b);       t->amx_b       = NULL;
     }
 }
 
@@ -267,7 +270,7 @@ static inline void ptlf_m7_pack_vec(ptlf_m7_vec_t * out, const uint16_t * v, siz
 
 static inline uint16_t ptlf_m7_dot_blocks(const ptlf_m32_block_t * xb, const uint16_t * xc, const ptlf_m32_block_t * yb, const uint16_t * yc, size_t nb) {
     (void) xc; (void) yc;
-    uint16_t acc_buf[256];
+    uint16_t acc_buf[256] = {0};
     uint16_t * acc_ptr = (nb <= 256) ? acc_buf : (uint16_t *) malloc(nb * sizeof(uint16_t));
     for (size_t b = 0; b < nb; ++b) {
         uint16_t rel_buf[32];
@@ -383,7 +386,7 @@ static inline ptlf_radix_m7_node_t * ptlf_radix_m7_get_or_add(ptlf_radix_m7_node
 }
 
 typedef struct { size_t n_cols; uint16_t eps; const uint16_t * gamma; } ptlf_rmsnorm_args_t;
-typedef struct { int head_dim; float freq_base; int rope_type; } ptlf_rope_args_t;
+typedef struct { int head_dim; int n_rot; int rope_type; const uint32_t * rope_step; const uint16_t * sin_qtr; } ptlf_rope_args_t;
 typedef struct { const uint16_t * data; size_t n_rows; size_t n_cols; } ptlf_native_tensor_t;
 
 /* Native PTLF16 radix prefix KV cache */
@@ -451,11 +454,50 @@ typedef struct {
 typedef struct {
     const uint16_t         * attn_norm;
     const uint16_t         * ffn_norm;
+    const uint16_t         * attn_post_norm;
+    const uint16_t         * ffn_post_norm;
     const uint16_t         * attn_q_norm;
     const uint16_t         * attn_k_norm;
+    int                      use_geglu;
+    int                      has_q_gate;
+    int                      is_recr;
+    int                      dn_d_conv;
+    int                      dn_head_k_dim;
+    int                      dn_head_v_dim;
+    int                      dn_n_k_heads;
+    int                      dn_n_v_heads;
+    uint16_t                 dn_eps;
+    const uint16_t         * ssm_conv1d;
+    const uint16_t         * ssm_dt;
+    const uint16_t         * ssm_a;
+    const uint16_t         * ssm_norm;
+    ptlf_quant_tensor_t      wqkv;
+    ptlf_quant_tensor_t      wqkv_gate;
+    ptlf_quant_tensor_t      wqkv_z;
+    ptlf_quant_tensor_t      ssm_beta;
+    ptlf_quant_tensor_t      ssm_alpha;
+    ptlf_quant_tensor_t      ssm_ba;
+    ptlf_quant_tensor_t      ssm_out;
+    ptlf_native_tensor_t     wqkv_raw;
+    ptlf_native_tensor_t     wqkv_gate_raw;
+    ptlf_native_tensor_t     wqkv_z_raw;
+    ptlf_native_tensor_t     ssm_beta_raw;
+    ptlf_native_tensor_t     ssm_alpha_raw;
+    ptlf_native_tensor_t     ssm_ba_raw;
+    ptlf_native_tensor_t     ssm_out_raw;
+    uint16_t               * dn_conv_state;
+    uint16_t               * dn_rec_state;
     const uint16_t         * bq;
     const uint16_t         * bk;
     const uint16_t         * bv;
+    const uint16_t         * bo;
+    const uint16_t         * attn_sinks;
+    const uint16_t         * ffn_gate_inp_b;
+    const uint16_t         * w_gate_exps_b;
+    const uint16_t         * w_up_exps_b;
+    const uint16_t         * w_down_exps_b;
+    uint16_t                 swiglu_alpha;
+    uint16_t                 swiglu_limit;
     ptlf_quant_tensor_t      wq;
     ptlf_quant_tensor_t      wk;
     ptlf_quant_tensor_t      wv;
@@ -496,9 +538,35 @@ typedef struct {
     struct ggml_tensor     * t_pos_cur;
     ptlf_rmsnorm_args_t      attn_norm_args;
     ptlf_rmsnorm_args_t      ffn_norm_args;
+    ptlf_rmsnorm_args_t      attn_post_norm_args;
+    ptlf_rmsnorm_args_t      ffn_post_norm_args;
     ptlf_rmsnorm_args_t      q_norm_args;
     ptlf_rmsnorm_args_t      k_norm_args;
     ptlf_moe_route_args_t    moe_route_args;
+    const uint16_t         * ffn_pre_norm_2;
+    const uint16_t         * ffn_post_norm_1;
+    const uint16_t         * ffn_post_norm_2;
+    const uint16_t         * ffn_gate_inp_s;
+    const uint16_t         * out_scale;
+    ptlf_rmsnorm_args_t      ffn_pre_norm_2_args;
+    ptlf_rmsnorm_args_t      ffn_post_norm_1_args;
+    ptlf_rmsnorm_args_t      ffn_post_norm_2_args;
+    ptlf_rmsnorm_args_t      moe_router_norm_args;
+    int                      kv_src_layer;
+    ptlf_native_tensor_t     laurel_l_raw;
+    ptlf_native_tensor_t     laurel_r_raw;
+    const uint16_t         * laurel_post_norm;
+    ptlf_rmsnorm_args_t      laurel_post_norm_args;
+    ptlf_native_tensor_t     per_layer_inp_gate_raw;
+    ptlf_native_tensor_t     per_layer_proj_raw;
+    const uint16_t         * per_layer_post_norm;
+    ptlf_rmsnorm_args_t      per_layer_post_norm_args;
+    ptlf_native_tensor_t     altup_correct_coef_raw;
+    const uint16_t         * altup_correct_scale;
+    ptlf_native_tensor_t     altup_predict_coef_raw;
+    ptlf_native_tensor_t     altup_router_raw;
+    const uint16_t         * altup_router_norm;
+    ptlf_rmsnorm_args_t      altup_router_norm_args;
 } ptlf_packed_layer_t;
 
 typedef struct {
@@ -509,11 +577,16 @@ typedef struct {
     int                   n_head;
     int                   n_head_kv;
     int                   head_dim;
+    int                   n_rot;
     int                   rope_type;
     int                   n_vocab;
-    float                 freq_base;
+    uint16_t              freq_base_p16;
+    uint32_t            * rope_step;
+    uint16_t            * sin_qtr;
     uint16_t              eps_p16;
     uint16_t              attn_scale;
+    uint16_t              embd_scale_p16;
+    uint16_t              final_softcap_p16;
     const uint16_t      * tok_embd;
     const uint16_t      * output_norm;
     ptlf_quant_tensor_t   output_w;
@@ -521,6 +594,14 @@ typedef struct {
     ptlf_packed_layer_t * layers;
     ptlf_rmsnorm_args_t   out_norm_args;
     ptlf_rope_args_t      rope_args;
+    int                   n_embd_per_layer;
+    const uint16_t      * per_layer_tok_embd;
+    ptlf_native_tensor_t  per_layer_model_proj_raw;
+    const uint16_t      * per_layer_proj_norm;
+    int                   n_altup;
+    int                   i_altup_act;
+    ptlf_moe_native_tensor_t altup_proj_raw;
+    ptlf_moe_native_tensor_t altup_unembd_proj_raw;
 } ptlf_packed_model_t;
 
 static inline float ptlf16_decode_f32_once(uint16_t c) {
@@ -576,12 +657,19 @@ static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct
     const size_t stride = ptlf_m7_packed_stride(n_cols);
     const int64_t t0 = n_tokens * ith / nth;
     const int64_t t1 = n_tokens * (ith + 1) / nth;
+    uint16_t * scaled = (pm->embd_scale_p16 != 0 && t0 < t1) ? (uint16_t *) malloc(n_cols * sizeof(uint16_t)) : NULL;
     for (int64_t t = t0; t < t1; ++t) {
         uint8_t * base = (uint8_t *) dst->data + (size_t) t * stride;
+        const uint16_t * src_row = pm->tok_embd + (size_t) toks[t] * n_cols;
+        if (scaled) {
+            for (size_t c = 0; c < n_cols; ++c) scaled[c] = p16_mul(src_row[c], pm->embd_scale_p16);
+            src_row = scaled;
+        }
         ptlf_m7_pack_vec_soa((ptlf_m32_block_t *) base, ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb),
                              ptlf_m7_tok_hxu8(base, nb), ptlf_m7_tok_hxscales(base, nb, nb_pow2),
-                             pm->tok_embd + (size_t) toks[t] * n_cols, n_cols, 1);
+                             src_row, n_cols, 1);
     }
+    free(scaled);
 }
 
 static inline struct ggml_tensor * ptlf_graph_embed_m7(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens) {
@@ -654,13 +742,35 @@ static inline void ptlf_unpack_u4_block_i8(int8_t * dst32, int B, const uint8_t 
     }
 }
 
+static inline void ptlf_acc_add_corr_row(
+        ptlf_acc_t * acc, const ptlf_quant_tensor_t * W, size_t rr,
+        const uint8_t * hxu8, const uint16_t * hxsc, const int32_t * mant) {
+    if (!W->corr_i8) return;
+    const int ck = (W->corr_k > 0) ? W->corr_k : 1;
+    for (int cj = 0; cj < ck; ++cj) {
+        const size_t slot = rr * (size_t) ck + (size_t) cj;
+        const uint16_t cs_w = W->corr_scales[slot];
+        if (cs_w == 0) continue;
+        const size_t cm = (size_t) W->corr_modes[slot];
+        int32_t dot = ptlf_dot32_u8_i8_vec(hxu8 + cm * 32, W->corr_i8 + slot * 32, W->corr_qsums[slot]);
+        if (dot != 0) {
+            uint16_t rs = p16_code_r(p16_mul(cs_w, hxsc[cm]));
+            if (rs != 0) {
+                int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+                int32_t cs = (dot * mant[rs & 255]) >> 13;
+                ptlf_acc_merge(acc, cs, cq);
+            }
+        }
+    }
+}
+
 /* Graph Op 4: Multi-threaded 4x4 BLAS-tiled maddubs/dpbusd GEMM/GEMV (zero gather/scatter/shuffle/float) */
 static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_quant_tensor_t * W, const struct ggml_tensor * x_m7, const uint16_t * s_rms, int ith, int nth) {
     const int64_t n_rows = (int64_t) W->n_rows;
     const int64_t n_tokens = x_m7->ne[1];
     const size_t nb = W->n_blocks_per_row;
     const size_t nb_pow2 = W->nb_pow2 ? W->nb_pow2 : ptlf_nb_pow2(nb, NULL);
-    const int is_u4 = (W->bpw <= 3);
+    const int is_u4 = (W->qs_i8 == NULL && W->blocks4 != NULL);
     const size_t stride = ptlf_m7_packed_stride(W->n_cols);
     const uint16_t p128 = p16_of_pos_int(128);
     const uint16_t p127 = p16_of_pos_int(127);
@@ -670,6 +780,159 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
     const int64_t r1 = n_rows * (ith + 1) / nth;
 
     int64_t r = r0;
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
+    const int64_t r_amx_start = (r0 + 15) & ~(int64_t)15;
+    const int64_t r_amx_end   = r1 & ~(int64_t)15;
+    const int64_t n_tok_amx   = n_tokens & ~(int64_t)15;
+    if (!is_u4 && W->amx_b && n_tokens >= 16 && r_amx_end > r_amx_start && ptlf_amx_enable_once()) {
+        /* Row prefix [r0, r_amx_start) */
+        for (int64_t rp = r0; rp < r_amx_start; ++rp) {
+            const int8_t   * wi8 = W->qs_i8  + (size_t) rp * nb * 32;
+            const uint16_t * wsc = W->scales + (size_t) rp * nb;
+            const int16_t  * wqs = W->qsums  + (size_t) rp * nb;
+            const uint16_t srt   = p16_mul(W->s_T, W->row_scales[rp]);
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                uint8_t * base = (uint8_t *) x_m7->data + (size_t) t * stride;
+                const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);
+                const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);
+                const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);
+                const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
+                ptlf_acc_t acc = {0, 0};
+                for (size_t b = 0; b < nb; ++b) {
+                    int32_t dot = ptlf_dot32_u8_i8_vec(xu8 + b * 32, wi8 + b * 32, wqs[b]);
+                    if (dot != 0) {
+                        uint16_t rs = p16_code_r(p16_mul(wsc[b], xsc[b]));
+                        if (rs != 0) {
+                            int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+                            int32_t cs = (dot * mant[rs & 255]) >> 13;
+                            ptlf_acc_merge(&acc, cs, cq);
+                        }
+                    }
+                }
+                ptlf_acc_add_corr_row(&acc, W, (size_t) rp, hxu8, hxsc, mant);
+                uint16_t val = p16_mul(srt, p16_mul(had5_scale, ptlf_acc_finish(acc)));
+                ((uint16_t *) dst->data)[(size_t) t * n_rows + (size_t) rp] = s_rms ? p16_mul(s_rms[t], val) : val;
+            }
+        }
+        /* 16x16 AMX-INT8 _tile_dpbusd over [r_amx_start, r_amx_end) x [0, n_tok_amx) */
+        ptlf_amx_load_cfg_16x16_k32();
+        for (int64_t ra = r_amx_start; ra < r_amx_end; ra += 16) {
+            const size_t panel = (size_t) ra / 16;
+            const uint16_t * wsc[16];
+            const int16_t  * wqs[16];
+            uint16_t srt[16];
+            for (int ri = 0; ri < 16; ++ri) {
+                size_t rr = (size_t) (ra + ri);
+                wsc[ri] = W->scales + rr * nb;
+                wqs[ri] = W->qsums  + rr * nb;
+                srt[ri] = p16_mul(W->s_T, W->row_scales[rr]);
+            }
+            for (int64_t ta = 0; ta < n_tok_amx; ta += 16) {
+                const uint16_t * xsc[16];
+                const uint8_t  * hxu8[16];
+                const uint16_t * hxsc[16];
+                ptlf_acc_t acc[16][16];
+                for (int ti = 0; ti < 16; ++ti) {
+                    uint8_t * base = (uint8_t *) x_m7->data + (size_t) (ta + ti) * stride;
+                    xsc[ti]  = ptlf_m7_tok_scales(base, nb);
+                    hxu8[ti] = ptlf_m7_tok_hxu8(base, nb);
+                    hxsc[ti] = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
+                    for (int ri = 0; ri < 16; ++ri) { acc[ri][ti].sum = 0; acc[ri][ti].q = 0; }
+                }
+                uint8_t * x_t0_base = (uint8_t *) x_m7->data + (size_t) ta * stride;
+                const uint8_t * x_u8_t0 = ptlf_m7_tok_u8(x_t0_base, nb);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                int32_t acc_sum[16][16];
+                int32_t acc_q[16][16];
+                memset(acc_sum, 0, sizeof(acc_sum));
+                memset(acc_q, 0, sizeof(acc_q));
+                for (size_t b = 0; b < nb; ++b) {
+                    int32_t dots[256];
+                    uint16_t wsc16[16];
+                    int32_t  wqs16_sh7[16];
+                    uint16_t xsc16[16];
+                    for (int i = 0; i < 16; ++i) {
+                        wsc16[i]     = wsc[i][b];
+                        wqs16_sh7[i] = (int32_t) wqs[i][b] << 7;
+                        xsc16[i]     = xsc[i][b];
+                    }
+                    ptlf_amx_dpbusd_16x16_k32(dots, x_u8_t0 + b * 32, stride, W->amx_b + (panel * nb + b) * 512);
+                    ptlf_amx_merge_16x16_k32(acc_sum, acc_q, dots, wsc16, wqs16_sh7, xsc16);
+                }
+                for (int ti = 0; ti < 16; ++ti) {
+                    for (int ri = 0; ri < 16; ++ri) {
+                        acc[ri][ti].sum = acc_sum[ti][ri];
+                        acc[ri][ti].q   = acc_q[ti][ri];
+                    }
+                }
+#else
+                for (size_t b = 0; b < nb; ++b) {
+                    int32_t dots[256];
+                    ptlf_amx_dpbusd_16x16_k32(dots, x_u8_t0 + b * 32, stride, W->amx_b + (panel * nb + b) * 512);
+                    for (int ti = 0; ti < 16; ++ti) {
+                        const uint16_t xs = xsc[ti][b];
+                        const int32_t * drow = dots + ti * 16;
+                        for (int ri = 0; ri < 16; ++ri) {
+                            int32_t dot = drow[ri] - ((int32_t) wqs[ri][b] << 7);
+                            if (dot != 0) {
+                                uint16_t rs = p16_code_r(p16_mul(wsc[ri][b], xs));
+                                if (rs != 0) {
+                                    int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+                                    int32_t cs = (dot * mant[rs & 255]) >> 13;
+                                    ptlf_acc_merge(&acc[ri][ti], cs, cq);
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                if (W->corr_i8) {
+                    for (int ri = 0; ri < 16; ++ri) {
+                        const size_t rr = (size_t) (ra + ri);
+                        for (int ti = 0; ti < 16; ++ti) {
+                            ptlf_acc_add_corr_row(&acc[ri][ti], W, rr, hxu8[ti], hxsc[ti], mant);
+                        }
+                    }
+                }
+                for (int ri = 0; ri < 16; ++ri) {
+                    for (int ti = 0; ti < 16; ++ti) {
+                        uint16_t val = p16_mul(srt[ri], p16_mul(had5_scale, ptlf_acc_finish(acc[ri][ti])));
+                        ((uint16_t *) dst->data)[(size_t)(ta + ti) * n_rows + (size_t)(ra + ri)] = s_rms ? p16_mul(s_rms[ta + ti], val) : val;
+                    }
+                }
+            }
+            /* Token tail [n_tok_amx, n_tokens) for rows [ra, ra + 16) */
+            for (int64_t t = n_tok_amx; t < n_tokens; ++t) {
+                uint8_t * base = (uint8_t *) x_m7->data + (size_t) t * stride;
+                const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);
+                const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);
+                const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);
+                const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
+                for (int ri = 0; ri < 16; ++ri) {
+                    const size_t rr = (size_t) (ra + ri);
+                    const int8_t * wi8 = W->qs_i8 + rr * nb * 32;
+                    ptlf_acc_t acc = {0, 0};
+                    for (size_t b = 0; b < nb; ++b) {
+                        int32_t dot = ptlf_dot32_u8_i8_vec(xu8 + b * 32, wi8 + b * 32, wqs[ri][b]);
+                        if (dot != 0) {
+                            uint16_t rs = p16_code_r(p16_mul(wsc[ri][b], xsc[b]));
+                            if (rs != 0) {
+                                int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+                                int32_t cs = (dot * mant[rs & 255]) >> 13;
+                                ptlf_acc_merge(&acc, cs, cq);
+                            }
+                        }
+                    }
+                    ptlf_acc_add_corr_row(&acc, W, rr, hxu8, hxsc, mant);
+                    uint16_t val = p16_mul(srt[ri], p16_mul(had5_scale, ptlf_acc_finish(acc)));
+                    ((uint16_t *) dst->data)[(size_t) t * n_rows + rr] = s_rms ? p16_mul(s_rms[t], val) : val;
+                }
+            }
+        }
+        _tile_release();
+        r = r_amx_end;
+    }
+#endif
     for (; r + 4 <= r1; r += 4) {
         const int8_t   * wi8[4];
         const ptlf_m32_block4_t * wb4[4];
@@ -730,22 +993,8 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
             if (W->corr_i8) {
                 for (int ri = 0; ri < 4; ++ri) {
                     const size_t rr = (size_t) (r + ri);
-                    const uint16_t cs_w = W->corr_scales[rr];
-                    if (cs_w == 0) continue;
-                    const size_t cm = (size_t) W->corr_modes[rr];
-                    const int8_t * ci8 = W->corr_i8 + rr * 32;
-                    const int16_t cqw = W->corr_qsums[rr];
                     for (int ti = 0; ti < 4; ++ti) {
-                        int32_t dot = ptlf_dot32_u8_i8_vec(hxu8[ti] + cm * 32, ci8, cqw);
-                        if (dot != 0) {
-                            uint16_t ws_ab = p16_mul(cs_w, hxsc[ti][cm]);
-                            uint16_t rs = p16_code_r(ws_ab);
-                            if (rs != 0) {
-                                int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
-                                int32_t cs = (dot * mant[rs & 255]) >> 13;
-                                ptlf_acc_merge(&acc[ri][ti], cs, cq);
-                            }
-                        }
+                        ptlf_acc_add_corr_row(&acc[ri][ti], W, rr, hxu8[ti], hxsc[ti], mant);
                     }
                 }
             }
@@ -783,20 +1032,7 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
             }
             if (W->corr_i8) {
                 for (int ri = 0; ri < 4; ++ri) {
-                    const size_t rr = (size_t) (r + ri);
-                    const uint16_t cs_w = W->corr_scales[rr];
-                    if (cs_w == 0) continue;
-                    const size_t cm = (size_t) W->corr_modes[rr];
-                    int32_t dot = ptlf_dot32_u8_i8_vec(hxu8 + cm * 32, W->corr_i8 + rr * 32, W->corr_qsums[rr]);
-                    if (dot != 0) {
-                        uint16_t ws_ab = p16_mul(cs_w, hxsc[cm]);
-                        uint16_t rs = p16_code_r(ws_ab);
-                        if (rs != 0) {
-                            int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
-                            int32_t cs = (dot * mant[rs & 255]) >> 13;
-                            ptlf_acc_merge(&acc[ri], cs, cq);
-                        }
-                    }
+                    ptlf_acc_add_corr_row(&acc[ri], W, (size_t) (r + ri), hxu8, hxsc, mant);
                 }
             }
             for (int ri = 0; ri < 4; ++ri) {
@@ -832,19 +1068,7 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
                     }
                 }
             }
-            if (W->corr_i8 && W->corr_scales[r] != 0) {
-                const size_t cm = (size_t) W->corr_modes[r];
-                int32_t dot = ptlf_dot32_u8_i8_vec(hxu8 + cm * 32, W->corr_i8 + (size_t) r * 32, W->corr_qsums[r]);
-                if (dot != 0) {
-                    uint16_t ws_ab = p16_mul(W->corr_scales[r], hxsc[cm]);
-                    uint16_t rs = p16_code_r(ws_ab);
-                    if (rs != 0) {
-                        int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
-                        int32_t cs = (dot * mant[rs & 255]) >> 13;
-                        ptlf_acc_merge(&acc, cs, cq);
-                    }
-                }
-            }
+            ptlf_acc_add_corr_row(&acc, W, (size_t) r, hxu8, hxsc, mant);
             uint16_t val = p16_mul(s_row_total, p16_mul(had5_scale, ptlf_acc_finish(acc)));
             ((uint16_t *) dst->data)[(size_t) t * n_rows + (size_t) r] = s_rms ? p16_mul(s_rms[t], val) : val;
         }
@@ -952,44 +1176,56 @@ static inline uint16_t ptlf_encode_f64(double v) {
     return neg ? (uint16_t)(PTLF_SIGN16 | r) : (uint16_t) r;
 }
 
+static inline void ptlf_bam_sincos_p16(uint32_t ang, const uint16_t * sin_qtr, uint16_t * out_c, uint16_t * out_s) {
+    uint32_t quad = ang >> 30;
+    uint32_t idx  = (ang >> 20) & 1023u;
+    uint16_t s0   = sin_qtr[idx];
+    uint16_t c0   = sin_qtr[1024u - idx];
+    if      (quad == 0u) { *out_c = c0;          *out_s = s0;          }
+    else if (quad == 1u) { *out_c = p16_neg(s0); *out_s = c0;          }
+    else if (quad == 2u) { *out_c = p16_neg(c0); *out_s = p16_neg(s0); }
+    else                 { *out_c = s0;          *out_s = p16_neg(c0); }
+}
+
 static inline void ptlf_graph_rope_pos_op(struct ggml_tensor * dst, const struct ggml_tensor * x, const struct ggml_tensor * t_pos, int ith, int nth, void * userdata) {
     const ptlf_rope_args_t * args = (const ptlf_rope_args_t *) userdata;
     const int hd = args->head_dim;
-    const int64_t ne0 = x->ne[0];
-    const int n_heads = (int)(ne0 / hd);
-    const int64_t n_tokens = x->ne[1];
+    const int n_rot = (args->n_rot > 0 && args->n_rot <= hd) ? args->n_rot : hd;
+    const int half = n_rot / 2;
+    const int is_split = (args->rope_type == 2 || args->rope_type == 8 || args->rope_type == 40);
+    const size_t ne0 = (size_t) x->ne[0];
+    const int n_heads = (int)(ne0 / (size_t) hd);
+    const size_t n_tokens = (size_t) x->ne[1];
     const int32_t * poss = (const int32_t *) t_pos->data;
-    const int64_t t0 = n_tokens * ith / nth;
-    const int64_t t1 = n_tokens * (ith + 1) / nth;
-    uint16_t * angles = (uint16_t *) malloc((size_t) hd * sizeof(uint16_t));
-    for (int64_t t = t0; t < t1; ++t) {
-        const uint16_t * px = (const uint16_t *) x->data + (size_t) t * ne0;
-        uint16_t       * pd = (uint16_t *) dst->data + (size_t) t * ne0;
-        if (args->rope_type == 2) {
-            const int half = hd / 2;
-            for (int j = 0; j < half; ++j) {
-                double theta = (double) poss[t] * pow((double) args->freq_base, -(double)(2 * j) / (double) hd);
-                angles[2 * j]     = ptlf_encode_f64(cos(theta));
-                angles[2 * j + 1] = ptlf_encode_f64(sin(theta));
-            }
+    const size_t t0 = n_tokens * (size_t) ith / (size_t) nth;
+    const size_t t1 = n_tokens * (size_t)(ith + 1) / (size_t) nth;
+    uint16_t * angles = (uint16_t *) malloc((size_t) n_rot * sizeof(uint16_t));
+    for (size_t t = t0; t < t1; ++t) {
+        const uint16_t * px = (const uint16_t *) x->data + t * ne0;
+        uint16_t       * pd = (uint16_t *) dst->data + t * ne0;
+        const uint32_t pos_u = (uint32_t) poss[t];
+        for (int j = 0; j < half; ++j) {
+            uint32_t ang = pos_u * args->rope_step[j];
+            ptlf_bam_sincos_p16(ang, args->sin_qtr, &angles[2 * j], &angles[2 * j + 1]);
+        }
+        if (is_split) {
             for (int h = 0; h < n_heads; ++h) {
-                const uint16_t * phx = px + h * hd;
-                uint16_t       * phd = pd + h * hd;
+                const uint16_t * phx = px + (size_t) h * (size_t) hd;
+                uint16_t       * phd = pd + (size_t) h * (size_t) hd;
                 for (int j = 0; j < half; ++j) {
                     uint16_t c = angles[2 * j], s = angles[2 * j + 1];
                     uint16_t x0 = phx[j], x1 = phx[j + half];
                     phd[j]        = p16_sub(p16_mul(x0, c), p16_mul(x1, s));
                     phd[j + half] = p16_add(p16_mul(x0, s), p16_mul(x1, c));
                 }
+                if (n_rot < hd) memcpy(phd + n_rot, phx + n_rot, (size_t)(hd - n_rot) * sizeof(uint16_t));
             }
         } else {
-            for (int i = 0; i < hd; i += 2) {
-                double theta = (double) poss[t] * pow((double) args->freq_base, -(double) i / (double) hd);
-                angles[i]     = ptlf_encode_f64(cos(theta));
-                angles[i + 1] = ptlf_encode_f64(sin(theta));
-            }
             for (int h = 0; h < n_heads; ++h) {
-                vk_rope(pd + h * hd, angles, px + h * hd, (size_t) hd);
+                const uint16_t * phx = px + (size_t) h * (size_t) hd;
+                uint16_t       * phd = pd + (size_t) h * (size_t) hd;
+                vk_rope(phd, angles, phx, (size_t) n_rot);
+                if (n_rot < hd) memcpy(phd + n_rot, phx + n_rot, (size_t)(hd - n_rot) * sizeof(uint16_t));
             }
         }
     }
@@ -1050,6 +1286,8 @@ static inline void ptlf_graph_radix_kv_push_op(struct ggml_tensor * dst, const s
 }
 
 /* Graph Op 8: Multi-head causal attention over radix KV cache (parallel over (t, h)) */
+static inline void ptlf_softmax_with_sink(uint16_t * probs, const uint16_t * scores, size_t n, uint16_t sink_logit);
+
 static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_rope, const struct ggml_tensor * kv_sync, int ith, int nth, void * userdata) {
     (void) shape; (void) kv_sync;
     const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;
@@ -1076,7 +1314,8 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
         for (size_t c = 0; c < n_ctx; ++c) {
             scores[c] = p16_mul(ly->attn_scale, ptlf_m7_dot_vec(&q_m7, &kh->seq[c_start + c]->k));
         }
-        vk_softmax(probs, scores, n_ctx);
+        if (ly->attn_sinks) ptlf_softmax_with_sink(probs, scores, n_ctx, ly->attn_sinks[h]);
+        else                vk_softmax(probs, scores, n_ctx);
         uint16_t * out_h = (uint16_t *) dst->data + (size_t) t * q_dim + h * hd;
         uint16_t * tmp_c = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));
         for (int i = 0; i < hd; ++i) {
@@ -1096,8 +1335,18 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
     }
 }
 
-static inline struct ggml_tensor * ptlf_graph_radix_attn(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens) {
+static inline struct ggml_tensor * ptlf_graph_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor ** out_kv_sync) {
     struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_radix_kv_push_op, GGML_N_TASKS_MAX, ly);
+    if (out_kv_sync) *out_kv_sync = kv_sync;
+    struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);
+    return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_radix_attn_op, GGML_N_TASKS_MAX, ly);
+}
+
+static inline struct ggml_tensor * ptlf_graph_radix_attn(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens) {
+    return ptlf_graph_radix_attn_with_sync(ctx, ly, q_rope, k_rope, v, t_tokens, NULL);
+}
+
+static inline struct ggml_tensor * ptlf_graph_radix_attn_shared(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * kv_sync) {
     struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);
     return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_radix_attn_op, GGML_N_TASKS_MAX, ly);
 }
@@ -1287,7 +1536,7 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
     const uint16_t p128 = p16_of_pos_int(128);
     const uint16_t p127 = p16_of_pos_int(127);
     const uint16_t had5_scale = p16_mul(had_trib_corr_c(5), p16_div(p16_mul(p128, p128), p16_mul(p127, p127)));
-    const int is_u4 = (W->bpw <= 3);
+    const int is_u4 = (W->qs_i8 == NULL && W->blocks4 != NULL);
     const int32_t * mant = p16_mant_table();
     const size_t nk = (size_t) ids->ne[0], nt = (size_t) ids->ne[1];
     if (nt == 0 || nk == 0 || E == 0) return;
@@ -1349,19 +1598,7 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
                         }
                     }
                 }
-                if (W->corr_i8 && W->corr_scales[fr] != 0) {
-                    const size_t cm = (size_t) W->corr_modes[fr];
-                    int32_t dot = ptlf_dot32_u8_i8_vec(hxu8 + cm * 32, W->corr_i8 + fr * 32, W->corr_qsums[fr]);
-                    if (dot != 0) {
-                        uint16_t ws_ab = p16_mul(W->corr_scales[fr], hxsc[cm]);
-                        uint16_t rs = p16_code_r(ws_ab);
-                        if (rs != 0) {
-                            int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
-                            int32_t cs = (dot * mant[rs & 255]) >> 13;
-                            ptlf_acc_merge(&row_acc, cs, cq);
-                        }
-                    }
-                }
+                ptlf_acc_add_corr_row(&row_acc, W, fr, hxu8, hxsc, mant);
                 dst_data[slot * n + r] = p16_mul(s_row_total, p16_mul(had5_scale, ptlf_acc_finish(row_acc)));
             }
         }
@@ -1396,6 +1633,67 @@ static inline struct ggml_tensor * ptlf_graph_moe_scale_tok(struct ggml_context 
     return ggml_map_custom2(ctx, x, s_rms, ptlf_graph_moe_scale_tok_op, GGML_N_TASKS_MAX, NULL);
 }
 
+static inline void ptlf_softmax_with_sink(uint16_t * probs, const uint16_t * scores, size_t n, uint16_t sink_logit) {
+    uint16_t m = sink_logit;
+    for (size_t i = 0; i < n; ++i) {
+        if (ptlf_p16_gt(scores[i], m)) m = scores[i];
+    }
+    uint16_t * ex = (uint16_t *) malloc(n * sizeof(uint16_t));
+    for (size_t i = 0; i < n; ++i) ex[i] = p16_exp(p16_sub(scores[i], m));
+    uint16_t e_sink = p16_exp(p16_sub(sink_logit, m));
+    uint16_t denom  = p16_add(p16_sum_n(ex, n), e_sink);
+    for (size_t i = 0; i < n; ++i) probs[i] = p16_div(ex[i], denom);
+    free(ex);
+}
+
+static inline void ptlf_graph_moe_bias_add_op(struct ggml_tensor * dst, const struct ggml_tensor * x, const struct ggml_tensor * ids, int ith, int nth, void * userdata) {
+    const uint16_t * bias = (const uint16_t *) userdata;
+    const size_t n = (size_t) x->ne[0];
+    const size_t n_slots = (size_t) (ggml_nelements(x) / x->ne[0]);
+    const int32_t * id_ptr = (const int32_t *) ids->data;
+    const uint16_t * px = (const uint16_t *) x->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    const size_t s0 = n_slots * (size_t) ith / (size_t) nth;
+    const size_t s1 = n_slots * (size_t)(ith + 1) / (size_t) nth;
+    for (size_t s = s0; s < s1; ++s) {
+        const int32_t e = id_ptr[s];
+        const uint16_t * bx = bias + (size_t) e * n;
+        const uint16_t * sx = px + s * n;
+        uint16_t * dx = pd + s * n;
+        for (size_t i = 0; i < n; ++i) dx[i] = p16_add(sx[i], bx[i]);
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_moe_bias_add(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * ids, const uint16_t * bias) {
+    if (!bias) return x;
+    ptlf_graph_check(x);
+    return ggml_map_custom2(ctx, x, ids, ptlf_graph_moe_bias_add_op, GGML_N_TASKS_MAX, (void *)(uintptr_t) bias);
+}
+
+static inline void ptlf_graph_swiglu_clamped_op(struct ggml_tensor * dst, const struct ggml_tensor * gate, const struct ggml_tensor * up, int ith, int nth, void * userdata) {
+    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;
+    const uint16_t alpha = ly->swiglu_alpha;
+    const uint16_t limit = ly->swiglu_limit;
+    const uint16_t neg_lim = p16_neg(limit);
+    const size_t n = (size_t) ggml_nelements(gate);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * pg = (const uint16_t *) gate->data;
+    const uint16_t * pu = (const uint16_t *) up->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) {
+        uint16_t gx = ptlf_p16_gt(pg[i], limit) ? limit : pg[i];
+        uint16_t uy = ptlf_p16_gt(pu[i], limit) ? limit : (ptlf_p16_gt(neg_lim, pu[i]) ? neg_lim : pu[i]);
+        uint16_t glu = p16_mul(gx, p16_sigmoid(p16_mul(alpha, gx)));
+        pd[i] = p16_mul(glu, p16_add(uy, PTLF_ONE16));
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_swiglu_clamped(struct ggml_context * ctx, struct ggml_tensor * gate, struct ggml_tensor * up, ptlf_packed_layer_t * ly) {
+    ptlf_graph_check(gate); ptlf_graph_check(up);
+    return ggml_map_custom2(ctx, gate, up, ptlf_graph_swiglu_clamped_op, GGML_N_TASKS_MAX, ly);
+}
+
 static inline void ptlf_graph_moe_combine_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * exp_out, const struct ggml_tensor * weights, int ith, int nth, void * userdata) {
     (void) shape; (void) userdata;
     const size_t n = (size_t) exp_out->ne[0];
@@ -1423,42 +1721,718 @@ static inline struct ggml_tensor * ptlf_graph_moe_combine_p16(struct ggml_contex
     return ggml_map_custom3(ctx, shape, exp_out, weights, ptlf_graph_moe_combine_p16_op, GGML_N_TASKS_MAX, NULL);
 }
 
-/* Full LLaMA/Qwen2/Qwen3/MoE ggml_cgraph builder using Coq-emitted PTLF ops */
+/* Pure log-domain PTLF16 Gemma 4 ops (ptlf_gemma4.v): tanh, gelu_tanh, GeGLU, softcap */
+static inline uint16_t p16_tanh(uint16_t x) {
+    return p16_sub(p16_mul(16675, p16_sigmoid(p16_mul(16675, x))), PTLF_ONE16);
+}
+
+static inline uint16_t p16_gelu_tanh(uint16_t x) {
+    uint16_t x3 = p16_mul(x, p16_mul(x, x));
+    uint16_t inner = p16_mul(16271, p16_add(x, p16_mul(15071, x3)));
+    return p16_mul(16083, p16_mul(x, p16_add(PTLF_ONE16, p16_tanh(inner))));
+}
+
+static inline uint16_t p16_geglu(uint16_t gate, uint16_t up) {
+    return p16_mul(p16_gelu_tanh(gate), up);
+}
+
+static inline uint16_t p16_softcap(uint16_t x, uint16_t cap) {
+    return p16_mul(cap, p16_tanh(p16_div(x, cap)));
+}
+
+static inline void ptlf_graph_geglu_op(struct ggml_tensor * dst, const struct ggml_tensor * gate, const struct ggml_tensor * up, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const size_t n = (size_t) ggml_nelements(gate);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * pg = (const uint16_t *) gate->data;
+    const uint16_t * pu = (const uint16_t *) up->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) pd[i] = p16_geglu(pg[i], pu[i]);
+}
+
+static inline struct ggml_tensor * ptlf_graph_geglu(struct ggml_context * ctx, struct ggml_tensor * gate, struct ggml_tensor * up) {
+    ptlf_graph_check(gate); ptlf_graph_check(up);
+    return ggml_map_custom2(ctx, gate, up, ptlf_graph_geglu_op, GGML_N_TASKS_MAX, NULL);
+}
+
+static inline void ptlf_graph_softcap_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
+    const uint16_t cap = *(const uint16_t *) userdata;
+    const size_t n = (size_t) ggml_nelements(x);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * px = (const uint16_t *) x->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) pd[i] = p16_softcap(px[i], cap);
+}
+
+static inline struct ggml_tensor * ptlf_graph_softcap(struct ggml_context * ctx, struct ggml_tensor * x, uint16_t * cap_ptr) {
+    ptlf_graph_check(x);
+    return ggml_map_custom1(ctx, x, ptlf_graph_softcap_op, GGML_N_TASKS_MAX, cap_ptr);
+}
+
+/* Qwen3.5 full-attention Q-gate split + sigmoid gate (pure log-domain PTLF16) */
+static inline void ptlf_graph_qgate_extract_q_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_full, int ith, int nth, void * userdata) {
+    (void) shape;
+    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;
+    const int64_t n_tok = q_full->ne[1];
+    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;
+    const size_t nh = (size_t) ly->n_head, hd = (size_t) ly->head_dim;
+    const uint16_t * src = (const uint16_t *) q_full->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (int64_t t = t0; t < t1; ++t) {
+        for (size_t h = 0; h < nh; ++h) {
+            memcpy(pd + ((size_t) t * nh + h) * hd, src + ((size_t) t * 2 * nh + 2 * h) * hd, hd * sizeof(uint16_t));
+        }
+    }
+}
+
+static inline void ptlf_graph_qgate_extract_g_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_full, int ith, int nth, void * userdata) {
+    (void) shape;
+    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;
+    const int64_t n_tok = q_full->ne[1];
+    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;
+    const size_t nh = (size_t) ly->n_head, hd = (size_t) ly->head_dim;
+    const uint16_t * src = (const uint16_t *) q_full->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (int64_t t = t0; t < t1; ++t) {
+        for (size_t h = 0; h < nh; ++h) {
+            memcpy(pd + ((size_t) t * nh + h) * hd, src + ((size_t) t * 2 * nh + 2 * h + 1) * hd, hd * sizeof(uint16_t));
+        }
+    }
+}
+
+static inline void ptlf_graph_mul_sigmoid_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * b, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const size_t n = (size_t) ggml_nelements(dst);
+    const size_t i0 = n * (size_t) ith / (size_t) nth, i1 = n * (size_t) (ith + 1) / (size_t) nth;
+    const uint16_t * pa = (const uint16_t *) a->data, * pb = (const uint16_t *) b->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) pd[i] = p16_mul(pa[i], p16_sigmoid(pb[i]));
+}
+
+static inline struct ggml_tensor * ptlf_graph_mul_sigmoid(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {
+    ptlf_graph_check(a); ptlf_graph_check(b);
+    return ggml_map_custom2(ctx, a, b, ptlf_graph_mul_sigmoid_op, GGML_N_TASKS_MAX, NULL);
+}
+
+static inline void ptlf_graph_unrot_mul_sigmoid_op(struct ggml_tensor * dst, const struct ggml_tensor * a_rot, const struct ggml_tensor * gate, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const int64_t n_tok = a_rot->ne[1];
+    const size_t n_cols = (size_t) a_rot->ne[0];
+    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;
+    const uint16_t corr5 = had_trib_corr_c(5);
+    const uint16_t * pa = (const uint16_t *) a_rot->data, * pg = (const uint16_t *) gate->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (int64_t t = t0; t < t1; ++t) {
+        const uint16_t * ar = pa + (size_t) t * n_cols;
+        const uint16_t * gr = pg + (size_t) t * n_cols;
+        uint16_t * dr = pd + (size_t) t * n_cols;
+        for (size_t off = 0; off < n_cols; off += 32) {
+            size_t len = (n_cols - off < 32) ? (n_cols - off) : 32;
+            if (len == 32) {
+                uint16_t tmp[32];
+                for (size_t i = 0; i < 32; ++i) tmp[i] = ar[off + i];
+                p16_fwht(5, tmp);
+                for (size_t i = 0; i < 32; ++i) {
+                    uint16_t v = p16_mul(corr5, p16_shift_rung(-3, tmp[i]));
+                    if ((PTLF_HAD32_SIGN_MASK >> i) & 1U) v = p16_neg(v);
+                    dr[off + i] = p16_mul(v, p16_sigmoid(gr[off + i]));
+                }
+            } else {
+                for (size_t i = 0; i < len; ++i) dr[off + i] = p16_mul(ar[off + i], p16_sigmoid(gr[off + i]));
+            }
+        }
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_unrot_mul_sigmoid(struct ggml_context * ctx, struct ggml_tensor * a_rot, struct ggml_tensor * gate) {
+    ptlf_graph_check(a_rot); ptlf_graph_check(gate);
+    return ggml_map_custom2(ctx, a_rot, gate, ptlf_graph_unrot_mul_sigmoid_op, GGML_N_TASKS_MAX, NULL);
+}
+
+/* Gated DeltaNet / Qwen3.5 recurrent ops (ptlf_deltanet.v, pure log-domain PTLF16) */
+static inline void ptlf_graph_dn_extract_z_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * qkvz, int ith, int nth, void * userdata) {
+    (void) shape;
+    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;
+    const int64_t n_tok = qkvz->ne[1];
+    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;
+    const size_t n_z = (size_t) ly->dn_head_v_dim * (size_t) ly->dn_n_v_heads;
+    const size_t src_cols = (size_t) qkvz->ne[0];
+    const size_t off = src_cols - n_z;
+    const uint16_t * src = (const uint16_t *) qkvz->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (int64_t t = t0; t < t1; ++t) {
+        memcpy(pd + (size_t) t * n_z, src + (size_t) t * src_cols + off, n_z * sizeof(uint16_t));
+    }
+}
+
+static inline void ptlf_graph_dn_concat_ba_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * beta, const struct ggml_tensor * alpha, int ith, int nth, void * userdata) {
+    (void) shape; (void) userdata;
+    const int64_t n_tok = beta->ne[1];
+    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;
+    const size_t nh = (size_t) beta->ne[0];
+    const uint16_t * pb = (const uint16_t *) beta->data, * pa = (const uint16_t *) alpha->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (int64_t t = t0; t < t1; ++t) {
+        memcpy(pd + (size_t) t * 2 * nh,      pb + (size_t) t * nh, nh * sizeof(uint16_t));
+        memcpy(pd + (size_t) t * 2 * nh + nh, pa + (size_t) t * nh, nh * sizeof(uint16_t));
+    }
+}
+
+static inline void ptlf_graph_dn_conv_silu_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * qkv, const struct ggml_tensor * t_pos, int ith, int nth, void * userdata) {
+    (void) shape;
+    ptlf_packed_layer_t * ly = (ptlf_packed_layer_t *) userdata;
+    const int64_t n_tok = qkv->ne[1];
+    const size_t conv_ch = (size_t) dst->ne[0];
+    const size_t src_cols = (size_t) qkv->ne[0];
+    const int d_conv = ly->dn_d_conv;
+    const int hist_len = d_conv > 1 ? d_conv - 1 : 0;
+    const size_t c0 = conv_ch * (size_t) ith / (size_t) nth;
+    const size_t c1 = conv_ch * (size_t) (ith + 1) / (size_t) nth;
+    const int32_t pos0 = (t_pos && t_pos->data && n_tok > 0) ? ((const int32_t *) t_pos->data)[0] : -1;
+    if (pos0 == 0 && hist_len > 0 && ly->dn_conv_state) {
+        memset(ly->dn_conv_state + c0 * (size_t) hist_len, 0, (c1 - c0) * (size_t) hist_len * sizeof(uint16_t));
+    }
+    const uint16_t * src = (const uint16_t *) qkv->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (size_t c = c0; c < c1; ++c) {
+        uint16_t * st = ly->dn_conv_state ? (ly->dn_conv_state + c * (size_t) hist_len) : NULL;
+        const uint16_t * kw = ly->ssm_conv1d + c * (size_t) d_conv;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            uint16_t x_cur = src[(size_t) t * src_cols + c];
+            uint16_t acc = 0;
+            for (int j = 0; j < hist_len; ++j) {
+                acc = p16_add(acc, p16_mul(st[j], kw[j]));
+            }
+            acc = p16_add(acc, p16_mul(x_cur, kw[hist_len]));
+            pd[(size_t) t * conv_ch + c] = p16_silu(acc);
+            if (hist_len > 0 && st) {
+                for (int j = 0; j + 1 < hist_len; ++j) st[j] = st[j + 1];
+                st[hist_len - 1] = x_cur;
+            }
+        }
+    }
+}
+
+static inline void ptlf_graph_dn_rec_op(struct ggml_tensor * dst, const struct ggml_tensor * z, const struct ggml_tensor * conv_qkv, const struct ggml_tensor * ba, int ith, int nth, void * userdata) {
+    ptlf_packed_layer_t * ly = (ptlf_packed_layer_t *) userdata;
+    const int64_t n_tok = z->ne[1];
+    const int dk = ly->dn_head_k_dim, dv = ly->dn_head_v_dim;
+    const int n_kh = ly->dn_n_k_heads, n_vh = ly->dn_n_v_heads;
+    const size_t key_dim = (size_t) dk * (size_t) n_kh;
+    const size_t val_dim = (size_t) dv * (size_t) n_vh;
+    const size_t conv_ch = (size_t) conv_qkv->ne[0];
+    const int h0 = n_vh * ith / nth, h1 = n_vh * (ith + 1) / nth;
+    const int32_t pos0 = (ly->t_pos_cur && ly->t_pos_cur->data && n_tok > 0) ? ((const int32_t *) ly->t_pos_cur->data)[0] : -1;
+    const uint16_t inv_sqrt_dk = p16_inv_sqrt_dim(dk);
+    const uint16_t inv_dv = p16_div(PTLF_ONE16, p16_of_pos_int(dv));
+    const int max_d = dk > dv ? dk : dv;
+    uint16_t q_stk[256], k_stk[256], y_stk[256], p_stk[256];
+    uint16_t * q_buf = (dk <= 256) ? q_stk : (uint16_t *) malloc((size_t) dk * sizeof(uint16_t));
+    uint16_t * k_buf = (dk <= 256) ? k_stk : (uint16_t *) malloc((size_t) dk * sizeof(uint16_t));
+    uint16_t * y_buf = (dv <= 256) ? y_stk : (uint16_t *) malloc((size_t) dv * sizeof(uint16_t));
+    uint16_t * p_buf = (max_d <= 256) ? p_stk : (uint16_t *) malloc((size_t) max_d * sizeof(uint16_t));
+    const uint16_t * p_conv = (const uint16_t *) conv_qkv->data;
+    const uint16_t * p_z    = (const uint16_t *) z->data;
+    const uint16_t * p_ba   = (const uint16_t *) ba->data;
+    uint16_t * p_dst        = (uint16_t *) dst->data;
+    for (int h = h0; h < h1; ++h) {
+        const int hk = h % n_kh;
+        uint16_t * S_h = ly->dn_rec_state + (size_t) h * (size_t) dk * (size_t) dv;
+        if (pos0 == 0) {
+            memset(S_h, 0, (size_t) dk * (size_t) dv * sizeof(uint16_t));
+        }
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const uint16_t * crow = p_conv + (size_t) t * conv_ch;
+            const uint16_t * q_in = crow + (size_t) hk * (size_t) dk;
+            const uint16_t * k_in = crow + key_dim + (size_t) hk * (size_t) dk;
+            const uint16_t * v_in = crow + 2 * key_dim + (size_t) h * (size_t) dv;
+            const uint16_t * z_in = p_z + (size_t) t * val_dim + (size_t) h * (size_t) dv;
+            const uint16_t * bar  = p_ba + (size_t) t * (size_t) (2 * n_vh);
+            uint16_t beta = p16_sigmoid(bar[h]);
+            uint16_t alpha_b = ly->ssm_dt ? p16_add(bar[n_vh + h], ly->ssm_dt[h]) : bar[n_vh + h];
+            uint16_t g = p16_mul(ly->ssm_a[h], p16_softplus(alpha_b));
+            uint16_t decay = p16_exp(g);
+            for (int i = 0; i < dk; ++i) p_buf[i] = p16_mul(q_in[i], q_in[i]);
+            uint16_t q_sc = p16_mul(p16_rsqrt(p16_add(ptlf_p16_sum_n_vec(p_buf, (size_t) dk), ly->dn_eps)), inv_sqrt_dk);
+            for (int i = 0; i < dk; ++i) q_buf[i] = p16_mul(q_in[i], q_sc);
+            for (int i = 0; i < dk; ++i) p_buf[i] = p16_mul(k_in[i], k_in[i]);
+            uint16_t k_inv = p16_rsqrt(p16_add(ptlf_p16_sum_n_vec(p_buf, (size_t) dk), ly->dn_eps));
+            for (int i = 0; i < dk; ++i) k_buf[i] = p16_mul(k_in[i], k_inv);
+            for (int j = 0; j < dv; ++j) {
+                uint16_t * row = S_h + (size_t) j * (size_t) dk;
+                for (int i = 0; i < dk; ++i) { row[i] = p16_mul(row[i], decay); p_buf[i] = p16_mul(row[i], k_buf[i]); }
+                uint16_t v_pred = ptlf_p16_sum_n_vec(p_buf, (size_t) dk);
+                uint16_t delta_j = p16_mul(beta, p16_sub(v_in[j], v_pred));
+                for (int i = 0; i < dk; ++i) { row[i] = p16_add(row[i], p16_mul(k_buf[i], delta_j)); p_buf[i] = p16_mul(row[i], q_buf[i]); }
+                y_buf[j] = ptlf_p16_sum_n_vec(p_buf, (size_t) dk);
+            }
+            for (int j = 0; j < dv; ++j) p_buf[j] = p16_mul(y_buf[j], y_buf[j]);
+            uint16_t y_irms = p16_rsqrt(p16_add(p16_mul(ptlf_p16_sum_n_vec(p_buf, (size_t) dv), inv_dv), ly->dn_eps));
+            uint16_t * drow = p_dst + (size_t) t * val_dim + (size_t) h * (size_t) dv;
+            for (int j = 0; j < dv; ++j) {
+                uint16_t yn = p16_mul(y_buf[j], y_irms);
+                if (ly->ssm_norm) yn = p16_mul(yn, ly->ssm_norm[j]);
+                drow[j] = p16_mul(yn, p16_silu(z_in[j]));
+            }
+        }
+    }
+    if (q_buf != q_stk) free(q_buf);
+    if (k_buf != k_stk) free(k_buf);
+    if (y_buf != y_stk) free(y_buf);
+    if (p_buf != p_stk) free(p_buf);
+}
+
+static inline struct ggml_tensor * ptlf_graph_deltanet(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * qkv_in, struct ggml_tensor * z, struct ggml_tensor * ba, struct ggml_tensor * t_pos) {
+    ptlf_graph_check(qkv_in); ptlf_graph_check(z); ptlf_graph_check(ba);
+    const int64_t conv_ch = (int64_t) ly->dn_head_k_dim * (int64_t) ly->dn_n_k_heads * 2 + (int64_t) ly->dn_head_v_dim * (int64_t) ly->dn_n_v_heads;
+    struct ggml_tensor * conv_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, conv_ch, qkv_in->ne[1]);
+    struct ggml_tensor * conv_qkv = ggml_map_custom3(ctx, conv_shape, qkv_in, t_pos, ptlf_graph_dn_conv_silu_op, GGML_N_TASKS_MAX, ly);
+    return ggml_map_custom3(ctx, z, conv_qkv, ba, ptlf_graph_dn_rec_op, GGML_N_TASKS_MAX, ly);
+}
+
+static inline struct ggml_tensor * ptlf_graph_rmsnorm_p16(struct ggml_context * ctx, struct ggml_tensor * x, ptlf_rmsnorm_args_t * args);
+static inline struct ggml_tensor * ptlf_graph_native_gemm(struct ggml_context * ctx, ptlf_native_tensor_t * W, struct ggml_tensor * x);
+static inline struct ggml_tensor * ptlf_graph_embed_p16(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens);
+
+/* Pure log-domain PTLF16 ops for AltUp, Laurel, PLE, and Dual-FFN MoE */
+static inline void ptlf_graph_scale_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
+    const uint16_t s = (uint16_t)(uintptr_t) userdata;
+    const size_t n = (size_t) ggml_nelements(x);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * src = (const uint16_t *) x->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) out[i] = p16_mul(src[i], s);
+}
+
+static inline struct ggml_tensor * ptlf_graph_scale_p16(struct ggml_context * ctx, struct ggml_tensor * x, uint16_t s) {
+    ptlf_graph_check(x);
+    return ggml_map_custom1(ctx, x, ptlf_graph_scale_p16_op, GGML_N_TASKS_MAX, (void *)(uintptr_t) s);
+}
+
+static inline void ptlf_graph_mul_row_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
+    const uint16_t * vec = (const uint16_t *) userdata;
+    const size_t ne0 = (size_t) x->ne[0];
+    const size_t nrows = (size_t) ggml_nrows(x);
+    const size_t r0 = nrows * (size_t) ith / (size_t) nth;
+    const size_t r1 = nrows * (size_t)(ith + 1) / (size_t) nth;
+    for (size_t r = r0; r < r1; ++r) {
+        ptlf_p16_mul_vec((uint16_t *) dst->data + r * ne0, (const uint16_t *) x->data + r * ne0, vec, ne0);
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_mul_row_p16(struct ggml_context * ctx, struct ggml_tensor * x, const uint16_t * vec) {
+    ptlf_graph_check(x);
+    if (!vec) return x;
+    return ggml_map_custom1(ctx, x, ptlf_graph_mul_row_p16_op, GGML_N_TASKS_MAX, (void *)(intptr_t) vec);
+}
+
+static inline void ptlf_graph_tanh_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const size_t n = (size_t) ggml_nelements(x);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * src = (const uint16_t *) x->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) out[i] = p16_tanh(src[i]);
+}
+
+static inline struct ggml_tensor * ptlf_graph_tanh_p16(struct ggml_context * ctx, struct ggml_tensor * x) {
+    ptlf_graph_check(x);
+    return ggml_map_custom1(ctx, x, ptlf_graph_tanh_p16_op, GGML_N_TASKS_MAX, NULL);
+}
+
+static inline void ptlf_graph_gelu_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const size_t n = (size_t) ggml_nelements(x);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * src = (const uint16_t *) x->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) out[i] = p16_gelu_tanh(src[i]);
+}
+
+static inline struct ggml_tensor * ptlf_graph_gelu_p16(struct ggml_context * ctx, struct ggml_tensor * x) {
+    ptlf_graph_check(x);
+    return ggml_map_custom1(ctx, x, ptlf_graph_gelu_p16_op, GGML_N_TASKS_MAX, NULL);
+}
+
+static inline void ptlf_graph_add_one_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const size_t n = (size_t) ggml_nelements(x);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * src = (const uint16_t *) x->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) out[i] = p16_add(src[i], PTLF_ONE16);
+}
+
+static inline struct ggml_tensor * ptlf_graph_add_one_p16(struct ggml_context * ctx, struct ggml_tensor * x) {
+    ptlf_graph_check(x);
+    return ggml_map_custom1(ctx, x, ptlf_graph_add_one_p16_op, GGML_N_TASKS_MAX, NULL);
+}
+
+static inline void ptlf_graph_add_scale_inv_sqrt2_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * b, int ith, int nth, void * userdata) {
+    (void) userdata;
+    const uint16_t inv_sq2 = p16_rsqrt(p16_of_pos_int(2));
+    const size_t n = (size_t) ggml_nelements(a);
+    const size_t i0 = n * (size_t) ith / (size_t) nth;
+    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * pa = (const uint16_t *) a->data;
+    const uint16_t * pb = (const uint16_t *) b->data;
+    uint16_t * pd = (uint16_t *) dst->data;
+    for (size_t i = i0; i < i1; ++i) pd[i] = p16_mul(p16_add(pa[i], pb[i]), inv_sq2);
+}
+
+static inline struct ggml_tensor * ptlf_graph_add_scale_inv_sqrt2(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {
+    ptlf_graph_check(a); ptlf_graph_check(b);
+    return ggml_map_custom2(ctx, a, b, ptlf_graph_add_scale_inv_sqrt2_op, GGML_N_TASKS_MAX, NULL);
+}
+
+static inline void ptlf_graph_ple_combine_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * proj, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {
+    (void) shape;
+    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;
+    const size_t d_ple = (size_t) pm->n_embd_per_layer;
+    const size_t n_lay = (size_t) pm->n_layer;
+    const size_t n_tok = (size_t) t_tokens->ne[0];
+    const size_t total = n_lay * n_tok;
+    const size_t j0 = total * (size_t) ith / (size_t) nth;
+    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;
+    const int32_t * toks = (const int32_t *) t_tokens->data;
+    const uint16_t tok_sc  = p16_sqrt(p16_of_pos_int((int32_t) d_ple));
+    const uint16_t proj_sc = p16_rsqrt(p16_of_pos_int((int32_t) pm->n_embd));
+    const uint16_t inv_sq2 = p16_rsqrt(p16_of_pos_int(2));
+    const uint16_t d_p16   = p16_of_pos_int((int32_t) d_ple);
+    uint16_t * tmp = (uint16_t *) malloc(d_ple * sizeof(uint16_t));
+    uint16_t * sq  = (uint16_t *) malloc(d_ple * sizeof(uint16_t));
+    for (size_t j = j0; j < j1; ++j) {
+        const size_t l = j / n_tok;
+        const size_t t = j % n_tok;
+        const uint16_t * p_src = (const uint16_t *) proj->data + (t * n_lay + l) * d_ple;
+        for (size_t c = 0; c < d_ple; ++c) tmp[c] = p16_mul(p_src[c], proj_sc);
+        ptlf_p16_mul_vec(sq, tmp, tmp, d_ple);
+        uint16_t mean_sq = p16_div(p16_sum_n(sq, d_ple), d_p16);
+        uint16_t irms = p16_rsqrt(p16_add(mean_sq, pm->eps_p16));
+        for (size_t c = 0; c < d_ple; ++c) tmp[c] = p16_mul(tmp[c], irms);
+        if (pm->per_layer_proj_norm) ptlf_p16_mul_vec(tmp, tmp, pm->per_layer_proj_norm, d_ple);
+        const uint16_t * e_src = pm->per_layer_tok_embd + ((size_t) toks[t] * n_lay + l) * d_ple;
+        uint16_t * out = (uint16_t *) dst->data + (l * n_tok + t) * d_ple;
+        for (size_t c = 0; c < d_ple; ++c) {
+            out[c] = p16_mul(p16_add(tmp[c], p16_mul(e_src[c], tok_sc)), inv_sq2);
+        }
+    }
+    free(sq);
+    free(tmp);
+}
+
+static inline struct ggml_tensor * ptlf_graph_ple_precompute(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * x0, struct ggml_tensor * t_tokens) {
+    struct ggml_tensor * proj = ptlf_graph_native_gemm(ctx, &pm->per_layer_model_proj_raw, x0);
+    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd_per_layer, t_tokens->ne[0] * pm->n_layer);
+    return ggml_map_custom3(ctx, shape, proj, t_tokens, ptlf_graph_ple_combine_op, GGML_N_TASKS_MAX, pm);
+}
+
+static inline void ptlf_graph_altup_expand_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x0, int ith, int nth, void * userdata) {
+    (void) shape;
+    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;
+    const size_t n_embd = (size_t) pm->n_embd;
+    const size_t n_tok  = (size_t) x0->ne[1];
+    const size_t n_alt  = (size_t) pm->n_altup;
+    const size_t t0 = n_tok * (size_t) ith / (size_t) nth;
+    const size_t t1 = n_tok * (size_t)(ith + 1) / (size_t) nth;
+    uint16_t * sq  = (uint16_t *) malloc(n_embd * sizeof(uint16_t));
+    uint16_t * tmp = (uint16_t *) malloc(n_embd * sizeof(uint16_t));
+    for (size_t t = t0; t < t1; ++t) {
+        const uint16_t * xt = (const uint16_t *) x0->data + t * n_embd;
+        uint16_t * dst0 = (uint16_t *) dst->data + t * n_embd;
+        memcpy(dst0, xt, n_embd * sizeof(uint16_t));
+        ptlf_p16_mul_vec(sq, xt, xt, n_embd);
+        uint16_t target_mag = p16_sqrt(p16_sum_n(sq, n_embd));
+        for (size_t s = 1; s < n_alt; ++s) {
+            const uint16_t * W = pm->altup_proj_raw.data + (s - 1) * n_embd * n_embd;
+            for (size_t r = 0; r < n_embd; ++r) tmp[r] = ptlf_p16_dot_vec(W + r * n_embd, xt, n_embd);
+            ptlf_p16_mul_vec(sq, tmp, tmp, n_embd);
+            uint16_t new_mag = p16_sqrt(p16_sum_n(sq, n_embd));
+            uint16_t sc = (p16_code_r(new_mag) != 0) ? p16_div(target_mag, new_mag) : PTLF_ONE16;
+            uint16_t * dst_s = (uint16_t *) dst->data + (s * n_tok + t) * n_embd;
+            for (size_t c = 0; c < n_embd; ++c) dst_s[c] = p16_mul(tmp[c], sc);
+        }
+    }
+    free(tmp);
+    free(sq);
+}
+
+static inline struct ggml_tensor * ptlf_graph_altup_expand(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * x0) {
+    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd, x0->ne[1] * pm->n_altup);
+    return ggml_map_custom2(ctx, shape, x0, ptlf_graph_altup_expand_op, GGML_N_TASKS_MAX, pm);
+}
+
+static inline void ptlf_graph_altup_predict_mix_op(struct ggml_tensor * dst, const struct ggml_tensor * streams, const struct ggml_tensor * all_coefs, int ith, int nth, void * userdata) {
+    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;
+    const size_t n_embd = (size_t) pm->n_embd;
+    const size_t n_alt  = (size_t) pm->n_altup;
+    const size_t n_tok  = (size_t) all_coefs->ne[1];
+    const size_t total  = n_alt * n_tok;
+    const size_t j0 = total * (size_t) ith / (size_t) nth;
+    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * src = (const uint16_t *) streams->data;
+    const uint16_t * cf  = (const uint16_t *) all_coefs->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t idx = j0; idx < j1; ++idx) {
+        const size_t s = idx / n_tok;
+        const size_t t = idx % n_tok;
+        const uint16_t * cf_row = cf + (t * n_alt + s) * n_alt;
+        uint16_t * out_row = out + (s * n_tok + t) * n_embd;
+        for (size_t c = 0; c < n_embd; ++c) {
+            uint16_t acc = 0;
+            for (size_t j = 0; j < n_alt; ++j) {
+                acc = p16_add(acc, p16_mul(cf_row[j], src[(j * n_tok + t) * n_embd + c]));
+            }
+            out_row[c] = p16_add(src[(s * n_tok + t) * n_embd + c], acc);
+        }
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_altup_router_modalities(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * x) {
+    ly->altup_router_norm_args.n_cols = (size_t) pm->n_embd; ly->altup_router_norm_args.eps = pm->eps_p16; ly->altup_router_norm_args.gamma = ly->altup_router_norm;
+    struct ggml_tensor * r_in = ptlf_graph_rmsnorm_p16(ctx, x, &ly->altup_router_norm_args);
+    r_in = ptlf_graph_scale_p16(ctx, r_in, p16_div(PTLF_ONE16, p16_of_pos_int((int32_t) pm->n_embd)));
+    return ptlf_graph_tanh_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->altup_router_raw, r_in));
+}
+
+static inline struct ggml_tensor * ptlf_graph_altup_predict(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * streams, int32_t n_tok) {
+    struct ggml_tensor * act = ggml_view_2d(ctx, streams, pm->n_embd, n_tok, streams->nb[1], (size_t) pm->i_altup_act * (size_t) n_tok * streams->nb[1]);
+    struct ggml_tensor * mod = ptlf_graph_altup_router_modalities(ctx, pm, ly, act);
+    struct ggml_tensor * coefs = ptlf_graph_native_gemm(ctx, &ly->altup_predict_coef_raw, mod);
+    return ggml_map_custom2(ctx, streams, coefs, ptlf_graph_altup_predict_mix_op, GGML_N_TASKS_MAX, pm);
+}
+
+static inline void ptlf_graph_altup_correct_mix_op(struct ggml_tensor * dst, const struct ggml_tensor * preds, const struct ggml_tensor * activated, const struct ggml_tensor * all_coefs, int ith, int nth, void * userdata) {
+    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;
+    const size_t n_embd = (size_t) pm->n_embd;
+    const size_t n_alt  = (size_t) pm->n_altup;
+    const size_t i_act  = (size_t) pm->i_altup_act;
+    const size_t n_tok  = (size_t) activated->ne[1];
+    const size_t total  = n_alt * n_tok;
+    const size_t j0 = total * (size_t) ith / (size_t) nth;
+    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * pr = (const uint16_t *) preds->data;
+    const uint16_t * ac = (const uint16_t *) activated->data;
+    const uint16_t * cf = (const uint16_t *) all_coefs->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t idx = j0; idx < j1; ++idx) {
+        const size_t s = idx / n_tok;
+        const size_t t = idx % n_tok;
+        const uint16_t coef = cf[t * n_alt + s];
+        const uint16_t * pr_act = pr + (i_act * n_tok + t) * n_embd;
+        const uint16_t * pr_s   = pr + (s * n_tok + t) * n_embd;
+        const uint16_t * ac_t   = ac + t * n_embd;
+        uint16_t * out_s = out + (s * n_tok + t) * n_embd;
+        for (size_t c = 0; c < n_embd; ++c) {
+            uint16_t innov = p16_sub(ac_t[c], pr_act[c]);
+            out_s[c] = p16_add(pr_s[c], p16_mul(innov, coef));
+        }
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_altup_correct(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * preds, struct ggml_tensor * activated) {
+    struct ggml_tensor * mod = ptlf_graph_altup_router_modalities(ctx, pm, ly, activated);
+    struct ggml_tensor * coefs = ptlf_graph_add_one_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->altup_correct_coef_raw, mod));
+    return ggml_map_custom3(ctx, preds, activated, coefs, ptlf_graph_altup_correct_mix_op, GGML_N_TASKS_MAX, pm);
+}
+
+static inline void ptlf_graph_altup_ple_add_op(struct ggml_tensor * dst, const struct ggml_tensor * corrected, const struct ggml_tensor * ple_out, int ith, int nth, void * userdata) {
+    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;
+    const size_t n_embd = (size_t) pm->n_embd;
+    const size_t n_alt  = (size_t) pm->n_altup;
+    const size_t n_tok  = (size_t) ple_out->ne[1];
+    const size_t total  = n_alt * n_tok;
+    const size_t j0 = total * (size_t) ith / (size_t) nth;
+    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t * src = (const uint16_t *) corrected->data;
+    const uint16_t * ple = (const uint16_t *) ple_out->data;
+    uint16_t * out = (uint16_t *) dst->data;
+    for (size_t idx = j0; idx < j1; ++idx) {
+        const size_t s = idx / n_tok;
+        const size_t t = idx % n_tok;
+        const uint16_t * src_s = src + (s * n_tok + t) * n_embd;
+        uint16_t * out_s = out + (s * n_tok + t) * n_embd;
+        if (s == 0) {
+            memcpy(out_s, src_s, n_embd * sizeof(uint16_t));
+        } else {
+            ptlf_p16_add_vec(out_s, src_s, ple + t * n_embd, n_embd);
+        }
+    }
+}
+
+static inline struct ggml_tensor * ptlf_graph_altup_ple_add(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * corrected, struct ggml_tensor * ple_out) {
+    return ggml_map_custom2(ctx, corrected, ple_out, ptlf_graph_altup_ple_add_op, GGML_N_TASKS_MAX, pm);
+}
+
+static inline void ptlf_graph_altup_unembed_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * streams, int ith, int nth, void * userdata) {
+    (void) shape;
+    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;
+    const size_t n_embd = (size_t) pm->n_embd;
+    const size_t n_alt  = (size_t) pm->n_altup;
+    const size_t i_act  = (size_t) pm->i_altup_act;
+    const size_t n_tok  = (size_t) dst->ne[1];
+    const size_t t0 = n_tok * (size_t) ith / (size_t) nth;
+    const size_t t1 = n_tok * (size_t)(ith + 1) / (size_t) nth;
+    const uint16_t inv_n = p16_div(PTLF_ONE16, p16_of_pos_int((int32_t) n_alt));
+    uint16_t * sq  = (uint16_t *) malloc(n_embd * sizeof(uint16_t));
+    uint16_t * tmp = (uint16_t *) malloc(n_embd * sizeof(uint16_t));
+    uint16_t * acc = (uint16_t *) malloc(n_embd * sizeof(uint16_t));
+    for (size_t t = t0; t < t1; ++t) {
+        const uint16_t * act = (const uint16_t *) streams->data + (i_act * n_tok + t) * n_embd;
+        ptlf_p16_mul_vec(sq, act, act, n_embd);
+        uint16_t target_mag = p16_sqrt(p16_sum_n(sq, n_embd));
+        const uint16_t * s0 = (const uint16_t *) streams->data + t * n_embd;
+        memcpy(acc, s0, n_embd * sizeof(uint16_t));
+        for (size_t s = 1; s < n_alt; ++s) {
+            const uint16_t * st = (const uint16_t *) streams->data + (s * n_tok + t) * n_embd;
+            const uint16_t * W  = pm->altup_unembd_proj_raw.data + (s - 1) * n_embd * n_embd;
+            for (size_t r = 0; r < n_embd; ++r) tmp[r] = ptlf_p16_dot_vec(W + r * n_embd, st, n_embd);
+            ptlf_p16_mul_vec(sq, tmp, tmp, n_embd);
+            uint16_t new_mag = p16_sqrt(p16_sum_n(sq, n_embd));
+            uint16_t sc = (p16_code_r(new_mag) != 0) ? p16_div(target_mag, new_mag) : PTLF_ONE16;
+            for (size_t c = 0; c < n_embd; ++c) acc[c] = p16_add(acc[c], p16_mul(tmp[c], sc));
+        }
+        uint16_t * out_t = (uint16_t *) dst->data + t * n_embd;
+        for (size_t c = 0; c < n_embd; ++c) out_t[c] = p16_mul(acc[c], inv_n);
+    }
+    free(acc);
+    free(tmp);
+    free(sq);
+}
+
+static inline struct ggml_tensor * ptlf_graph_altup_unembed(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * streams, int32_t n_tok) {
+    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd, n_tok);
+    return ggml_map_custom2(ctx, shape, streams, ptlf_graph_altup_unembed_op, GGML_N_TASKS_MAX, pm);
+}
+
+static inline struct ggml_tensor * ptlf_graph_laurel(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * x_norm) {
+    struct ggml_tensor * h = ptlf_graph_native_gemm(ctx, &ly->laurel_l_raw, x_norm);
+    h = ptlf_graph_native_gemm(ctx, &ly->laurel_r_raw, h);
+    if (ly->laurel_post_norm) {
+        ly->laurel_post_norm_args.n_cols = (size_t) pm->n_embd; ly->laurel_post_norm_args.eps = pm->eps_p16; ly->laurel_post_norm_args.gamma = ly->laurel_post_norm;
+        h = ptlf_graph_rmsnorm_p16(ctx, h, &ly->laurel_post_norm_args);
+    }
+    return ptlf_graph_add(ctx, h, x_norm);
+}
+
+/* Full LLaMA/Qwen2/Qwen3/Gemma3n/Gemma4/MoE ggml_cgraph builder using Coq-emitted PTLF ops */
 static inline struct ggml_tensor * ptlf_llama_build_graph(
         struct ggml_context * ctx, ptlf_packed_model_t * pm,
         struct ggml_tensor * t_tokens, struct ggml_tensor * t_pos,
         int64_t n_tokens, int64_t n_outputs) {
-    struct ggml_tensor * x_m7 = ptlf_graph_embed_m7(ctx, pm, t_tokens, n_tokens);
+    const int has_altup = (pm->n_altup > 1 && pm->altup_proj_raw.data != NULL);
+    const int has_ple   = (pm->per_layer_tok_embd != NULL && pm->n_embd_per_layer > 0);
+    int need_p16 = has_ple;
+    for (int l = 0; l < pm->n_layer; ++l) {
+        if (pm->layers[l].laurel_l_raw.data || pm->layers[l].out_scale) need_p16 = 1;
+    }
+    struct ggml_tensor * x0_p16 = (has_altup || need_p16) ? ptlf_graph_embed_p16(ctx, pm, t_tokens, n_tokens) : NULL;
+    struct ggml_tensor * inp_per_layer = has_ple ? ptlf_graph_ple_precompute(ctx, pm, x0_p16, t_tokens) : NULL;
+    struct ggml_tensor * streams = has_altup ? ptlf_graph_altup_expand(ctx, pm, x0_p16) : NULL;
+    struct ggml_tensor * x_p16   = (!has_altup && need_p16) ? x0_p16 : NULL;
+    struct ggml_tensor * x_m7    = has_altup ? NULL : ptlf_graph_embed_m7(ctx, pm, t_tokens, n_tokens);
+    struct ggml_tensor ** kv_syncs = (struct ggml_tensor **) calloc((size_t)(pm->n_layer > 0 ? pm->n_layer : 1), sizeof(struct ggml_tensor *));
     pm->rope_args.head_dim = pm->head_dim;
-    pm->rope_args.freq_base = pm->freq_base;
+    pm->rope_args.n_rot = pm->n_rot;
     pm->rope_args.rope_type = pm->rope_type;
+    pm->rope_args.rope_step = pm->rope_step;
+    pm->rope_args.sin_qtr = pm->sin_qtr;
 
     for (int l = 0; l < pm->n_layer; ++l) {
         ptlf_packed_layer_t * ly = &pm->layers[l];
         ly->t_pos_cur = t_pos;
+        struct ggml_tensor * preds = NULL;
+        struct ggml_tensor * act_pred = NULL;
+        if (has_altup) {
+            preds = ptlf_graph_altup_predict(ctx, pm, ly, streams, (int32_t) n_tokens);
+            act_pred = ggml_view_2d(ctx, preds, pm->n_embd, n_tokens, preds->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * preds->nb[1]);
+            x_m7 = ptlf_graph_pack_m7(ctx, act_pred);
+        }
         ly->attn_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_norm_args.eps = pm->eps_p16;
         struct ggml_tensor * s_attn = ptlf_graph_rms_scale_m7(ctx, x_m7, &ly->attn_norm_args);
-
-        struct ggml_tensor * q = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wq, x_m7, s_attn), ly->bq);
-        struct ggml_tensor * k = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wk, x_m7, s_attn), ly->bk);
-        struct ggml_tensor * v = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wv, x_m7, s_attn), ly->bv);
-
-        if (ly->attn_q_norm) {
-            ly->q_norm_args.n_cols = (size_t) ly->head_dim; ly->q_norm_args.eps = pm->eps_p16; ly->q_norm_args.gamma = ly->attn_q_norm;
-            q = ptlf_graph_rmsnorm_head_p16(ctx, q, &ly->q_norm_args);
+        struct ggml_tensor * laurel_out = NULL;
+        if (ly->laurel_l_raw.data && ly->laurel_r_raw.data) {
+            ly->attn_norm_args.gamma = ly->attn_norm;
+            struct ggml_tensor * ln_in = ptlf_graph_rmsnorm_p16(ctx, has_altup ? act_pred : x_p16, &ly->attn_norm_args);
+            laurel_out = ptlf_graph_laurel(ctx, pm, ly, ln_in);
         }
-        if (ly->attn_k_norm) {
-            ly->k_norm_args.n_cols = (size_t) ly->head_dim; ly->k_norm_args.eps = pm->eps_p16; ly->k_norm_args.gamma = ly->attn_k_norm;
-            k = ptlf_graph_rmsnorm_head_p16(ctx, k, &ly->k_norm_args);
+        struct ggml_tensor * attn_out = NULL;
+        if (ly->is_recr) {
+            struct ggml_tensor * qkv_in = NULL;
+            struct ggml_tensor * z_dn = NULL;
+            if (ly->wqkv_z.n_rows > 0) {
+                qkv_in = ptlf_graph_gemm_scaled(ctx, &ly->wqkv_z, x_m7, s_attn);
+                struct ggml_tensor * z_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->dn_head_v_dim * (int64_t) ly->dn_n_v_heads, qkv_in->ne[1]);
+                z_dn = ggml_map_custom2(ctx, z_shape, qkv_in, ptlf_graph_dn_extract_z_op, GGML_N_TASKS_MAX, ly);
+            } else {
+                qkv_in = ptlf_graph_gemm_scaled(ctx, &ly->wqkv,      x_m7, s_attn);
+                z_dn   = ptlf_graph_gemm_scaled(ctx, &ly->wqkv_gate, x_m7, s_attn);
+            }
+            struct ggml_tensor * ba_dn = NULL;
+            if (ly->ssm_ba.n_rows > 0) {
+                ba_dn = ptlf_graph_gemm_scaled(ctx, &ly->ssm_ba, x_m7, s_attn);
+            } else {
+                struct ggml_tensor * beta_dn  = ptlf_graph_gemm_scaled(ctx, &ly->ssm_beta,  x_m7, s_attn);
+                struct ggml_tensor * alpha_dn = ptlf_graph_gemm_scaled(ctx, &ly->ssm_alpha, x_m7, s_attn);
+                struct ggml_tensor * ba_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) 2 * ly->dn_n_v_heads, beta_dn->ne[1]);
+                ba_dn = ggml_map_custom3(ctx, ba_shape, beta_dn, alpha_dn, ptlf_graph_dn_concat_ba_op, GGML_N_TASKS_MAX, NULL);
+            }
+            struct ggml_tensor * dn_ctx = ptlf_graph_deltanet(ctx, ly, qkv_in, z_dn, ba_dn, t_pos);
+            struct ggml_tensor * dn_m7  = ptlf_graph_pack_m7(ctx, dn_ctx);
+            attn_out = ptlf_graph_gemm(ctx, &ly->ssm_out, dn_m7);
+        } else {
+            struct ggml_tensor * q = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wq, x_m7, s_attn), ly->bq);
+            struct ggml_tensor * q_gate = NULL;
+            if (ly->has_q_gate) {
+                struct ggml_tensor * q_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);
+                struct ggml_tensor * g_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);
+                q_gate = ggml_map_custom2(ctx, g_shape, q, ptlf_graph_qgate_extract_g_op, GGML_N_TASKS_MAX, ly);
+                q      = ggml_map_custom2(ctx, q_shape, q, ptlf_graph_qgate_extract_q_op, GGML_N_TASKS_MAX, ly);
+            }
+            if (ly->attn_q_norm) {
+                ly->q_norm_args.n_cols = (size_t) ly->head_dim; ly->q_norm_args.eps = pm->eps_p16; ly->q_norm_args.gamma = ly->attn_q_norm;
+                q = ptlf_graph_rmsnorm_head_p16(ctx, q, &ly->q_norm_args);
+            }
+            q = ptlf_graph_rope_pos(ctx, q, t_pos, &pm->rope_args);
+            struct ggml_tensor * attn_ctx = NULL;
+            if (ly->kv_src_layer >= 0 && ly->kv_src_layer < l) {
+                attn_ctx = ptlf_graph_radix_attn_shared(ctx, ly, q, kv_syncs[ly->kv_src_layer]);
+            } else {
+                struct ggml_tensor * k = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wk, x_m7, s_attn), ly->bk);
+                struct ggml_tensor * v = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wv, x_m7, s_attn), ly->bv);
+                if (ly->attn_k_norm) {
+                    ly->k_norm_args.n_cols = (size_t) ly->head_dim; ly->k_norm_args.eps = pm->eps_p16; ly->k_norm_args.gamma = ly->attn_k_norm;
+                    k = ptlf_graph_rmsnorm_head_p16(ctx, k, &ly->k_norm_args);
+                }
+                k = ptlf_graph_rope_pos(ctx, k, t_pos, &pm->rope_args);
+                attn_ctx = ptlf_graph_radix_attn_with_sync(ctx, ly, q, k, v, t_tokens, &kv_syncs[l]);
+            }
+            struct ggml_tensor * ctx_m7   = q_gate ? ptlf_graph_pack_m7(ctx, ptlf_graph_unrot_mul_sigmoid(ctx, attn_ctx, q_gate)) : ptlf_graph_of_rot_m7(ctx, attn_ctx);
+            attn_out = ptlf_graph_bias_add(ctx, ptlf_graph_gemm(ctx, &ly->wo, ctx_m7), ly->bo);
         }
-
-        q = ptlf_graph_rope_pos(ctx, q, t_pos, &pm->rope_args);
-        k = ptlf_graph_rope_pos(ctx, k, t_pos, &pm->rope_args);
-
-        struct ggml_tensor * attn_ctx = ptlf_graph_radix_attn(ctx, ly, q, k, v, t_tokens);
-        struct ggml_tensor * ctx_m7   = ptlf_graph_of_rot_m7(ctx, attn_ctx);
-        struct ggml_tensor * attn_out = ptlf_graph_gemm(ctx, &ly->wo, ctx_m7);
-        x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, attn_out);
+        if (ly->attn_post_norm) {
+            ly->attn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_post_norm_args.eps = pm->eps_p16; ly->attn_post_norm_args.gamma = ly->attn_post_norm;
+            attn_out = ptlf_graph_rmsnorm_p16(ctx, attn_out, &ly->attn_post_norm_args);
+        }
+        struct ggml_tensor * attn_laurel = NULL;
+        if (laurel_out) {
+            struct ggml_tensor * cur_p16 = ptlf_graph_add(ctx, has_altup ? act_pred : x_p16, attn_out);
+            attn_laurel = ptlf_graph_add_scale_inv_sqrt2(ctx, cur_p16, laurel_out);
+            x_m7 = ptlf_graph_pack_m7(ctx, attn_laurel);
+            if (!has_altup && x_p16) x_p16 = attn_laurel;
+        } else if (has_altup) {
+            attn_laurel = ptlf_graph_add(ctx, act_pred, attn_out);
+            x_m7 = ptlf_graph_pack_m7(ctx, attn_laurel);
+        } else {
+            x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, attn_out);
+            if (x_p16) x_p16 = ptlf_graph_add(ctx, x_p16, attn_out);
+        }
 
         ly->ffn_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_norm_args.eps = pm->eps_p16;
         struct ggml_tensor * s_ffn = ptlf_graph_rms_scale_m7(ctx, x_m7, &ly->ffn_norm_args);
@@ -1466,29 +2440,88 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(
         if (ly->n_expert > 0) {
             ly->moe_route_args.n_expert_used = ly->n_expert_used;
             ly->moe_route_args.norm_weights  = ly->moe_norm_weights;
-            struct ggml_tensor * r_logits = ptlf_graph_gemm_scaled(ctx, &ly->ffn_gate_inp, x_m7, s_ffn);
+            struct ggml_tensor * s_router = ly->ffn_gate_inp_s ? ptlf_graph_scale_p16(ctx, s_ffn, p16_rsqrt(p16_of_pos_int((int32_t) pm->n_embd))) : s_ffn;
+            struct ggml_tensor * r_logits = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->ffn_gate_inp, x_m7, s_router), ly->ffn_gate_inp_b);
             struct ggml_tensor * r_weights = NULL;
             struct ggml_tensor * r_ids = ptlf_graph_moe_route_p16(ctx, r_logits, &ly->moe_route_args, &r_weights);
-            struct ggml_tensor * gate   = ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_gate_exps, x_m7, r_ids), s_ffn);
-            struct ggml_tensor * up     = ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_up_exps,   x_m7, r_ids), s_ffn);
-            struct ggml_tensor * ff_h   = ptlf_graph_swiglu(ctx, gate, up);
+            struct ggml_tensor * gate   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_gate_exps, x_m7, r_ids), s_ffn), r_ids, ly->w_gate_exps_b);
+            struct ggml_tensor * up     = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_up_exps,   x_m7, r_ids), s_ffn), r_ids, ly->w_up_exps_b);
+            struct ggml_tensor * ff_h   = ly->swiglu_limit ? ptlf_graph_swiglu_clamped(ctx, gate, up, ly) : (ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up));
             struct ggml_tensor * ff_m7  = ptlf_graph_pack_m7(ctx, ff_h);
-            struct ggml_tensor * down   = ptlf_graph_moe_mmid_m32(ctx, &ly->w_down_exps, ff_m7, r_ids);
+            struct ggml_tensor * down   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_down_exps, ff_m7, r_ids), r_ids, ly->w_down_exps_b);
             ff_out = ptlf_graph_moe_combine_p16(ctx, down, r_weights);
-            if (ly->w_gate_shexp.n_rows > 0) {
+            if (ly->ffn_post_norm_2) {
+                ly->ffn_post_norm_2_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_2_args.eps = pm->eps_p16; ly->ffn_post_norm_2_args.gamma = ly->ffn_post_norm_2;
+                ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_2_args);
+            }
+            if (ly->w_gate.n_rows > 0) {
+                struct ggml_tensor * dg = ptlf_graph_gemm_scaled(ctx, &ly->w_gate, x_m7, s_ffn);
+                struct ggml_tensor * du = ptlf_graph_gemm_scaled(ctx, &ly->w_up,   x_m7, s_ffn);
+                struct ggml_tensor * dh = ptlf_graph_pack_m7(ctx, ly->use_geglu ? ptlf_graph_geglu(ctx, dg, du) : ptlf_graph_swiglu(ctx, dg, du));
+                struct ggml_tensor * dm = ptlf_graph_gemm(ctx, &ly->w_down, dh);
+                if (ly->ffn_post_norm_1) {
+                    ly->ffn_post_norm_1_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_1_args.eps = pm->eps_p16; ly->ffn_post_norm_1_args.gamma = ly->ffn_post_norm_1;
+                    dm = ptlf_graph_rmsnorm_p16(ctx, dm, &ly->ffn_post_norm_1_args);
+                }
+                ff_out = ptlf_graph_add(ctx, ff_out, dm);
+            } else if (ly->w_gate_shexp.n_rows > 0) {
                 struct ggml_tensor * sg = ptlf_graph_gemm_scaled(ctx, &ly->w_gate_shexp, x_m7, s_ffn);
                 struct ggml_tensor * su = ptlf_graph_gemm_scaled(ctx, &ly->w_up_shexp,   x_m7, s_ffn);
-                struct ggml_tensor * sh = ptlf_graph_pack_m7(ctx, ptlf_graph_swiglu(ctx, sg, su));
+                struct ggml_tensor * sh = ptlf_graph_pack_m7(ctx, ly->use_geglu ? ptlf_graph_geglu(ctx, sg, su) : ptlf_graph_swiglu(ctx, sg, su));
                 ff_out = ptlf_graph_add(ctx, ff_out, ptlf_graph_gemm(ctx, &ly->w_down_shexp, sh));
             }
         } else {
             struct ggml_tensor * gate    = ptlf_graph_gemm_scaled(ctx, &ly->w_gate, x_m7, s_ffn);
             struct ggml_tensor * up      = ptlf_graph_gemm_scaled(ctx, &ly->w_up,   x_m7, s_ffn);
-            struct ggml_tensor * ff_h    = ptlf_graph_swiglu(ctx, gate, up);
+            struct ggml_tensor * ff_h    = ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up);
             struct ggml_tensor * ff_m7   = ptlf_graph_pack_m7(ctx, ff_h);
             ff_out                       = ptlf_graph_gemm(ctx, &ly->w_down, ff_m7);
         }
-        x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, ff_out);
+        if (ly->ffn_post_norm) {
+            ly->ffn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_args.eps = pm->eps_p16; ly->ffn_post_norm_args.gamma = ly->ffn_post_norm;
+            ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_args);
+        }
+        if (has_altup) {
+            struct ggml_tensor * act_ffn = ptlf_graph_add(ctx, attn_laurel, ff_out);
+            struct ggml_tensor * corrected = ptlf_graph_altup_correct(ctx, pm, ly, preds, act_ffn);
+            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {
+                struct ggml_tensor * fp = ggml_view_2d(ctx, corrected, pm->n_embd, n_tokens, corrected->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * corrected->nb[1]);
+                fp = ptlf_graph_mul_row_p16(ctx, fp, ly->altup_correct_scale);
+                fp = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, fp));
+                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);
+                fp = ptlf_graph_mul(ctx, fp, ple_l);
+                fp = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, fp);
+                if (ly->per_layer_post_norm) {
+                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;
+                    fp = ptlf_graph_rmsnorm_p16(ctx, fp, &ly->per_layer_post_norm_args);
+                }
+                corrected = ptlf_graph_altup_ple_add(ctx, pm, corrected, fp);
+            }
+            streams = corrected;
+        } else {
+            x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, ff_out);
+            if (x_p16) x_p16 = ptlf_graph_add(ctx, x_p16, ff_out);
+            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {
+                struct ggml_tensor * pe = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, x_p16));
+                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);
+                pe = ptlf_graph_mul(ctx, pe, ple_l);
+                pe = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, pe);
+                if (ly->per_layer_post_norm) {
+                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;
+                    pe = ptlf_graph_rmsnorm_p16(ctx, pe, &ly->per_layer_post_norm_args);
+                }
+                x_p16 = ptlf_graph_add(ctx, x_p16, pe);
+                x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, pe);
+            }
+            if (ly->out_scale && x_p16) {
+                x_p16 = ptlf_graph_scale_p16(ctx, x_p16, ly->out_scale[0]);
+                x_m7 = ptlf_graph_pack_m7(ctx, x_p16);
+            }
+        }
+    }
+    free(kv_syncs);
+    if (has_altup) {
+        x_m7 = ptlf_graph_pack_m7(ctx, ptlf_graph_altup_unembed(ctx, pm, streams, (int32_t) n_tokens));
     }
 
     struct ggml_tensor * x_out_m7 = x_m7;
@@ -1498,6 +2531,9 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(
     pm->out_norm_args.n_cols = (size_t) pm->n_embd; pm->out_norm_args.eps = pm->eps_p16;
     struct ggml_tensor * s_out      = ptlf_graph_rms_scale_m7(ctx, x_out_m7, &pm->out_norm_args);
     struct ggml_tensor * logits_p16 = ptlf_graph_gemm_scaled(ctx, &pm->output_w, x_out_m7, s_out);
+    if (pm->final_softcap_p16 != 0) {
+        logits_p16 = ptlf_graph_softcap(ctx, logits_p16, &pm->final_softcap_p16);
+    }
     return ptlf_graph_decode_f32(ctx, logits_p16);
 }
 
@@ -1510,9 +2546,13 @@ static inline void ptlf_graph_embed_p16_op(struct ggml_tensor * dst, const struc
     const int64_t t0 = n_tokens * ith / nth;
     const int64_t t1 = n_tokens * (ith + 1) / nth;
     for (int64_t t = t0; t < t1; ++t) {
-        memcpy((uint16_t *) dst->data + (size_t) t * pm->n_embd,
-               pm->tok_embd + (size_t) toks[t] * pm->n_embd,
-               (size_t) pm->n_embd * sizeof(uint16_t));
+        uint16_t * dst_row = (uint16_t *) dst->data + (size_t) t * pm->n_embd;
+        const uint16_t * src_row = pm->tok_embd + (size_t) toks[t] * pm->n_embd;
+        if (pm->embd_scale_p16 != 0) {
+            for (int c = 0; c < pm->n_embd; ++c) dst_row[c] = p16_mul(src_row[c], pm->embd_scale_p16);
+        } else {
+            memcpy(dst_row, src_row, (size_t) pm->n_embd * sizeof(uint16_t));
+        }
     }
 }
 
@@ -1640,7 +2680,8 @@ static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, con
         for (size_t c = 0; c < n_ctx; ++c) {
             scores[c] = p16_mul(ly->attn_scale, ptlf_p16_dot_vec(qt_h, kh->seq[c_start + c]->k, (size_t) hd));
         }
-        vk_softmax(probs, scores, n_ctx);
+        if (ly->attn_sinks) ptlf_softmax_with_sink(probs, scores, n_ctx, ly->attn_sinks[h]);
+        else                vk_softmax(probs, scores, n_ctx);
         uint16_t * out_h = (uint16_t *) dst->data + (size_t) t * q_dim + h * hd;
         uint16_t * tmp_c = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));
         for (int i = 0; i < hd; ++i) {
@@ -1655,8 +2696,18 @@ static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, con
     }
 }
 
-static inline struct ggml_tensor * ptlf_graph_native_radix_attn(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens) {
+static inline struct ggml_tensor * ptlf_graph_native_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor ** out_kv_sync) {
     struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_native_kv_push_op, GGML_N_TASKS_MAX, ly);
+    if (out_kv_sync) *out_kv_sync = kv_sync;
+    struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);
+    return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_native_radix_attn_op, GGML_N_TASKS_MAX, ly);
+}
+
+static inline struct ggml_tensor * ptlf_graph_native_radix_attn(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens) {
+    return ptlf_graph_native_radix_attn_with_sync(ctx, ly, q_rope, k_rope, v, t_tokens, NULL);
+}
+
+static inline struct ggml_tensor * ptlf_graph_native_radix_attn_shared(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * kv_sync) {
     struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);
     return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_native_radix_attn_op, GGML_N_TASKS_MAX, ly);
 }
@@ -1665,36 +2716,90 @@ static inline struct ggml_tensor * ptlf_llama_build_native_graph(
         struct ggml_context * ctx, ptlf_packed_model_t * pm,
         struct ggml_tensor * t_tokens, struct ggml_tensor * t_pos,
         int64_t n_tokens, int64_t n_outputs) {
+    const int has_altup = (pm->n_altup > 1 && pm->altup_proj_raw.data != NULL);
+    const int has_ple   = (pm->per_layer_tok_embd != NULL && pm->n_embd_per_layer > 0);
     struct ggml_tensor * x = ptlf_graph_embed_p16(ctx, pm, t_tokens, n_tokens);
+    struct ggml_tensor * inp_per_layer = has_ple ? ptlf_graph_ple_precompute(ctx, pm, x, t_tokens) : NULL;
+    struct ggml_tensor * streams = has_altup ? ptlf_graph_altup_expand(ctx, pm, x) : NULL;
+    struct ggml_tensor ** kv_syncs = (struct ggml_tensor **) calloc((size_t)(pm->n_layer > 0 ? pm->n_layer : 1), sizeof(struct ggml_tensor *));
     pm->rope_args.head_dim = pm->head_dim;
-    pm->rope_args.freq_base = pm->freq_base;
+    pm->rope_args.n_rot = pm->n_rot;
     pm->rope_args.rope_type = pm->rope_type;
+    pm->rope_args.rope_step = pm->rope_step;
+    pm->rope_args.sin_qtr = pm->sin_qtr;
 
     for (int l = 0; l < pm->n_layer; ++l) {
         ptlf_packed_layer_t * ly = &pm->layers[l];
         ly->t_pos_cur = t_pos;
+        struct ggml_tensor * preds = NULL;
+        if (has_altup) {
+            preds = ptlf_graph_altup_predict(ctx, pm, ly, streams, (int32_t) n_tokens);
+            x = ggml_view_2d(ctx, preds, pm->n_embd, n_tokens, preds->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * preds->nb[1]);
+        }
         ly->attn_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_norm_args.eps = pm->eps_p16; ly->attn_norm_args.gamma = ly->attn_norm;
         struct ggml_tensor * x_norm = ptlf_graph_rmsnorm_p16(ctx, x, &ly->attn_norm_args);
-
-        struct ggml_tensor * q = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wq_raw, x_norm), ly->bq);
-        struct ggml_tensor * k = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wk_raw, x_norm), ly->bk);
-        struct ggml_tensor * v = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wv_raw, x_norm), ly->bv);
-
-        if (ly->attn_q_norm) {
-            ly->q_norm_args.n_cols = (size_t) ly->head_dim; ly->q_norm_args.eps = pm->eps_p16; ly->q_norm_args.gamma = ly->attn_q_norm;
-            q = ptlf_graph_rmsnorm_head_p16(ctx, q, &ly->q_norm_args);
+        struct ggml_tensor * laurel_out = (ly->laurel_l_raw.data && ly->laurel_r_raw.data) ? ptlf_graph_laurel(ctx, pm, ly, x_norm) : NULL;
+        struct ggml_tensor * attn_out = NULL;
+        if (ly->is_recr) {
+            struct ggml_tensor * qkv_in = NULL;
+            struct ggml_tensor * z_dn = NULL;
+            if (ly->wqkv_z_raw.data) {
+                qkv_in = ptlf_graph_native_gemm(ctx, &ly->wqkv_z_raw, x_norm);
+                struct ggml_tensor * z_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->dn_head_v_dim * (int64_t) ly->dn_n_v_heads, qkv_in->ne[1]);
+                z_dn = ggml_map_custom2(ctx, z_shape, qkv_in, ptlf_graph_dn_extract_z_op, GGML_N_TASKS_MAX, ly);
+            } else {
+                qkv_in = ptlf_graph_native_gemm(ctx, &ly->wqkv_raw,      x_norm);
+                z_dn   = ptlf_graph_native_gemm(ctx, &ly->wqkv_gate_raw, x_norm);
+            }
+            struct ggml_tensor * ba_dn = NULL;
+            if (ly->ssm_ba_raw.data) {
+                ba_dn = ptlf_graph_native_gemm(ctx, &ly->ssm_ba_raw, x_norm);
+            } else {
+                struct ggml_tensor * beta_dn  = ptlf_graph_native_gemm(ctx, &ly->ssm_beta_raw,  x_norm);
+                struct ggml_tensor * alpha_dn = ptlf_graph_native_gemm(ctx, &ly->ssm_alpha_raw, x_norm);
+                struct ggml_tensor * ba_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) 2 * ly->dn_n_v_heads, beta_dn->ne[1]);
+                ba_dn = ggml_map_custom3(ctx, ba_shape, beta_dn, alpha_dn, ptlf_graph_dn_concat_ba_op, GGML_N_TASKS_MAX, NULL);
+            }
+            struct ggml_tensor * dn_ctx = ptlf_graph_deltanet(ctx, ly, qkv_in, z_dn, ba_dn, t_pos);
+            attn_out = ptlf_graph_native_gemm(ctx, &ly->ssm_out_raw, dn_ctx);
+        } else {
+            struct ggml_tensor * q = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wq_raw, x_norm), ly->bq);
+            struct ggml_tensor * q_gate = NULL;
+            if (ly->has_q_gate) {
+                struct ggml_tensor * q_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);
+                struct ggml_tensor * g_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);
+                q_gate = ggml_map_custom2(ctx, g_shape, q, ptlf_graph_qgate_extract_g_op, GGML_N_TASKS_MAX, ly);
+                q      = ggml_map_custom2(ctx, q_shape, q, ptlf_graph_qgate_extract_q_op, GGML_N_TASKS_MAX, ly);
+            }
+            if (ly->attn_q_norm) {
+                ly->q_norm_args.n_cols = (size_t) ly->head_dim; ly->q_norm_args.eps = pm->eps_p16; ly->q_norm_args.gamma = ly->attn_q_norm;
+                q = ptlf_graph_rmsnorm_head_p16(ctx, q, &ly->q_norm_args);
+            }
+            q = ptlf_graph_rope_pos(ctx, q, t_pos, &pm->rope_args);
+            struct ggml_tensor * attn_ctx = NULL;
+            if (ly->kv_src_layer >= 0 && ly->kv_src_layer < l) {
+                attn_ctx = ptlf_graph_native_radix_attn_shared(ctx, ly, q, kv_syncs[ly->kv_src_layer]);
+            } else {
+                struct ggml_tensor * k = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wk_raw, x_norm), ly->bk);
+                struct ggml_tensor * v = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wv_raw, x_norm), ly->bv);
+                if (ly->attn_k_norm) {
+                    ly->k_norm_args.n_cols = (size_t) ly->head_dim; ly->k_norm_args.eps = pm->eps_p16; ly->k_norm_args.gamma = ly->attn_k_norm;
+                    k = ptlf_graph_rmsnorm_head_p16(ctx, k, &ly->k_norm_args);
+                }
+                k = ptlf_graph_rope_pos(ctx, k, t_pos, &pm->rope_args);
+                attn_ctx = ptlf_graph_native_radix_attn_with_sync(ctx, ly, q, k, v, t_tokens, &kv_syncs[l]);
+            }
+            if (q_gate) attn_ctx = ptlf_graph_mul_sigmoid(ctx, attn_ctx, q_gate);
+            attn_out = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wo_raw, attn_ctx), ly->bo);
         }
-        if (ly->attn_k_norm) {
-            ly->k_norm_args.n_cols = (size_t) ly->head_dim; ly->k_norm_args.eps = pm->eps_p16; ly->k_norm_args.gamma = ly->attn_k_norm;
-            k = ptlf_graph_rmsnorm_head_p16(ctx, k, &ly->k_norm_args);
+        if (ly->attn_post_norm) {
+            ly->attn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_post_norm_args.eps = pm->eps_p16; ly->attn_post_norm_args.gamma = ly->attn_post_norm;
+            attn_out = ptlf_graph_rmsnorm_p16(ctx, attn_out, &ly->attn_post_norm_args);
         }
-
-        q = ptlf_graph_rope_pos(ctx, q, t_pos, &pm->rope_args);
-        k = ptlf_graph_rope_pos(ctx, k, t_pos, &pm->rope_args);
-
-        struct ggml_tensor * attn_ctx = ptlf_graph_native_radix_attn(ctx, ly, q, k, v, t_tokens);
-        struct ggml_tensor * attn_out = ptlf_graph_native_gemm(ctx, &ly->wo_raw, attn_ctx);
         x = ptlf_graph_add(ctx, x, attn_out);
+        if (laurel_out) {
+            x = ptlf_graph_add_scale_inv_sqrt2(ctx, x, laurel_out);
+        }
 
         ly->ffn_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_norm_args.eps = pm->eps_p16; ly->ffn_norm_args.gamma = ly->ffn_norm;
         struct ggml_tensor * xf_norm = ptlf_graph_rmsnorm_p16(ctx, x, &ly->ffn_norm_args);
@@ -1702,27 +2807,93 @@ static inline struct ggml_tensor * ptlf_llama_build_native_graph(
         if (ly->n_expert > 0) {
             ly->moe_route_args.n_expert_used = ly->n_expert_used;
             ly->moe_route_args.norm_weights  = ly->moe_norm_weights;
-            struct ggml_tensor * r_logits = ptlf_graph_native_gemm(ctx, &ly->ffn_gate_inp_raw, xf_norm);
+            struct ggml_tensor * xf_moe = xf_norm;
+            if (ly->ffn_pre_norm_2) {
+                ly->ffn_pre_norm_2_args.n_cols = (size_t) pm->n_embd; ly->ffn_pre_norm_2_args.eps = pm->eps_p16; ly->ffn_pre_norm_2_args.gamma = ly->ffn_pre_norm_2;
+                xf_moe = ptlf_graph_rmsnorm_p16(ctx, x, &ly->ffn_pre_norm_2_args);
+            }
+            struct ggml_tensor * r_in = xf_moe;
+            if (ly->ffn_gate_inp_s) {
+                ly->moe_router_norm_args.n_cols = (size_t) pm->n_embd; ly->moe_router_norm_args.eps = pm->eps_p16; ly->moe_router_norm_args.gamma = NULL;
+                r_in = ptlf_graph_rmsnorm_p16(ctx, x, &ly->moe_router_norm_args);
+                r_in = ptlf_graph_scale_p16(ctx, r_in, p16_rsqrt(p16_of_pos_int((int32_t) pm->n_embd)));
+                r_in = ptlf_graph_mul_row_p16(ctx, r_in, ly->ffn_gate_inp_s);
+            }
+            struct ggml_tensor * r_logits = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->ffn_gate_inp_raw, r_in), ly->ffn_gate_inp_b);
             struct ggml_tensor * r_weights = NULL;
             struct ggml_tensor * r_ids = ptlf_graph_moe_route_p16(ctx, r_logits, &ly->moe_route_args, &r_weights);
-            struct ggml_tensor * gate   = ptlf_graph_moe_mmid_native(ctx, &ly->w_gate_exps_raw, xf_norm, r_ids);
-            struct ggml_tensor * up     = ptlf_graph_moe_mmid_native(ctx, &ly->w_up_exps_raw,   xf_norm, r_ids);
-            struct ggml_tensor * ff_h   = ptlf_graph_swiglu(ctx, gate, up);
-            struct ggml_tensor * down   = ptlf_graph_moe_mmid_native(ctx, &ly->w_down_exps_raw, ff_h, r_ids);
+            struct ggml_tensor * gate   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_native(ctx, &ly->w_gate_exps_raw, xf_moe, r_ids), r_ids, ly->w_gate_exps_b);
+            struct ggml_tensor * up     = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_native(ctx, &ly->w_up_exps_raw,   xf_moe, r_ids), r_ids, ly->w_up_exps_b);
+            struct ggml_tensor * ff_h   = ly->swiglu_limit ? ptlf_graph_swiglu_clamped(ctx, gate, up, ly) : (ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up));
+            struct ggml_tensor * down   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_native(ctx, &ly->w_down_exps_raw, ff_h, r_ids), r_ids, ly->w_down_exps_b);
             ff_out = ptlf_graph_moe_combine_p16(ctx, down, r_weights);
-            if (ly->w_gate_shexp_raw.data) {
+            if (ly->ffn_post_norm_2) {
+                ly->ffn_post_norm_2_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_2_args.eps = pm->eps_p16; ly->ffn_post_norm_2_args.gamma = ly->ffn_post_norm_2;
+                ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_2_args);
+            }
+            if (ly->w_gate_raw.data) {
+                struct ggml_tensor * dg = ptlf_graph_native_gemm(ctx, &ly->w_gate_raw, xf_norm);
+                struct ggml_tensor * du = ptlf_graph_native_gemm(ctx, &ly->w_up_raw,   xf_norm);
+                struct ggml_tensor * dh = ly->use_geglu ? ptlf_graph_geglu(ctx, dg, du) : ptlf_graph_swiglu(ctx, dg, du);
+                struct ggml_tensor * dm = ptlf_graph_native_gemm(ctx, &ly->w_down_raw, dh);
+                if (ly->ffn_post_norm_1) {
+                    ly->ffn_post_norm_1_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_1_args.eps = pm->eps_p16; ly->ffn_post_norm_1_args.gamma = ly->ffn_post_norm_1;
+                    dm = ptlf_graph_rmsnorm_p16(ctx, dm, &ly->ffn_post_norm_1_args);
+                }
+                ff_out = ptlf_graph_add(ctx, ff_out, dm);
+            } else if (ly->w_gate_shexp_raw.data) {
                 struct ggml_tensor * sg = ptlf_graph_native_gemm(ctx, &ly->w_gate_shexp_raw, xf_norm);
                 struct ggml_tensor * su = ptlf_graph_native_gemm(ctx, &ly->w_up_shexp_raw,   xf_norm);
-                struct ggml_tensor * sh = ptlf_graph_swiglu(ctx, sg, su);
+                struct ggml_tensor * sh = ly->use_geglu ? ptlf_graph_geglu(ctx, sg, su) : ptlf_graph_swiglu(ctx, sg, su);
                 ff_out = ptlf_graph_add(ctx, ff_out, ptlf_graph_native_gemm(ctx, &ly->w_down_shexp_raw, sh));
             }
         } else {
             struct ggml_tensor * gate    = ptlf_graph_native_gemm(ctx, &ly->w_gate_raw, xf_norm);
             struct ggml_tensor * up      = ptlf_graph_native_gemm(ctx, &ly->w_up_raw,   xf_norm);
-            struct ggml_tensor * ff_h    = ptlf_graph_swiglu(ctx, gate, up);
+            struct ggml_tensor * ff_h    = ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up);
             ff_out                       = ptlf_graph_native_gemm(ctx, &ly->w_down_raw, ff_h);
         }
+        if (ly->ffn_post_norm) {
+            ly->ffn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_args.eps = pm->eps_p16; ly->ffn_post_norm_args.gamma = ly->ffn_post_norm;
+            ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_args);
+        }
         x = ptlf_graph_add(ctx, x, ff_out);
+        if (has_altup) {
+            struct ggml_tensor * corrected = ptlf_graph_altup_correct(ctx, pm, ly, preds, x);
+            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {
+                struct ggml_tensor * fp = ggml_view_2d(ctx, corrected, pm->n_embd, n_tokens, corrected->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * corrected->nb[1]);
+                fp = ptlf_graph_mul_row_p16(ctx, fp, ly->altup_correct_scale);
+                fp = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, fp));
+                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);
+                fp = ptlf_graph_mul(ctx, fp, ple_l);
+                fp = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, fp);
+                if (ly->per_layer_post_norm) {
+                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;
+                    fp = ptlf_graph_rmsnorm_p16(ctx, fp, &ly->per_layer_post_norm_args);
+                }
+                corrected = ptlf_graph_altup_ple_add(ctx, pm, corrected, fp);
+            }
+            streams = corrected;
+        } else {
+            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {
+                struct ggml_tensor * pe = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, x));
+                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);
+                pe = ptlf_graph_mul(ctx, pe, ple_l);
+                pe = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, pe);
+                if (ly->per_layer_post_norm) {
+                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;
+                    pe = ptlf_graph_rmsnorm_p16(ctx, pe, &ly->per_layer_post_norm_args);
+                }
+                x = ptlf_graph_add(ctx, x, pe);
+            }
+            if (ly->out_scale) {
+                x = ptlf_graph_scale_p16(ctx, x, ly->out_scale[0]);
+            }
+        }
+    }
+    free(kv_syncs);
+    if (has_altup) {
+        x = ptlf_graph_altup_unembed(ctx, pm, streams, (int32_t) n_tokens);
     }
 
     struct ggml_tensor * x_out = x;
@@ -1732,5 +2903,8 @@ static inline struct ggml_tensor * ptlf_llama_build_native_graph(
     pm->out_norm_args.n_cols = (size_t) pm->n_embd; pm->out_norm_args.eps = pm->eps_p16; pm->out_norm_args.gamma = pm->output_norm;
     struct ggml_tensor * x_out_norm = ptlf_graph_rmsnorm_p16(ctx, x_out, &pm->out_norm_args);
     struct ggml_tensor * logits_p16 = ptlf_graph_native_gemm(ctx, &pm->output_w_raw, x_out_norm);
+    if (pm->final_softcap_p16 != 0) {
+        logits_p16 = ptlf_graph_softcap(ctx, logits_p16, &pm->final_softcap_p16);
+    }
     return ptlf_graph_decode_f32(ctx, logits_p16);
 }
