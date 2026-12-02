@@ -278,7 +278,7 @@ Qed.
        B=3 -> stride 128 ( 2 mantissa steps/rung,   7 nonzero levels)
        B=2 -> stride 256 ( 1 mantissa step/rung,    3 nonzero levels) *)
 
-Definition M32_T2_STEP : Z := 35. (* PTLF16 step for (T / 2): BIAS16 - code(T/2) *)
+Definition M32_T2_STEP : Z := 16. (* Narrow 8-rung subdivision: 256 / 16 = 16 steps/rung at B=7 *)
 
 Definition valid_bpw (B : Z) : Prop := 2 <= B <= 7.
 

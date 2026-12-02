@@ -460,14 +460,14 @@ Definition lemmas_c_header : string :=
     "static inline ptlf_m32_elem_t m32_quant_elem(int B, uint16_t s_B, uint16_t c) {";
     "    uint16_t r = p16_code_r(c); if (s_B == 0 || r == 0) return m32_make_elem(0, 0);";
     "    int32_t delta = (s_B <= r) ? 0 : (int32_t)(s_B - r);";
-    "    int32_t stride = 35 * (1 << (7 - B)), lvls = (1 << B) - 1;";
+    "    int32_t stride = 16 * (1 << (7 - B)), lvls = (1 << B) - 1;";
     "    int32_t idx = p16_div_rnd(delta, stride);";
     "    if (idx >= lvls) return m32_make_elem(0, 0);";
     "    return m32_make_elem((uint8_t)p16_code_neg(c), (uint8_t)(lvls - idx));";
     "}";
     "static inline uint16_t m32_dequant_elem(int B, uint16_t s_B, ptlf_m32_elem_t q) {";
     "    if (s_B == 0 || q.mag == 0) return 0;";
-    "    int32_t stride = 35 * (1 << (7 - B)), lvls = (1 << B) - 1;";
+    "    int32_t stride = 16 * (1 << (7 - B)), lvls = (1 << B) - 1;";
     "    int32_t j = (q.mag > lvls) ? lvls : q.mag;";
     "    int32_t r2 = (int32_t)s_B - (lvls - j) * stride;";
     "    uint16_t rc = (uint16_t)(r2 < 1 ? 1 : (r2 > PTLF_CODE_MAX16 ? PTLF_CODE_MAX16 : r2));";
@@ -475,8 +475,8 @@ Definition lemmas_c_header : string :=
     "}";
     "static inline uint16_t m32_mixed_rel_prod(int Bw, int Ba, ptlf_m32_elem_t qw, ptlf_m32_elem_t qa) {";
     "    int32_t nz = (qw.mag > 0) * (qa.mag > 0);";
-    "    int32_t dw = ((1 << Bw) - 1 - qw.mag) * (35 * (1 << (7 - Bw)));";
-    "    int32_t da = ((1 << Ba) - 1 - qa.mag) * (35 * (1 << (7 - Ba)));";
+    "    int32_t dw = ((1 << Bw) - 1 - qw.mag) * (16 * (1 << (7 - Bw)));";
+    "    int32_t da = ((1 << Ba) - 1 - qa.mag) * (16 * (1 << (7 - Ba)));";
     "    int32_t r_raw = PTLF_BIAS16 - (dw + da);";
     "    uint16_t r = (uint16_t)(r_raw >= 1 ? r_raw : 1);";
     "    uint16_t sg = (qw.neg ^ qa.neg) ? (uint16_t)(PTLF_SIGN16 | r) : r;";

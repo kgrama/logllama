@@ -46,8 +46,8 @@ Definition ptlf_simd_h_lines : list string :=
     "#if defined(__AVX2__)";
     "    const int16_t lvls_w   = (int16_t) ((1 << Bw) - 1);";
     "    const int16_t lvls_a   = (int16_t) ((1 << Ba) - 1);";
-    "    const int16_t stride_w = (int16_t) (35 * (1 << (7 - Bw)));";
-    "    const int16_t stride_a = (int16_t) (35 * (1 << (7 - Ba)));";
+    "    const int16_t stride_w = (int16_t) (16 * (1 << (7 - Bw)));";
+    "    const int16_t stride_a = (int16_t) (16 * (1 << (7 - Ba)));";
     "    const __m256i v_zero   = _mm256_setzero_si256();";
     "    const __m256i v_bias   = _mm256_set1_epi16((int16_t) PTLF_BIAS16);";
     "    const __m256i v_one    = _mm256_set1_epi16(1);";
@@ -76,8 +76,8 @@ Definition ptlf_simd_h_lines : list string :=
     "#elif defined(__ARM_NEON)";
     "    const int16_t lvls_w   = (int16_t) ((1 << Bw) - 1);";
     "    const int16_t lvls_a   = (int16_t) ((1 << Ba) - 1);";
-    "    const int16_t stride_w = (int16_t) (35 * (1 << (7 - Bw)));";
-    "    const int16_t stride_a = (int16_t) (35 * (1 << (7 - Ba)));";
+    "    const int16_t stride_w = (int16_t) (16 * (1 << (7 - Bw)));";
+    "    const int16_t stride_a = (int16_t) (16 * (1 << (7 - Ba)));";
     "    const int16x8_t  v_zero   = vdupq_n_s16(0);";
     "    const int16x8_t  v_bias   = vdupq_n_s16((int16_t) PTLF_BIAS16);";
     "    const int16x8_t  v_one    = vdupq_n_s16(1);";
@@ -116,8 +116,8 @@ Definition ptlf_simd_h_lines : list string :=
     "#if defined(__AVX2__)";
     "    const int16_t lvls_w   = (int16_t) ((1 << Bw) - 1);";
     "    const int16_t lvls_a   = (int16_t) ((1 << Ba) - 1);";
-    "    const int16_t stride_w = (int16_t) (35 * (1 << (7 - Bw)));";
-    "    const int16_t stride_a = (int16_t) (35 * (1 << (7 - Ba)));";
+    "    const int16_t stride_w = (int16_t) (16 * (1 << (7 - Bw)));";
+    "    const int16_t stride_a = (int16_t) (16 * (1 << (7 - Ba)));";
     "    const __m256i v_zero   = _mm256_setzero_si256();";
     "    const __m256i v_bias   = _mm256_set1_epi16((int16_t) PTLF_BIAS16);";
     "    const __m256i v_one    = _mm256_set1_epi16(1);";
