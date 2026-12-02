@@ -278,26 +278,22 @@ Qed.
        B=3 -> stride 128 ( 2 mantissa steps/rung,   7 nonzero levels)
        B=2 -> stride 256 ( 1 mantissa step/rung,    3 nonzero levels) *)
 
-Definition M32_WINDOW_RUNGS : Z := 4.
-Definition M32_WINDOW_STEPS : Z := M32_WINDOW_RUNGS * RUNGS16. (* 1024 *)
+Definition M32_T2_STEP : Z := 35. (* PTLF16 step for (T / 2): BIAS16 - code(T/2) *)
 
 Definition valid_bpw (B : Z) : Prop := 2 <= B <= 7.
 
 Definition m32_levels (B : Z) : Z := 2 ^ B - 1.
-Definition m32_stride (B : Z) : Z := 2 ^ (10 - B).
+Definition m32_stride (B : Z) : Z := M32_T2_STEP * 2 ^ (7 - B).
 
-(* Decompose a nonzero subcode j in [1 .. 2^B - 1] into its 2-bit relative
-   rung displacement (0..3) and (B - 2)-bit mantissa offset. *)
-Definition m32_sub_rung (B j : Z) : Z :=
-  let idx := m32_levels B - j in idx / (2 ^ (B - 2)).
-
-Definition m32_sub_mant (B j : Z) : Z :=
-  let idx := m32_levels B - j in idx mod (2 ^ (B - 2)).
+(* Successive (T / 2) cascade exponent for nonzero subcode j in [1 .. 2^B - 1]. *)
+Definition m32_t2_pow (B j : Z) : Z :=
+  (m32_levels B - j) * 2 ^ (7 - B).
 
 Lemma m32_stride_pos : forall B, valid_bpw B -> 0 < m32_stride B.
 Proof.
-  intros B HB. unfold valid_bpw, m32_stride in *.
-  apply Z.pow_pos_nonneg; lia.
+  intros B HB. unfold valid_bpw, m32_stride, M32_T2_STEP in *.
+  assert (Hp : 0 < 2 ^ (7 - B)) by (apply Z.pow_pos_nonneg; lia).
+  lia.
 Qed.
 
 Lemma m32_levels_pos : forall B, valid_bpw B -> 3 <= m32_levels B.
@@ -307,44 +303,11 @@ Proof.
   change (2 ^ 2) with 4 in H. lia.
 Qed.
 
-(* Rung + mantissa split of subcode j reconstructs the exact PTLF16 delta. *)
-Theorem m32_sub_split : forall B j,
-  valid_bpw B ->
-  1 <= j <= m32_levels B ->
-  (m32_levels B - j) * m32_stride B
-  = m32_sub_rung B j * RUNGS16 + m32_sub_mant B j * m32_stride B.
+(* Successive (T / 2) cascade reconstructs the exact PTLF16 delta. *)
+Theorem m32_t2_cascade_delta : forall B j,
+  (m32_levels B - j) * m32_stride B = m32_t2_pow B j * M32_T2_STEP.
 Proof.
-  intros B j HB Hj.
-  unfold m32_sub_rung, m32_sub_mant, m32_stride, RUNGS16, valid_bpw in *.
-  set (idx := m32_levels B - j).
-  assert (Hm : 0 < 2 ^ (B - 2)) by (apply Z.pow_pos_nonneg; lia).
-  pose proof (Z.div_mod idx (2 ^ (B - 2)) ltac:(lia)) as Hdm.
-  assert (Hpow : 2 ^ (B - 2) * 2 ^ (10 - B) = 256).
-  { rewrite <- Z.pow_add_r by lia.
-    replace (B - 2 + (10 - B)) with 8 by lia. reflexivity. }
-  transitivity ((2 ^ (B - 2) * (idx / 2 ^ (B - 2)) + idx mod 2 ^ (B - 2)) * 2 ^ (10 - B)).
-  - f_equal. exact Hdm.
-  - rewrite Z.mul_add_distr_r.
-    replace (2 ^ (B - 2) * (idx / 2 ^ (B - 2)) * 2 ^ (10 - B))
-       with ((idx / 2 ^ (B - 2)) * (2 ^ (B - 2) * 2 ^ (10 - B))) by ring.
-    rewrite Hpow. ring.
-Qed.
-
-(* Every nonzero subcode sits inside the 4-rung (0..3) tribonacci window. *)
-Theorem m32_sub_rung_range : forall B j,
-  valid_bpw B ->
-  1 <= j <= m32_levels B ->
-  0 <= m32_sub_rung B j < M32_WINDOW_RUNGS.
-Proof.
-  intros B j HB Hj.
-  unfold m32_sub_rung, m32_levels, M32_WINDOW_RUNGS, valid_bpw in *.
-  assert (Hm : 0 < 2 ^ (B - 2)) by (apply Z.pow_pos_nonneg; lia).
-  assert (H4 : 2 ^ B = 4 * 2 ^ (B - 2)).
-  { replace B with (2 + (B - 2)) at 1 by lia.
-    rewrite Z.pow_add_r by lia. reflexivity. }
-  split.
-  - apply Z.div_pos; lia.
-  - apply Z.div_lt_upper_bound; lia.
+  intros B j. unfold m32_t2_pow, m32_stride. ring.
 Qed.
 
 (* Quantize one PTLF16 code c relative to unsigned PTLF16 block max scale s_B. *)

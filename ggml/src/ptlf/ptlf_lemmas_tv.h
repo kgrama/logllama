@@ -57,11 +57,11 @@ static const uint16_t ptlf_tv_silu[16] = {
 };
 
 static const uint16_t ptlf_tv_gemv[2] = {
-    17082, 16665,
+    17086, 16657,
 };
 
 static const uint16_t ptlf_tv_gemm[4] = {
-    17082, 16997, 16665, 16315,
+    17086, 16986, 16657, 16295,
 };
 
 static const uint16_t ptlf_tv_vec_x[4] = {

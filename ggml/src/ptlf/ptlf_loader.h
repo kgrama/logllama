@@ -56,8 +56,10 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     uint16_t max_d = p16_max_r_vec(data, n_rows * n_cols);
     uint16_t max_g = gamma ? p16_max_r_vec(gamma, n_cols) : PTLF_ONE16;
     out->s_T = p16_add(p16_mul(max_d, max_g), PTLF_ONE16);
+    const int is_u4 = (B <= 3);
     out->row_scales = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
-    out->blocks     = (ptlf_m32_block_t *) calloc((n_rows && nb) ? n_rows * nb : 1, sizeof(ptlf_m32_block_t));
+    out->blocks     = is_u4 ? NULL : (ptlf_m32_block_t *)  calloc((n_rows && nb) ? n_rows * nb : 1, sizeof(ptlf_m32_block_t));
+    out->blocks4    = is_u4 ?        (ptlf_m32_block4_t *) calloc((n_rows && nb) ? n_rows * nb : 1, sizeof(ptlf_m32_block4_t)) : NULL;
     out->corr_rots  = (uint16_t *) calloc(n_rows ? n_rows * 32 : 32, sizeof(uint16_t));
     out->sum_rots   = (uint16_t *) calloc(n_rows ? n_rows * 32 : 32, sizeof(uint16_t));
 
@@ -68,6 +70,8 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     uint16_t * r1 = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
     uint16_t * r2 = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
     uint16_t * res_all = (uint16_t *) calloc(nb ? nb * 32 : 32, sizeof(uint16_t));
+    uint16_t * rhat_all = (uint16_t *) calloc(nb ? nb * 32 : 32, sizeof(uint16_t));
+    uint16_t * col_tmp = (uint16_t *) calloc(nb ? nb : 1, sizeof(uint16_t));
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
@@ -83,30 +87,47 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
         out->row_scales[r] = s_r;
         for (size_t c = 0; c < n_cols; ++c) r2[c] = p16_div(r1[c], s_r);
 
-        ptlf_m32_block_t * row_blks = out->blocks + r * nb;
+        ptlf_m32_block_t *  row_blks  = is_u4 ? NULL : (out->blocks  + r * nb);
+        ptlf_m32_block4_t * row_blks4 = is_u4 ? (out->blocks4 + r * nb) : NULL;
         uint16_t * sum_dst = out->sum_rots + r * 32;
         for (size_t b = 0; b < nb; ++b) {
             size_t off = b * 32;
             size_t len = (n_cols - off) < 32 ? (n_cols - off) : 32;
             uint16_t rot[32];
             p16_pad_rot32(rot, r2 + off, len);
-            row_blks[b].len = 32;
-            row_blks[b].scale = p16_max_r_vec(rot, 32);
-            for (size_t i = 0; i < 32; ++i) {
-                row_blks[b].qs[i] = m32_quant_elem(B, row_blks[b].scale, rot[i]);
-                uint16_t rhat = m32_dequant_elem(B, row_blks[b].scale, row_blks[b].qs[i]);
-                res_all[b * 32 + i] = p16_sub(rot[i], rhat);
-                sum_dst[i] = p16_add(sum_dst[i], rhat);
+            uint16_t sc = p16_max_r_vec(rot, 32);
+            if (is_u4) {
+                row_blks4[b].len = 32;
+                row_blks4[b].scale = sc;
+                for (size_t i = 0; i < 32; ++i) {
+                    ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
+                    m32_set_u4(row_blks4[b].qs, i, q);
+                    uint16_t rhat = m32_dequant_elem(B, sc, q);
+                    rhat_all[b * 32 + i] = rhat;
+                    res_all[b * 32 + i] = p16_sub(rot[i], rhat);
+                }
+            } else {
+                row_blks[b].len = 32;
+                row_blks[b].scale = sc;
+                for (size_t i = 0; i < 32; ++i) {
+                    ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
+                    row_blks[b].qs[i] = m32_pack_u8(q);
+                    uint16_t rhat = m32_dequant_elem(B, sc, q);
+                    rhat_all[b * 32 + i] = rhat;
+                    res_all[b * 32 + i] = p16_sub(rot[i], rhat);
+                }
             }
         }
 
         uint16_t mean_res[32];
-        for (size_t i = 0; i < corr_len; ++i) {
-            uint16_t s = 0; int32_t cnt = 0;
-            for (size_t b = 0; b < nb; ++b) {
-                if (i < row_blks[b].len) { s = p16_add(s, res_all[b * 32 + i]); cnt++; }
+        uint16_t nb_p16 = nb > 0 ? p16_of_pos_int((int32_t) nb) : PTLF_ONE16;
+        for (size_t i = 0; i < 32; ++i) {
+            for (size_t b = 0; b < nb; ++b) col_tmp[b] = rhat_all[b * 32 + i];
+            sum_dst[i] = p16_sum_n(col_tmp, nb);
+            if (i < corr_len) {
+                for (size_t b = 0; b < nb; ++b) col_tmp[b] = res_all[b * 32 + i];
+                mean_res[i] = nb > 0 ? p16_div(p16_sum_n(col_tmp, nb), nb_p16) : 0;
             }
-            mean_res[i] = cnt > 0 ? p16_div(s, p16_of_pos_int(cnt)) : 0;
         }
         uint16_t cs = p16_max_r_vec(mean_res, corr_len);
         uint16_t * corr_dst = out->corr_rots + r * 32;
@@ -119,6 +140,8 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     free(r1);
     free(r2);
     free(res_all);
+    free(rhat_all);
+    free(col_tmp);
 #ifdef _OPENMP
     }
 #endif

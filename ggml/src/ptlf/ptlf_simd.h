@@ -12,16 +12,16 @@
 #include <arm_neon.h>
 #endif
 
-// Vectorized branchless mixed-m (Bw, Ba) relative element product.
+// Vectorized branchless mixed-m (Bw, Ba) relative element product (packed uint8_t).
 static inline void ptlf_m32_mixed_rel_prod_vec(
         uint16_t * out, int Bw, int Ba,
-        const ptlf_m32_elem_t * ws, const ptlf_m32_elem_t * as_, size_t n) {
+        const uint8_t * ws, const uint8_t * as_, size_t n) {
     size_t i = 0;
 #if defined(__AVX2__)
     const int16_t lvls_w   = (int16_t) ((1 << Bw) - 1);
     const int16_t lvls_a   = (int16_t) ((1 << Ba) - 1);
-    const int16_t stride_w = (int16_t) (1 << (10 - Bw));
-    const int16_t stride_a = (int16_t) (1 << (10 - Ba));
+    const int16_t stride_w = (int16_t) (35 * (1 << (7 - Bw)));
+    const int16_t stride_a = (int16_t) (35 * (1 << (7 - Ba)));
     const __m256i v_zero   = _mm256_setzero_si256();
     const __m256i v_bias   = _mm256_set1_epi16((int16_t) PTLF_BIAS16);
     const __m256i v_one    = _mm256_set1_epi16(1);
@@ -30,14 +30,15 @@ static inline void ptlf_m32_mixed_rel_prod_vec(
     const __m256i v_la     = _mm256_set1_epi16(lvls_a);
     const __m256i v_sw     = _mm256_set1_epi16(stride_w);
     const __m256i v_sa     = _mm256_set1_epi16(stride_a);
-    const __m256i v_mask8  = _mm256_set1_epi16(0x00ff);
+    const __m256i v_mask7f = _mm256_set1_epi16(0x007f);
+    const __m256i v_mask80 = _mm256_set1_epi16(0x0080);
     for (; i + 16 <= n; i += 16) {
-        const __m256i vw_raw = _mm256_loadu_si256((const __m256i *) (ws  + i));
-        const __m256i va_raw = _mm256_loadu_si256((const __m256i *) (as_ + i));
-        const __m256i v_jw = _mm256_srli_epi16(vw_raw, 8);
-        const __m256i v_ja = _mm256_srli_epi16(va_raw, 8);
-        const __m256i v_nw = _mm256_and_si256(vw_raw, v_mask8);
-        const __m256i v_na = _mm256_and_si256(va_raw, v_mask8);
+        const __m256i vw_raw = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) (ws  + i)));
+        const __m256i va_raw = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) (as_ + i)));
+        const __m256i v_jw = _mm256_and_si256(vw_raw, v_mask7f);
+        const __m256i v_ja = _mm256_and_si256(va_raw, v_mask7f);
+        const __m256i v_nw = _mm256_and_si256(vw_raw, v_mask80);
+        const __m256i v_na = _mm256_and_si256(va_raw, v_mask80);
         const __m256i v_nz   = _mm256_and_si256(_mm256_cmpgt_epi16(v_jw, v_zero), _mm256_cmpgt_epi16(v_ja, v_zero));
         const __m256i v_dw = _mm256_mullo_epi16(_mm256_sub_epi16(v_lw, v_jw), v_sw);
         const __m256i v_da = _mm256_mullo_epi16(_mm256_sub_epi16(v_la, v_ja), v_sa);
@@ -49,8 +50,8 @@ static inline void ptlf_m32_mixed_rel_prod_vec(
 #elif defined(__ARM_NEON)
     const int16_t lvls_w   = (int16_t) ((1 << Bw) - 1);
     const int16_t lvls_a   = (int16_t) ((1 << Ba) - 1);
-    const int16_t stride_w = (int16_t) (1 << (10 - Bw));
-    const int16_t stride_a = (int16_t) (1 << (10 - Ba));
+    const int16_t stride_w = (int16_t) (35 * (1 << (7 - Bw)));
+    const int16_t stride_a = (int16_t) (35 * (1 << (7 - Ba)));
     const int16x8_t  v_zero   = vdupq_n_s16(0);
     const int16x8_t  v_bias   = vdupq_n_s16((int16_t) PTLF_BIAS16);
     const int16x8_t  v_one    = vdupq_n_s16(1);
@@ -59,12 +60,14 @@ static inline void ptlf_m32_mixed_rel_prod_vec(
     const int16x8_t  v_la     = vdupq_n_s16(lvls_a);
     const int16x8_t  v_sw     = vdupq_n_s16(stride_w);
     const int16x8_t  v_sa     = vdupq_n_s16(stride_a);
+    const uint8x8_t  v_mask7f = vdup_n_u8(0x7f);
+    const uint8x8_t  v_mask80 = vdup_n_u8(0x80);
     for (; i + 8 <= n; i += 8) {
-        const uint8x8x2_t vw = vld2_u8((const uint8_t *) (ws  + i));
-        const uint8x8x2_t va = vld2_u8((const uint8_t *) (as_ + i));
-        const int16x8_t v_jw = vreinterpretq_s16_u16(vmovl_u8(vw.val[1]));
-        const int16x8_t v_ja = vreinterpretq_s16_u16(vmovl_u8(va.val[1]));
-        const uint8x8_t v_nx = veor_u8(vw.val[0], va.val[0]);
+        const uint8x8_t vw_raw = vld1_u8(ws  + i);
+        const uint8x8_t va_raw = vld1_u8(as_ + i);
+        const int16x8_t v_jw = vreinterpretq_s16_u16(vmovl_u8(vand_u8(vw_raw, v_mask7f)));
+        const int16x8_t v_ja = vreinterpretq_s16_u16(vmovl_u8(vand_u8(va_raw, v_mask7f)));
+        const uint8x8_t v_nx = veor_u8(vand_u8(vw_raw, v_mask80), vand_u8(va_raw, v_mask80));
         const uint16x8_t v_nz = vandq_u16(vcgtq_s16(v_jw, v_zero), vcgtq_s16(v_ja, v_zero));
         const int16x8_t  v_dw = vmulq_s16(vsubq_s16(v_lw, v_jw), v_sw);
         const int16x8_t  v_da = vmulq_s16(vsubq_s16(v_la, v_ja), v_sa);
@@ -75,7 +78,54 @@ static inline void ptlf_m32_mixed_rel_prod_vec(
     }
 #endif
     for (; i < n; ++i) {
-        out[i] = m32_mixed_rel_prod(Bw, Ba, ws[i], as_[i]);
+        out[i] = m32_mixed_rel_prod(Bw, Ba, m32_unpack_u8(ws[i]), m32_unpack_u8(as_[i]));
+    }
+}
+
+// Vectorized branchless mixed-m (Bw<=3 nibble-packed, Ba u8) relative element product.
+static inline void ptlf_m32_mixed_rel_prod_u4_vec(
+        uint16_t * out, int Bw, int Ba,
+        const uint8_t * ws4, const uint8_t * as_, size_t n) {
+    size_t i = 0;
+#if defined(__AVX2__)
+    const int16_t lvls_w   = (int16_t) ((1 << Bw) - 1);
+    const int16_t lvls_a   = (int16_t) ((1 << Ba) - 1);
+    const int16_t stride_w = (int16_t) (35 * (1 << (7 - Bw)));
+    const int16_t stride_a = (int16_t) (35 * (1 << (7 - Ba)));
+    const __m256i v_zero   = _mm256_setzero_si256();
+    const __m256i v_bias   = _mm256_set1_epi16((int16_t) PTLF_BIAS16);
+    const __m256i v_one    = _mm256_set1_epi16(1);
+    const __m256i v_sign16 = _mm256_set1_epi16((int16_t) PTLF_SIGN16);
+    const __m256i v_lw     = _mm256_set1_epi16(lvls_w);
+    const __m256i v_la     = _mm256_set1_epi16(lvls_a);
+    const __m256i v_sw     = _mm256_set1_epi16(stride_w);
+    const __m256i v_sa     = _mm256_set1_epi16(stride_a);
+    const __m128i v_nib    = _mm_set1_epi8(0x0f);
+    const __m256i v_mask07 = _mm256_set1_epi16(0x0007);
+    const __m256i v_mask08 = _mm256_set1_epi16(0x0008);
+    const __m256i v_mask7f = _mm256_set1_epi16(0x007f);
+    const __m256i v_mask80 = _mm256_set1_epi16(0x0080);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i raw8 = _mm_loadl_epi64((const __m128i *) (ws4 + (i >> 1)));
+        const __m128i lo   = _mm_and_si128(raw8, v_nib);
+        const __m128i hi   = _mm_and_si128(_mm_srli_epi16(raw8, 4), v_nib);
+        const __m256i vw_raw = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(lo, hi));
+        const __m256i va_raw = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) (as_ + i)));
+        const __m256i v_jw = _mm256_and_si256(vw_raw, v_mask07);
+        const __m256i v_ja = _mm256_and_si256(va_raw, v_mask7f);
+        const __m256i v_nw = _mm256_slli_epi16(_mm256_and_si256(vw_raw, v_mask08), 4);
+        const __m256i v_na = _mm256_and_si256(va_raw, v_mask80);
+        const __m256i v_nz   = _mm256_and_si256(_mm256_cmpgt_epi16(v_jw, v_zero), _mm256_cmpgt_epi16(v_ja, v_zero));
+        const __m256i v_dw = _mm256_mullo_epi16(_mm256_sub_epi16(v_lw, v_jw), v_sw);
+        const __m256i v_da = _mm256_mullo_epi16(_mm256_sub_epi16(v_la, v_ja), v_sa);
+        const __m256i v_r  = _mm256_max_epi16(v_one, _mm256_sub_epi16(v_bias, _mm256_add_epi16(v_dw, v_da)));
+        const __m256i v_sxor = _mm256_cmpgt_epi16(_mm256_xor_si256(v_nw, v_na), v_zero);
+        const __m256i v_sg   = _mm256_or_si256(v_r, _mm256_and_si256(v_sxor, v_sign16));
+        _mm256_storeu_si256((__m256i *) (out + i), _mm256_and_si256(v_nz, v_sg));
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = m32_mixed_rel_prod(Bw, Ba, m32_get_u4(ws4, i), m32_unpack_u8(as_[i]));
     }
 }
 
@@ -232,17 +282,149 @@ static inline void ptlf_fwht32_vec(uint16_t * v) {
     for (size_t i = 0; i < 32; ++i) v[i] = p16_shift_rung(-3, v[i]);
 }
 
-// Native PTLF16 SIMD dot product (no m-format quantization)
-static inline uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n) {
+// SIMD horizontal max-r over uint16_t array
+static inline uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v, size_t n) {
+    uint16_t r_max = 0;
+    size_t i = 0;
+#if defined(__AVX2__)
+    const __m256i v_cmax = _mm256_set1_epi16((int16_t) PTLF_CODE_MAX16);
+    __m256i vmax = _mm256_setzero_si256();
+    for (; i + 16 <= n; i += 16) {
+        const __m256i vc = _mm256_loadu_si256((const __m256i *) (v + i));
+        vmax = _mm256_max_epu16(vmax, _mm256_and_si256(vc, v_cmax));
+    }
+    __m128i mx = _mm_max_epu16(_mm256_castsi256_si128(vmax), _mm256_extracti128_si256(vmax, 1));
+    mx = _mm_max_epu16(mx, _mm_shuffle_epi32(mx, 0x4e));
+    mx = _mm_max_epu16(mx, _mm_shuffle_epi32(mx, 0xb1));
+    mx = _mm_max_epu16(mx, _mm_shufflelo_epi16(mx, 0xb1));
+    r_max = (uint16_t) _mm_extract_epi16(mx, 0);
+#endif
+    for (; i < n; ++i) {
+        uint16_t r = (uint16_t) (v[i] & PTLF_CODE_MAX16);
+        if (r > r_max) r_max = r;
+    }
+    return r_max;
+}
+
+// Row-level linear int32_t accumulator (do not emit PTLF16 until row is complete)
+typedef struct { int32_t sum; int32_t q; } ptlf_acc_t;
+
+static inline int32_t ptlf_p16_sum_block_acc(const uint16_t * v, size_t n, uint16_t r_max, int32_t * out_q) {
+    if (r_max == 0) { *out_q = 0; return 0; }
+    const int32_t * mant = p16_mant_table();
+    const int32_t * inv_q = p16_inv_q_table();
+    const int32_t q_max_u = (int32_t) (r_max >> 8);
+    const int32_t q_max = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t c = v[i], r = (uint16_t) (c & PTLF_CODE_MAX16);
+        if (r == 0) continue;
+        int32_t d = q_max_u - (int32_t) (r >> 8);
+        if (d >= PTLF_ADD_CUTOFF) continue;
+        int32_t val = mant[r & 255] * inv_q[d];
+        sum += (c & PTLF_SIGN16) ? -val : val;
+    }
+    if (sum == 0) { *out_q = 0; return 0; }
+    int neg = sum < 0;
+    int32_t s = neg ? -sum : sum;
+    if (s < 16384) {
+        uint16_t exact = p16_sum_kahan(v, n);
+        uint16_t re = p16_code_r(exact);
+        if (re == 0) { *out_q = 0; return 0; }
+        *out_q = (int32_t) (re >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+        int32_t val = mant[re & 255] * 2;
+        return (exact & PTLF_SIGN16) ? -val : val;
+    }
+    *out_q = q_max;
+    return sum >> 10;
+}
+
+static inline void ptlf_acc_merge(ptlf_acc_t * acc, int32_t c_sum, int32_t c_q) {
+    if (c_sum == 0) return;
+    if (acc->sum == 0) {
+        acc->sum = c_sum; acc->q = c_q;
+    } else {
+        const int32_t * inv_q = p16_inv_q_table();
+        if (c_q == acc->q) {
+            acc->sum += c_sum;
+        } else if (c_q > acc->q) {
+            int32_t d = c_q - acc->q;
+            acc->sum = c_sum + ((d < PTLF_ADD_CUTOFF) ? ((acc->sum * inv_q[d]) >> 11) : 0);
+            acc->q = c_q;
+        } else {
+            int32_t d = acc->q - c_q;
+            if (d < PTLF_ADD_CUTOFF) acc->sum += (c_sum * inv_q[d]) >> 11;
+        }
+    }
+    int32_t s = acc->sum < 0 ? -acc->sum : acc->sum;
+    while (s >= (1 << 20)) {
+        acc->sum = (acc->sum * 1113) >> 11;
+        acc->q += 1;
+        s = acc->sum < 0 ? -acc->sum : acc->sum;
+    }
+}
+
+static inline uint16_t ptlf_acc_finish(ptlf_acc_t acc) {
+    if (acc.sum == 0) return 0;
+    int neg = acc.sum < 0;
+    int32_t s = neg ? -acc.sum : acc.sum;
+    while (s >= (1 << 20)) {
+        s = (s * 1113) >> 11;
+        ++acc.q;
+    }
+    return p16_encode_mant(neg, acc.q, s << 10);
+}
+
+// Fixed-point PTLF16 block reduction with known r_max (bit-exact with p16_sum_block256)
+static inline uint16_t ptlf_p16_sum_block256_rmax_vec(const uint16_t * v, size_t n, uint16_t r_max) {
+    if (r_max == 0) return 0;
+    const int32_t * mant = p16_mant_table();
+    const int32_t * inv_q = p16_inv_q_table();
+    const int32_t q_max_u = (int32_t) (r_max >> 8);
+    const int32_t q_max = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t c = v[i], r = (uint16_t) (c & PTLF_CODE_MAX16);
+        if (r == 0) continue;
+        int32_t d = q_max_u - (int32_t) (r >> 8);
+        if (d >= PTLF_ADD_CUTOFF) continue;
+        int32_t val = mant[r & 255] * inv_q[d];
+        sum += (c & PTLF_SIGN16) ? -val : val;
+    }
+    if (sum == 0) return 0;
+    int neg = sum < 0;
+    int32_t s = neg ? -sum : sum;
+    if (s < 16384) return p16_sum_kahan(v, n);
+    return p16_encode_mant(neg, q_max, s);
+}
+
+static inline uint16_t ptlf_p16_sum_block256_vec(const uint16_t * v, size_t n) {
+    return ptlf_p16_sum_block256_rmax_vec(v, n, ptlf_p16_max_r_vec_simd(v, n));
+}
+static inline uint16_t ptlf_p16_sum32_vec(const uint16_t * v) { return ptlf_p16_sum_block256_vec(v, 32); }
+static inline uint16_t ptlf_p16_sum_n_vec(const uint16_t * v, size_t n) {
+    if (n <= 256) return ptlf_p16_sum_block256_vec(v, n);
     uint16_t partials[256];
     size_t np = 0;
     for (size_t off = 0; off < n && np < 256; off += 256) {
+        size_t len = (n - off) < 256 ? (n - off) : 256;
+        partials[np++] = ptlf_p16_sum_block256_vec(v + off, len);
+    }
+    return ptlf_p16_sum_block256_vec(partials, np);
+}
+
+// Native PTLF16 SIMD dot product (accumulates across chunks, emits once at end)
+static inline uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n) {
+    ptlf_acc_t acc = {0, 0};
+    for (size_t off = 0; off < n; off += 256) {
         uint16_t prod[256];
         size_t len = (n - off) < 256 ? (n - off) : 256;
         ptlf_p16_mul_vec(prod, w + off, x + off, len);
-        partials[np++] = p16_sum_block256(prod, len);
+        int32_t cq = 0;
+        int32_t cs = ptlf_p16_sum_block_acc(prod, len, ptlf_p16_max_r_vec_simd(prod, len), &cq);
+        ptlf_acc_merge(&acc, cs, cq);
     }
-    return p16_sum_block256(partials, np);
+    return ptlf_acc_finish(acc);
 }
 
 // Native PTLF16 GEMV: dst[r] = dot(W[r], x)
@@ -254,13 +436,88 @@ static inline void ptlf_p16_gemv(
     }
 }
 
-// Native PTLF16 GEMM: reads W[r] once across all n_tokens
+// Native PTLF16 GEMM: 4-token register-blocked tiling over W[r]
 static inline void ptlf_p16_gemm(
         uint16_t * dst, const uint16_t * W, const uint16_t * X,
         size_t n_rows, size_t n_cols, size_t n_tokens, size_t r0, size_t r1) {
     for (size_t r = r0; r < r1; ++r) {
         const uint16_t * w_row = W + r * n_cols;
-        for (size_t t = 0; t < n_tokens; ++t) {
+        size_t t = 0;
+#if defined(__AVX2__)
+        const __m256i v_zero   = _mm256_setzero_si256();
+        const __m256i v_one    = _mm256_set1_epi16(1);
+        const __m256i v_bias   = _mm256_set1_epi16((int16_t) PTLF_BIAS16);
+        const __m256i v_cmax   = _mm256_set1_epi16((int16_t) PTLF_CODE_MAX16);
+        const __m256i v_sign16 = _mm256_set1_epi16((int16_t) PTLF_SIGN16);
+        for (; t + 4 <= n_tokens; t += 4) {
+            const uint16_t * x0 = X + (t + 0) * n_cols;
+            const uint16_t * x1 = X + (t + 1) * n_cols;
+            const uint16_t * x2 = X + (t + 2) * n_cols;
+            const uint16_t * x3 = X + (t + 3) * n_cols;
+            ptlf_acc_t acc[4] = {{0,0}, {0,0}, {0,0}, {0,0}};
+            for (size_t off = 0; off < n_cols; off += 256) {
+                size_t len = (n_cols - off) < 256 ? (n_cols - off) : 256;
+                uint16_t prod[4][256];
+                __m256i vmax0 = v_zero, vmax1 = v_zero, vmax2 = v_zero, vmax3 = v_zero;
+                size_t i = 0;
+                for (; i + 16 <= len; i += 16) {
+                    const __m256i vw = _mm256_loadu_si256((const __m256i *) (w_row + off + i));
+                    const __m256i rw = _mm256_and_si256(vw, v_cmax);
+                    const __m256i nzw = _mm256_cmpgt_epi16(rw, v_zero);
+                    const __m256i vx0 = _mm256_loadu_si256((const __m256i *) (x0 + off + i));
+                    const __m256i vx1 = _mm256_loadu_si256((const __m256i *) (x1 + off + i));
+                    const __m256i vx2 = _mm256_loadu_si256((const __m256i *) (x2 + off + i));
+                    const __m256i vx3 = _mm256_loadu_si256((const __m256i *) (x3 + off + i));
+                    const __m256i rx0 = _mm256_and_si256(vx0, v_cmax);
+                    const __m256i rx1 = _mm256_and_si256(vx1, v_cmax);
+                    const __m256i rx2 = _mm256_and_si256(vx2, v_cmax);
+                    const __m256i rx3 = _mm256_and_si256(vx3, v_cmax);
+                    const __m256i r0c = _mm256_min_epi16(v_cmax, _mm256_max_epi16(v_one, _mm256_subs_epu16(_mm256_adds_epu16(rw, rx0), v_bias)));
+                    const __m256i r1c = _mm256_min_epi16(v_cmax, _mm256_max_epi16(v_one, _mm256_subs_epu16(_mm256_adds_epu16(rw, rx1), v_bias)));
+                    const __m256i r2c = _mm256_min_epi16(v_cmax, _mm256_max_epi16(v_one, _mm256_subs_epu16(_mm256_adds_epu16(rw, rx2), v_bias)));
+                    const __m256i r3c = _mm256_min_epi16(v_cmax, _mm256_max_epi16(v_one, _mm256_subs_epu16(_mm256_adds_epu16(rw, rx3), v_bias)));
+                    const __m256i nz0 = _mm256_and_si256(nzw, _mm256_cmpgt_epi16(rx0, v_zero));
+                    const __m256i nz1 = _mm256_and_si256(nzw, _mm256_cmpgt_epi16(rx1, v_zero));
+                    const __m256i nz2 = _mm256_and_si256(nzw, _mm256_cmpgt_epi16(rx2, v_zero));
+                    const __m256i nz3 = _mm256_and_si256(nzw, _mm256_cmpgt_epi16(rx3, v_zero));
+                    const __m256i p0  = _mm256_and_si256(nz0, _mm256_or_si256(r0c, _mm256_and_si256(_mm256_xor_si256(vw, vx0), v_sign16)));
+                    const __m256i p1  = _mm256_and_si256(nz1, _mm256_or_si256(r1c, _mm256_and_si256(_mm256_xor_si256(vw, vx1), v_sign16)));
+                    const __m256i p2  = _mm256_and_si256(nz2, _mm256_or_si256(r2c, _mm256_and_si256(_mm256_xor_si256(vw, vx2), v_sign16)));
+                    const __m256i p3  = _mm256_and_si256(nz3, _mm256_or_si256(r3c, _mm256_and_si256(_mm256_xor_si256(vw, vx3), v_sign16)));
+                    _mm256_storeu_si256((__m256i *) (prod[0] + i), p0);
+                    _mm256_storeu_si256((__m256i *) (prod[1] + i), p1);
+                    _mm256_storeu_si256((__m256i *) (prod[2] + i), p2);
+                    _mm256_storeu_si256((__m256i *) (prod[3] + i), p3);
+                    vmax0 = _mm256_max_epu16(vmax0, _mm256_and_si256(r0c, nz0));
+                    vmax1 = _mm256_max_epu16(vmax1, _mm256_and_si256(r1c, nz1));
+                    vmax2 = _mm256_max_epu16(vmax2, _mm256_and_si256(r2c, nz2));
+                    vmax3 = _mm256_max_epu16(vmax3, _mm256_and_si256(r3c, nz3));
+                }
+                const __m256i vmax_arr[4] = { vmax0, vmax1, vmax2, vmax3 };
+                const uint16_t * xs_arr[4] = { x0, x1, x2, x3 };
+                for (int k = 0; k < 4; ++k) {
+                    __m128i mx = _mm_max_epu16(_mm256_castsi256_si128(vmax_arr[k]), _mm256_extracti128_si256(vmax_arr[k], 1));
+                    mx = _mm_max_epu16(mx, _mm_shuffle_epi32(mx, 0x4e));
+                    mx = _mm_max_epu16(mx, _mm_shuffle_epi32(mx, 0xb1));
+                    mx = _mm_max_epu16(mx, _mm_shufflelo_epi16(mx, 0xb1));
+                    uint16_t rm = (uint16_t) _mm_extract_epi16(mx, 0);
+                    for (size_t j = i; j < len; ++j) {
+                        uint16_t pv = p16_mul(w_row[off + j], xs_arr[k][off + j]);
+                        prod[k][j] = pv;
+                        uint16_t rv = (uint16_t) (pv & PTLF_CODE_MAX16);
+                        if (rv > rm) rm = rv;
+                    }
+                    int32_t cq = 0;
+                    int32_t cs = ptlf_p16_sum_block_acc(prod[k], len, rm, &cq);
+                    ptlf_acc_merge(&acc[k], cs, cq);
+                }
+            }
+            for (int k = 0; k < 4; ++k) {
+                dst[(t + (size_t) k) * n_rows + r] = ptlf_acc_finish(acc[k]);
+            }
+        }
+#endif
+        for (; t < n_tokens; ++t) {
             dst[t * n_rows + r] = ptlf_p16_dot_vec(w_row, X + t * n_cols, n_cols);
         }
     }
