@@ -2,2947 +2,3035 @@
 (* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
 (* ptlf_cgraph.v -- Emit C11/C++17 ggml_cgraph builder and multi-threaded*)
-(*                  SIMD PTLF16/m7/mB ops from Coq specs.                *)
+(*                  SIMD PTLF16/m7/mB ops from typed Rocq C-AST.         *)
 (*                                                                       *)
 (* Outputs (via @@FILE markers):                                         *)
 (*   ptlf_graph.h -- ggml_cgraph builders for PTLF16 elementwise ops,    *)
 (*                   multi-threaded SIMD GEMM/GEMV, radix KV attention,  *)
-(*                   and full LLaMA/Qwen2 transformer graph.             *)
+(*                   and full LLaMA/Qwen2/Gemma4/MoE transformer graph.  *)
 (* ===================================================================== *)
 
-From Stdlib Require Import List ZArith String Ascii.
+From Stdlib Require Import List ZArith Bool String Ascii.
 From PTLF Require Import ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats
                          ptlf_quant ptlf_ops ptlf_kernels
                          ptlf_graph_ffn ptlf_graph_attn ptlf_radix_kv
-                         ptlf_moe ptlf_clemmas ptlf_cprint.
+                         ptlf_moe ptlf_cast.
 From Ltac2 Require Import Ltac2.
 Import ListNotations.
 
 Open Scope string_scope.
+Open Scope Z_scope.
 
-Definition nl : string := String (Ascii.ascii_of_nat 10) EmptyString.
+(* --------------------------------------------------------------------- *)
+(* 1. Concise AST Builders                                               *)
+(* --------------------------------------------------------------------- *)
 
-Fixpoint join_lines (xs : list string) : string :=
-  match xs with
-  | [] => EmptyString
-  | x :: r => x ++ nl ++ join_lines r
+Local Definition P  (t : ctype) := CT_Ptr false t.
+Local Definition CP (t : ctype) := CT_Ptr true t.
+
+Local Definition ty_ten    := CT_Struct "ggml_tensor".
+Local Definition ty_ctx    := CT_Struct "ggml_context".
+Local Definition p_ten     := P ty_ten.
+Local Definition cp_ten    := CP ty_ten.
+Local Definition p_ctx     := P ty_ctx.
+Local Definition p_void    := P CT_Void.
+Local Definition p_u16     := P CT_U16.
+Local Definition cp_u16    := CP CT_U16.
+Local Definition p_u8      := P CT_U8.
+Local Definition cp_u8     := CP CT_U8.
+Local Definition p_i8      := P CT_I8.
+Local Definition cp_i8     := CP CT_I8.
+Local Definition p_i16     := P CT_I16.
+Local Definition cp_i16    := CP CT_I16.
+Local Definition p_i32     := P CT_I32.
+Local Definition cp_i32    := CP CT_I32.
+Local Definition p_u32     := P CT_U32.
+Local Definition cp_u32    := CP CT_U32.
+Local Definition p_i64     := P CT_I64.
+Local Definition p_sz      := P CT_Size.
+Local Definition p_int     := P CT_Int.
+Local Definition ty_intptr := CT_Named "intptr_t".
+Local Definition ty_blk    := CT_Named "ptlf_m32_block_t".
+Local Definition ty_blk4   := CT_Named "ptlf_m32_block4_t".
+Local Definition ty_elem   := CT_Named "ptlf_m32_elem_t".
+Local Definition ty_acc    := CT_Named "ptlf_acc_t".
+Local Definition ty_m7v    := CT_Named "ptlf_m7_vec_t".
+Local Definition ty_qt     := CT_Named "ptlf_quant_tensor_t".
+Local Definition ty_nt     := CT_Named "ptlf_native_tensor_t".
+Local Definition ty_mqt    := CT_Named "ptlf_moe_quant_tensor_t".
+Local Definition ty_mnt    := CT_Named "ptlf_moe_native_tensor_t".
+Local Definition ty_rmsn   := CT_Named "ptlf_rmsnorm_args_t".
+Local Definition ty_rope   := CT_Named "ptlf_rope_args_t".
+Local Definition ty_moer   := CT_Named "ptlf_moe_route_args_t".
+Local Definition ty_rm7n   := CT_Named "ptlf_radix_m7_node_t".
+Local Definition ty_rm7h   := CT_Named "ptlf_radix_m7_head_t".
+Local Definition ty_rp16n  := CT_Named "ptlf_radix_p16_node_t".
+Local Definition ty_rp16h  := CT_Named "ptlf_radix_p16_head_t".
+Local Definition ty_layer  := CT_Named "ptlf_packed_layer_t".
+Local Definition ty_model  := CT_Named "ptlf_packed_model_t".
+
+Local Definition V    := CE_Var.
+Local Definition ZI   := CE_Int.
+Local Definition ZU   := CE_UInt.
+Local Definition CALL := CE_Call.
+Local Definition IDX  := CE_Idx.
+Local Definition FLD  := CE_Field.
+Local Definition ARR  := CE_Arrow.
+Local Definition CAST := CE_Cast.
+Local Definition TERN := CE_Tern.
+Local Definition SZ   := CE_Sizeof.
+Local Definition SZE  := CE_SizeofE.
+Local Definition IL   := CE_InitList.
+
+Local Definition NEG  := CE_Un CU_Neg.
+Local Definition NOT  := CE_Un CU_Not.
+Local Definition BNOT := CE_Un CU_BitNot.
+Local Definition DRF  := CE_Un CU_Deref.
+Local Definition ADR  := CE_Un CU_Addr.
+Local Definition INC  := CE_Un CU_PreInc.
+Local Definition DEC  := CE_Un CU_PreDec.
+Local Definition PINC := CE_Post true.
+
+Local Definition ADD  := CE_Bin CB_Add.
+Local Definition SUB  := CE_Bin CB_Sub.
+Local Definition MUL  := CE_Bin CB_Mul.
+Local Definition DIV  := CE_Bin CB_Div.
+Local Definition MOD  := CE_Bin CB_Mod.
+Local Definition SHL  := CE_Bin CB_Shl.
+Local Definition SHR  := CE_Bin CB_Shr.
+Local Definition BAND := CE_Bin CB_And.
+Local Definition BOR  := CE_Bin CB_Or.
+Local Definition BXOR := CE_Bin CB_Xor.
+Local Definition LAND := CE_Bin CB_LAnd.
+Local Definition LOR  := CE_Bin CB_LOr.
+Local Definition EQ   := CE_Bin CB_Eq.
+Local Definition NE   := CE_Bin CB_Ne.
+Local Definition LT   := CE_Bin CB_Lt.
+Local Definition LE   := CE_Bin CB_Le.
+Local Definition GT   := CE_Bin CB_Gt.
+Local Definition GE   := CE_Bin CB_Ge.
+
+Local Definition DECL  (ty : ctype) (n : string) (e : cexpr) := CS_Decl false false ty n (Some e).
+Local Definition CDECL (ty : ctype) (n : string) (e : cexpr) :=
+  match ty with
+  | CT_Ptr true _ => CS_Decl false false ty n (Some e)
+  | _ => CS_Decl true false ty n (Some e)
   end.
+Local Definition DECLU (ty : ctype) (n : string) := CS_Decl false false ty n None.
+Local Definition DA    (ty : ctype) (n : string) (ds : list nat) := CS_DeclArr false false ty n ds None.
+Local Definition DAI   (ty : ctype) (n : string) (ds : list nat) (es : list cexpr) := CS_DeclArr false false ty n ds (Some es).
+Local Definition CDAI  (ty : ctype) (n : string) (ds : list nat) (es : list cexpr) := CS_DeclArr true false ty n ds (Some es).
+Local Definition SET     (l r : cexpr) := CS_Assign l CA_Eq r.
+Local Definition SET_ADD (l r : cexpr) := CS_Assign l CA_Add r.
+Local Definition SET_SHL (l r : cexpr) := CS_Assign l CA_Shl r.
+Local Definition EX      (e : cexpr)   := CS_Expr e.
+Local Definition VUSE    (n : string)  := CS_Expr (CE_Cast CT_Void (CE_Var n)).
+Local Definition RET     (e : cexpr)   := CS_Return (Some e).
+Local Definition RETV                  := CS_Return None.
+Local Definition IF1 (c : cexpr) (t : list cstmt) := CS_If c t [].
+Local Definition IF2 (c : cexpr) (t f : list cstmt) := CS_If c t f.
+Local Definition FOR_ := CS_For.
+Local Definition FOR_INC (ty : ctype) (iv : string) (lo hi : cexpr) (b : list cstmt) :=
+  CS_For (CS_Decl false false ty iv (Some lo))
+         (CE_Bin CB_Lt (CE_Var iv) hi)
+         (CS_Expr (CE_Un CU_PreInc (CE_Var iv)))
+         b.
+Local Definition FN := CD_StaticInlineFn.
+Local Definition FF (ty : ctype) (n : string) := CF_Field ty n None.
+Local Definition FA (ty : ctype) (n : string) (k : nat) := CF_Field ty n (Some k).
 
-Definition ptlf_graph_h_lines : list string :=
-  [ "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
-    "// Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.";
-    "// Generated by docs/ptlf-spec/ptlf_cgraph.v from ptlf_graph_attn.v, ptlf_graph_ffn.v, ptlf_kernels.v, ptlf_radix_kv.v. Do not edit.";
-    "#pragma once";
-    "";
-    "#include ""ggml.h""";
-    "#include ""ptlf.h""";
-    "#include ""ptlf_lemmas.h""";
-    "#include ""ptlf_simd.h""";
-    "";
-    "#include <math.h>";
-    "#include <stdint.h>";
-    "#include <stdlib.h>";
-    "#include <string.h>";
-    "";
-    "static inline void ptlf_graph_check(const struct ggml_tensor * a) {";
-    "    GGML_ASSERT(a->type == GGML_TYPE_PTLF16);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_relu(struct ggml_context * ctx, struct ggml_tensor * a) {";
-    "    ptlf_graph_check(a);";
-    "    return ggml_relu(ctx, a);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_neg(struct ggml_context * ctx, struct ggml_tensor * a) {";
-    "    ptlf_graph_check(a);";
-    "    return ggml_neg(ctx, a);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_sqrt(struct ggml_context * ctx, struct ggml_tensor * a) {";
-    "    ptlf_graph_check(a);";
-    "    return ggml_sqrt(ctx, a);";
-    "}";
-    "";
-    "static inline void ptlf_graph_range(const struct ggml_tensor * a, int ith, int nth, int64_t * i0, int64_t * i1) {";
-    "    const int64_t n = ggml_nelements(a);";
-    "    *i0 = n * ith / nth;";
-    "    *i1 = n * (ith + 1) / nth;";
-    "}";
-    "";
-    "static inline void ptlf_graph_rsqrt_op(struct ggml_tensor * dst, const struct ggml_tensor * a, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    int64_t i0, i1;";
-    "    ptlf_graph_range(a, ith, nth, &i0, &i1);";
-    "    ptlf_rsqrt((uint16_t *) dst->data + i0, (const uint16_t *) a->data + i0, (size_t) (i1 - i0));";
-    "}";
-    "";
-    "static inline void ptlf_graph_shift_rung_op(struct ggml_tensor * dst, const struct ggml_tensor * a, int ith, int nth, void * userdata) {";
-    "    int64_t i0, i1;";
-    "    ptlf_graph_range(a, ith, nth, &i0, &i1);";
-    "    const uint16_t p = (uint16_t) (uintptr_t) userdata;";
-    "    ptlf_shift_rung((uint16_t *) dst->data + i0, (const uint16_t *) a->data + i0, (size_t) (i1 - i0), p);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rsqrt(struct ggml_context * ctx, struct ggml_tensor * a) {";
-    "    ptlf_graph_check(a);";
-    "    GGML_ASSERT(ggml_is_contiguous(a));";
-    "    return ggml_map_custom1(ctx, a, ptlf_graph_rsqrt_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_shift_rung(struct ggml_context * ctx, struct ggml_tensor * a, int dq) {";
-    "    ptlf_graph_check(a);";
-    "    GGML_ASSERT(ggml_is_contiguous(a));";
-    "    void * userdata = (void *) (uintptr_t) ptlf_rung_delta(dq);";
-    "    return ggml_map_custom1(ctx, a, ptlf_graph_shift_rung_op, GGML_N_TASKS_MAX, userdata);";
-    "}";
-    "";
-    "#define PTLF_GRAPH_BINOP(NAME, VEC_FN) \";
-    "static inline void ptlf_graph_##NAME##_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * b, int ith, int nth, void * userdata) { \";
-    "    (void) userdata; \";
-    "    int64_t i0, i1; \";
-    "    ptlf_graph_range(a, ith, nth, &i0, &i1); \";
-    "    VEC_FN((uint16_t *) dst->data + i0, (const uint16_t *) a->data + i0, (const uint16_t *) b->data + i0, (size_t)(i1 - i0)); \";
-    "} \";
-    "static inline struct ggml_tensor * ptlf_graph_##NAME(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) { \";
-    "    ptlf_graph_check(a); ptlf_graph_check(b); \";
-    "    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_are_same_shape(a, b)); \";
-    "    return ggml_map_custom2(ctx, a, b, ptlf_graph_##NAME##_op, GGML_N_TASKS_MAX, NULL); \";
-    "}";
-    "";
-    "PTLF_GRAPH_BINOP(add, ptlf_p16_add_vec)";
-    "PTLF_GRAPH_BINOP(sub, ptlf_p16_sub_vec)";
-    "PTLF_GRAPH_BINOP(mul, ptlf_p16_mul_vec)";
-    "PTLF_GRAPH_BINOP(div, ptlf_p16_div_vec)";
-    "PTLF_GRAPH_BINOP(swiglu, ptlf_p16_swiglu_vec)";
-    "";
-    "static inline void ptlf_graph_silu_op(struct ggml_tensor * dst, const struct ggml_tensor * a, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    int64_t i0, i1;";
-    "    ptlf_graph_range(a, ith, nth, &i0, &i1);";
-    "    ptlf_p16_silu_vec((uint16_t *) dst->data + i0, (const uint16_t *) a->data + i0, (size_t)(i1 - i0));";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_silu(struct ggml_context * ctx, struct ggml_tensor * a) {";
-    "    ptlf_graph_check(a);";
-    "    GGML_ASSERT(ggml_is_contiguous(a));";
-    "    return ggml_map_custom1(ctx, a, ptlf_graph_silu_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_softmax_op(struct ggml_tensor * dst, const struct ggml_tensor * a, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const int64_t ne0 = a->ne[0];";
-    "    const int64_t nrows = ggml_nrows(a);";
-    "    const int64_t r0 = nrows * ith / nth;";
-    "    const int64_t r1 = nrows * (ith + 1) / nth;";
-    "    for (int64_t r = r0; r < r1; ++r) {";
-    "        vk_softmax((uint16_t *) dst->data + r * ne0, (const uint16_t *) a->data + r * ne0, (size_t) ne0);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_softmax(struct ggml_context * ctx, struct ggml_tensor * a) {";
-    "    ptlf_graph_check(a);";
-    "    GGML_ASSERT(ggml_is_contiguous(a));";
-    "    return ggml_map_custom1(ctx, a, ptlf_graph_softmax_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_rope_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * angles, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const int64_t ne0 = a->ne[0];";
-    "    const int64_t nrows = ggml_nrows(a);";
-    "    const int64_t r0 = nrows * ith / nth;";
-    "    const int64_t r1 = nrows * (ith + 1) / nth;";
-    "    for (int64_t r = r0; r < r1; ++r) {";
-    "        vk_rope((uint16_t *) dst->data + r * ne0, (const uint16_t *) angles->data, (const uint16_t *) a->data + r * ne0, (size_t) ne0);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rope(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * angles) {";
-    "    ptlf_graph_check(a); ptlf_graph_check(angles);";
-    "    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(angles));";
-    "    return ggml_map_custom2(ctx, a, angles, ptlf_graph_rope_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "/* Rotated m7 / mB structures (aligned to ptlf_graph_ffn.v, ptlf_graph_attn.v, ptlf_radix_kv.v) */";
-    "typedef struct {";
-    "    size_t             n_blocks;";
-    "    ptlf_m32_block_t * blocks;";
-    "    uint16_t           corr_rot[32];";
-    "    size_t             corr_len;";
-    "} ptlf_m7_vec_t;";
-    "";
-    "typedef struct {";
-    "    int                 bpw;";
-    "    uint16_t            s_T;";
-    "    size_t              n_rows;";
-    "    size_t              n_cols;";
-    "    size_t              n_blocks_per_row;";
-    "    size_t              nb_pow2;";
-    "    uint16_t          * row_scales;";
-    "    ptlf_m32_block_t  * blocks;";
-    "    ptlf_m32_block4_t * blocks4;";
-    "    int8_t            * qs_i8;";
-    "    uint16_t          * scales;";
-    "    int16_t           * qsums;";
-    "    uint16_t          * corr_modes;";
-    "    int8_t            * corr_i8;";
-    "    uint16_t          * corr_scales;";
-    "    int16_t           * corr_qsums;";
-    "    int                 corr_k;";
-    "    uint16_t          * corr_rots;";
-    "    uint16_t          * sum_rots;";
-    "    int8_t            * amx_b;";
-    "} ptlf_quant_tensor_t;";
-    "";
-    "static inline void ptlf_m7_vec_free(ptlf_m7_vec_t * v) {";
-    "    if (v) { free(v->blocks); v->blocks = NULL; v->n_blocks = 0; }";
-    "}";
-    "";
-    "static inline void ptlf_quant_tensor_free(ptlf_quant_tensor_t * t) {";
-    "    if (t) {";
-    "        free(t->row_scales);  t->row_scales  = NULL;";
-    "        free(t->blocks);      t->blocks      = NULL;";
-    "        free(t->blocks4);     t->blocks4     = NULL;";
-    "        free(t->qs_i8);       t->qs_i8       = NULL;";
-    "        free(t->scales);      t->scales      = NULL;";
-    "        free(t->qsums);       t->qsums       = NULL;";
-    "        free(t->corr_modes);  t->corr_modes  = NULL;";
-    "        free(t->corr_i8);     t->corr_i8     = NULL;";
-    "        free(t->corr_scales); t->corr_scales = NULL;";
-    "        free(t->corr_qsums);  t->corr_qsums  = NULL;";
-    "        free(t->corr_rots);   t->corr_rots   = NULL;";
-    "        free(t->sum_rots);    t->sum_rots    = NULL;";
-    "        free(t->amx_b);       t->amx_b       = NULL;";
-    "    }";
-    "}";
-    "";
-    "static inline size_t ptlf_nb_pow2(size_t nb, int * out_k) {";
-    "    size_t m = 1;";
-    "    int k = 0;";
-    "    while (m < nb) { m <<= 1; ++k; }";
-    "    if (out_k) *out_k = k;";
-    "    return m;";
-    "}";
-    "";
-    "static inline void ptlf_m7_pack_hmodes(";
-    "        uint8_t * hx_u8, uint16_t * hx_scales,";
-    "        const uint16_t * rot_all, size_t nb, size_t nb_pow2, int k_pow2) {";
-    "    if (!hx_u8 || !hx_scales || nb == 0) return;";
-    "    uint16_t * hbuf = (uint16_t *) malloc(nb_pow2 * 32 * sizeof(uint16_t));";
-    "    uint16_t * col  = (uint16_t *) malloc(nb_pow2 * sizeof(uint16_t));";
-    "    const uint16_t inv_sq = (nb_pow2 > 1) ? p16_rsqrt(p16_of_pos_int((int32_t) nb_pow2)) : PTLF_ONE16;";
-    "    for (size_t i = 0; i < 32; ++i) {";
-    "        for (size_t b = 0; b < nb; ++b) col[b] = rot_all[b * 32 + i];";
-    "        for (size_t b = nb; b < nb_pow2; ++b) col[b] = 0;";
-    "        if (k_pow2 > 0) {";
-    "            p16_fwht(k_pow2, col);";
-    "            for (size_t m = 0; m < nb_pow2; ++m) col[m] = p16_mul(col[m], inv_sq);";
-    "        }";
-    "        for (size_t m = 0; m < nb_pow2; ++m) hbuf[m * 32 + i] = col[m];";
-    "    }";
-    "    for (size_t m = 0; m < nb_pow2; ++m) {";
-    "        const uint16_t * hm = hbuf + m * 32;";
-    "        uint16_t sc = p16_max_r_vec(hm, 32);";
-    "        hx_scales[m] = sc;";
-    "        uint8_t * dst_u8 = hx_u8 + m * 32;";
-    "        for (size_t i = 0; i < 32; ++i) {";
-    "            ptlf_m32_elem_t q = m32_quant_elem(7, sc, hm[i]);";
-    "            dst_u8[i] = (uint8_t)((uint8_t) ptlf_m32_elem_to_i8(7, q) ^ 0x80u);";
-    "        }";
-    "    }";
-    "    free(col);";
-    "    free(hbuf);";
-    "}";
-    "";
-    "static inline void ptlf_m7_pack_vec_soa(ptlf_m32_block_t * blocks, uint8_t * x_u8, uint16_t * x_scales, uint8_t * hx_u8, uint16_t * hx_scales, const uint16_t * v, size_t n, int do_rot) {";
-    "    const size_t nb = (n + 31) / 32;";
-    "    int k_pow2 = 0;";
-    "    const size_t nb_pow2 = ptlf_nb_pow2(nb, &k_pow2);";
-    "    uint16_t * rot_all = (hx_u8 && hx_scales && nb > 0) ? (uint16_t *) malloc(nb * 32 * sizeof(uint16_t)) : NULL;";
-    "    for (size_t b = 0; b < nb; ++b) {";
-    "        size_t off = b * 32;";
-    "        size_t len = (n - off) < 32 ? (n - off) : 32;";
-    "        uint16_t rot[32];";
-    "        if (do_rot) { p16_pad_rot32(rot, v + off, len); }";
-    "        else        { memcpy(rot, v + off, len * sizeof(uint16_t)); if (len < 32) memset(rot + len, 0, (32 - len) * sizeof(uint16_t)); }";
-    "        if (rot_all) memcpy(rot_all + b * 32, rot, 32 * sizeof(uint16_t));";
-    "        uint16_t sc = p16_max_r_vec(rot, 32);";
-    "        blocks[b].len = 32;";
-    "        blocks[b].scale = sc;";
-    "        if (x_scales) x_scales[b] = sc;";
-    "        uint8_t * xu = x_u8 ? (x_u8 + b * 32) : NULL;";
-    "        for (size_t i = 0; i < 32; ++i) {";
-    "            ptlf_m32_elem_t q = m32_quant_elem(7, sc, rot[i]);";
-    "            blocks[b].qs[i] = m32_pack_u8(q);";
-    "            if (xu) xu[i] = (uint8_t)((uint8_t) ptlf_m32_elem_to_i8(7, q) ^ 0x80u);";
-    "        }";
-    "    }";
-    "    if (rot_all) {";
-    "        ptlf_m7_pack_hmodes(hx_u8, hx_scales, rot_all, nb, nb_pow2, k_pow2);";
-    "        free(rot_all);";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_m7_pack_vec_core(ptlf_m32_block_t * blocks, uint16_t * corr_rot, uint16_t * sum_rot, const uint16_t * v, size_t n, int do_rot) {";
-    "    (void) corr_rot; (void) sum_rot;";
-    "    ptlf_m7_pack_vec_soa(blocks, NULL, NULL, NULL, NULL, v, n, do_rot);";
-    "}";
-    "";
-    "static inline void ptlf_m7_pack_vec_into(ptlf_m32_block_t * blocks, uint16_t * corr_rot, uint16_t * sum_rot, const uint16_t * v, size_t n) {";
-    "    ptlf_m7_pack_vec_core(blocks, corr_rot, sum_rot, v, n, 1);";
-    "}";
-    "";
-    "static inline void ptlf_m7_pack_vec(ptlf_m7_vec_t * out, const uint16_t * v, size_t n) {";
-    "    size_t nb = (n + 31) / 32;";
-    "    out->n_blocks = nb;";
-    "    out->corr_len = n < 32 ? n : 32;";
-    "    out->blocks = (ptlf_m32_block_t *) calloc(nb ? nb : 1, sizeof(ptlf_m32_block_t));";
-    "    ptlf_m7_pack_vec_into(out->blocks, out->corr_rot, NULL, v, n);";
-    "}";
-    "";
-    "static inline uint16_t ptlf_m7_dot_blocks(const ptlf_m32_block_t * xb, const uint16_t * xc, const ptlf_m32_block_t * yb, const uint16_t * yc, size_t nb) {";
-    "    (void) xc; (void) yc;";
-    "    uint16_t acc_buf[256] = {0};";
-    "    uint16_t * acc_ptr = (nb <= 256) ? acc_buf : (uint16_t *) malloc(nb * sizeof(uint16_t));";
-    "    for (size_t b = 0; b < nb; ++b) {";
-    "        uint16_t rel_buf[32];";
-    "        size_t n = xb[b].len;";
-    "        ptlf_m32_mixed_rel_prod_vec(rel_buf, 7, 7, xb[b].qs, yb[b].qs, n);";
-    "        uint16_t rel = (n == 32) ? p16_mul(had_trib_corr_c(5), ptlf_p16_sum32_vec(rel_buf)) : 0;";
-    "        if (n != 32) {";
-    "            size_t off = 0;";
-    "            for (int k = 5; k >= 0; --k) {";
-    "                if ((n >> k) & 1) {";
-    "                    size_t len = (size_t)1 << k;";
-    "                    uint16_t s = ptlf_p16_sum_n_vec(rel_buf + off, len);";
-    "                    rel = p16_add(rel, p16_mul(had_trib_corr_c(k), s));";
-    "                    off += len;";
-    "                }";
-    "            }";
-    "        }";
-    "        acc_ptr[b] = p16_mul(p16_mul(xb[b].scale, yb[b].scale), rel);";
-    "    }";
-    "    uint16_t acc = ptlf_p16_sum_n_vec(acc_ptr, nb);";
-    "    if (acc_ptr != acc_buf) free(acc_ptr);";
-    "    return acc;";
-    "}";
-    "";
-    "static inline uint16_t ptlf_m7_dot_vec(const ptlf_m7_vec_t * x, const ptlf_m7_vec_t * y) {";
-    "    size_t nb = x->n_blocks < y->n_blocks ? x->n_blocks : y->n_blocks;";
-    "    return ptlf_m7_dot_blocks(x->blocks, x->corr_rot, y->blocks, y->corr_rot, nb);";
-    "}";
-    "";
-    "static inline uint16_t ptlf_m7_rms_scale_vec(uint16_t eps, const ptlf_m7_vec_t * x) {";
-    "    size_t n = 0;";
-    "    for (size_t b = 0; b < x->n_blocks; ++b) n += x->blocks[b].len;";
-    "    if (n == 0) return PTLF_ONE16;";
-    "    return p16_rsqrt(p16_add(p16_div(ptlf_m7_dot_vec(x, x), p16_of_pos_int((int32_t) n)), eps));";
-    "}";
-    "";
-    "static inline void ptlf_scaled_mulmat_vec(uint16_t * dst, uint16_t s_rms, const ptlf_quant_tensor_t * W, const ptlf_m7_vec_t * x) {";
-    "    for (size_t r = 0; r < W->n_rows; ++r) {";
-    "        uint16_t bd_sum = 0;";
-    "        const uint16_t * wc = W->corr_rots + r * 32;";
-    "        size_t nb = W->n_blocks_per_row < x->n_blocks ? W->n_blocks_per_row : x->n_blocks;";
-    "        if (W->bpw <= 3) {";
-    "            const ptlf_m32_block4_t * w_blks = W->blocks4 + r * W->n_blocks_per_row;";
-    "            for (size_t b = 0; b < nb; ++b) {";
-    "                uint16_t d = m32_mixed_block4_dot_corr(W->bpw, 7, &w_blks[b], &x->blocks[b], wc, x->corr_rot);";
-    "                bd_sum = p16_add(bd_sum, d);";
-    "            }";
-    "        } else {";
-    "            const ptlf_m32_block_t * w_blks = W->blocks + r * W->n_blocks_per_row;";
-    "            for (size_t b = 0; b < nb; ++b) {";
-    "                uint16_t d = m32_mixed_block_dot_corr(W->bpw, 7, &w_blks[b], &x->blocks[b], wc, x->corr_rot);";
-    "                bd_sum = p16_add(bd_sum, d);";
-    "            }";
-    "        }";
-    "        uint16_t s_row_total = p16_mul(W->s_T, W->row_scales[r]);";
-    "        dst[r] = p16_mul(s_rms, p16_mul(s_row_total, bd_sum));";
-    "    }";
-    "}";
-    "";
-    "/* Radix prefix KV cache over rotated m7 KV entries (ptlf_radix_kv.v) */";
-    "typedef struct ptlf_radix_m7_node {";
-    "    int32_t                     tok;";
-    "    int                         has_val;";
-    "    ptlf_m7_vec_t               k;";
-    "    ptlf_m7_vec_t               v;";
-    "    struct ptlf_radix_m7_node * children;";
-    "    size_t                      n_children;";
-    "    size_t                      cap_children;";
-    "} ptlf_radix_m7_node_t;";
-    "";
-    "typedef struct {";
-    "    ptlf_radix_m7_node_t  * root;";
-    "    ptlf_radix_m7_node_t ** seq;";
-    "    size_t                  seq_len;";
-    "    size_t                  seq_cap;";
-    "    size_t                * batch_start;";
-    "    size_t                * batch_pos;";
-    "    size_t                  batch_cap;";
-    "} ptlf_radix_m7_head_t;";
-    "";
-    "static inline ptlf_radix_m7_node_t * ptlf_radix_m7_new(void) {";
-    "    return (ptlf_radix_m7_node_t *) calloc(1, sizeof(ptlf_radix_m7_node_t));";
-    "}";
-    "";
-    "static inline void ptlf_radix_m7_free_node(ptlf_radix_m7_node_t * node) {";
-    "    if (!node) return;";
-    "    for (size_t i = 0; i < node->n_children; ++i) {";
-    "        ptlf_radix_m7_free_node(&node->children[i]);";
-    "    }";
-    "    ptlf_m7_vec_free(&node->k);";
-    "    ptlf_m7_vec_free(&node->v);";
-    "    free(node->children);";
-    "    node->children = NULL;";
-    "    node->n_children = 0;";
-    "    node->cap_children = 0;";
-    "}";
-    "";
-    "static inline ptlf_radix_m7_node_t * ptlf_radix_m7_get_or_add(ptlf_radix_m7_node_t * node, int32_t tok) {";
-    "    for (size_t i = 0; i < node->n_children; ++i) {";
-    "        if (node->children[i].tok == tok) return &node->children[i];";
-    "    }";
-    "    if (node->n_children == node->cap_children) {";
-    "        size_t new_cap = node->cap_children ? node->cap_children * 2 : 4;";
-    "        ptlf_radix_m7_node_t * grown = (ptlf_radix_m7_node_t *) realloc(node->children, new_cap * sizeof(ptlf_radix_m7_node_t));";
-    "        if (!grown) return NULL;";
-    "        node->children = grown;";
-    "        node->cap_children = new_cap;";
-    "    }";
-    "    ptlf_radix_m7_node_t * c = &node->children[node->n_children++];";
-    "    memset(c, 0, sizeof(*c));";
-    "    c->tok = tok;";
-    "    return c;";
-    "}";
-    "";
-    "typedef struct { size_t n_cols; uint16_t eps; const uint16_t * gamma; } ptlf_rmsnorm_args_t;";
-    "typedef struct { int head_dim; int n_rot; int rope_type; const uint32_t * rope_step; const uint16_t * sin_qtr; } ptlf_rope_args_t;";
-    "typedef struct { const uint16_t * data; size_t n_rows; size_t n_cols; } ptlf_native_tensor_t;";
-    "";
-    "/* Native PTLF16 radix prefix KV cache */";
-    "typedef struct ptlf_radix_p16_node {";
-    "    int32_t                      tok;";
-    "    int                          has_val;";
-    "    uint16_t                   * k;";
-    "    uint16_t                   * v;";
-    "    struct ptlf_radix_p16_node * children;";
-    "    size_t                       n_children;";
-    "    size_t                       cap_children;";
-    "} ptlf_radix_p16_node_t;";
-    "";
-    "typedef struct {";
-    "    ptlf_radix_p16_node_t  * root;";
-    "    ptlf_radix_p16_node_t ** seq;";
-    "    size_t                   seq_len;";
-    "    size_t                   seq_cap;";
-    "    size_t                 * batch_start;";
-    "    size_t                 * batch_pos;";
-    "    size_t                   batch_cap;";
-    "} ptlf_radix_p16_head_t;";
-    "";
-    "static inline ptlf_radix_p16_node_t * ptlf_radix_p16_new(void) {";
-    "    return (ptlf_radix_p16_node_t *) calloc(1, sizeof(ptlf_radix_p16_node_t));";
-    "}";
-    "";
-    "static inline ptlf_radix_p16_node_t * ptlf_radix_p16_get_or_add(ptlf_radix_p16_node_t * node, int32_t tok) {";
-    "    for (size_t i = 0; i < node->n_children; ++i) {";
-    "        if (node->children[i].tok == tok) return &node->children[i];";
-    "    }";
-    "    if (node->n_children == node->cap_children) {";
-    "        size_t new_cap = node->cap_children ? node->cap_children * 2 : 4;";
-    "        ptlf_radix_p16_node_t * grown = (ptlf_radix_p16_node_t *) realloc(node->children, new_cap * sizeof(ptlf_radix_p16_node_t));";
-    "        if (!grown) return NULL;";
-    "        node->children = grown;";
-    "        node->cap_children = new_cap;";
-    "    }";
-    "    ptlf_radix_p16_node_t * c = &node->children[node->n_children++];";
-    "    memset(c, 0, sizeof(*c));";
-    "    c->tok = tok;";
-    "    return c;";
-    "}";
-    "";
-    "/* Flat 3D MoE expert stack [n_cols, n_rows, n_experts] per ptlf_moe.v: row(e, r) = e * n_rows + r */";
-    "typedef struct {";
-    "    const uint16_t * data;";
-    "    size_t           n_rows;";
-    "    size_t           n_cols;";
-    "    size_t           n_experts;";
-    "} ptlf_moe_native_tensor_t;";
-    "";
-    "typedef struct {";
-    "    ptlf_quant_tensor_t flat;";
-    "    size_t              n_rows;";
-    "    size_t              n_experts;";
-    "} ptlf_moe_quant_tensor_t;";
-    "";
-    "typedef struct {";
-    "    int n_expert_used;";
-    "    int norm_weights;";
-    "} ptlf_moe_route_args_t;";
-    "";
-    "/* Model and layer descriptors for PTLF LLaMA/Qwen2/Qwen3/MoE graph */";
-    "typedef struct {";
-    "    const uint16_t         * attn_norm;";
-    "    const uint16_t         * ffn_norm;";
-    "    const uint16_t         * attn_post_norm;";
-    "    const uint16_t         * ffn_post_norm;";
-    "    const uint16_t         * attn_q_norm;";
-    "    const uint16_t         * attn_k_norm;";
-    "    int                      use_geglu;";
-    "    int                      has_q_gate;";
-    "    int                      is_recr;";
-    "    int                      dn_d_conv;";
-    "    int                      dn_head_k_dim;";
-    "    int                      dn_head_v_dim;";
-    "    int                      dn_n_k_heads;";
-    "    int                      dn_n_v_heads;";
-    "    uint16_t                 dn_eps;";
-    "    const uint16_t         * ssm_conv1d;";
-    "    const uint16_t         * ssm_dt;";
-    "    const uint16_t         * ssm_a;";
-    "    const uint16_t         * ssm_norm;";
-    "    ptlf_quant_tensor_t      wqkv;";
-    "    ptlf_quant_tensor_t      wqkv_gate;";
-    "    ptlf_quant_tensor_t      wqkv_z;";
-    "    ptlf_quant_tensor_t      ssm_beta;";
-    "    ptlf_quant_tensor_t      ssm_alpha;";
-    "    ptlf_quant_tensor_t      ssm_ba;";
-    "    ptlf_quant_tensor_t      ssm_out;";
-    "    ptlf_native_tensor_t     wqkv_raw;";
-    "    ptlf_native_tensor_t     wqkv_gate_raw;";
-    "    ptlf_native_tensor_t     wqkv_z_raw;";
-    "    ptlf_native_tensor_t     ssm_beta_raw;";
-    "    ptlf_native_tensor_t     ssm_alpha_raw;";
-    "    ptlf_native_tensor_t     ssm_ba_raw;";
-    "    ptlf_native_tensor_t     ssm_out_raw;";
-    "    uint16_t               * dn_conv_state;";
-    "    uint16_t               * dn_rec_state;";
-    "    const uint16_t         * bq;";
-    "    const uint16_t         * bk;";
-    "    const uint16_t         * bv;";
-    "    const uint16_t         * bo;";
-    "    const uint16_t         * attn_sinks;";
-    "    const uint16_t         * ffn_gate_inp_b;";
-    "    const uint16_t         * w_gate_exps_b;";
-    "    const uint16_t         * w_up_exps_b;";
-    "    const uint16_t         * w_down_exps_b;";
-    "    uint16_t                 swiglu_alpha;";
-    "    uint16_t                 swiglu_limit;";
-    "    ptlf_quant_tensor_t      wq;";
-    "    ptlf_quant_tensor_t      wk;";
-    "    ptlf_quant_tensor_t      wv;";
-    "    ptlf_quant_tensor_t      wo;";
-    "    ptlf_quant_tensor_t      w_gate;";
-    "    ptlf_quant_tensor_t      w_up;";
-    "    ptlf_quant_tensor_t      w_down;";
-    "    ptlf_native_tensor_t     wq_raw;";
-    "    ptlf_native_tensor_t     wk_raw;";
-    "    ptlf_native_tensor_t     wv_raw;";
-    "    ptlf_native_tensor_t     wo_raw;";
-    "    ptlf_native_tensor_t     w_gate_raw;";
-    "    ptlf_native_tensor_t     w_up_raw;";
-    "    ptlf_native_tensor_t     w_down_raw;";
-    "    int                      n_expert;";
-    "    int                      n_expert_used;";
-    "    int                      moe_norm_weights;";
-    "    ptlf_quant_tensor_t      ffn_gate_inp;";
-    "    ptlf_native_tensor_t     ffn_gate_inp_raw;";
-    "    ptlf_moe_quant_tensor_t  w_gate_exps;";
-    "    ptlf_moe_quant_tensor_t  w_up_exps;";
-    "    ptlf_moe_quant_tensor_t  w_down_exps;";
-    "    ptlf_moe_native_tensor_t w_gate_exps_raw;";
-    "    ptlf_moe_native_tensor_t w_up_exps_raw;";
-    "    ptlf_moe_native_tensor_t w_down_exps_raw;";
-    "    ptlf_quant_tensor_t      w_gate_shexp;";
-    "    ptlf_quant_tensor_t      w_up_shexp;";
-    "    ptlf_quant_tensor_t      w_down_shexp;";
-    "    ptlf_native_tensor_t     w_gate_shexp_raw;";
-    "    ptlf_native_tensor_t     w_up_shexp_raw;";
-    "    ptlf_native_tensor_t     w_down_shexp_raw;";
-    "    ptlf_radix_m7_head_t   * kv_heads;";
-    "    ptlf_radix_p16_head_t  * kv_heads_p16;";
-    "    int                      n_head;";
-    "    int                      n_head_kv;";
-    "    int                      head_dim;";
-    "    uint16_t                 attn_scale;";
-    "    struct ggml_tensor     * t_pos_cur;";
-    "    ptlf_rmsnorm_args_t      attn_norm_args;";
-    "    ptlf_rmsnorm_args_t      ffn_norm_args;";
-    "    ptlf_rmsnorm_args_t      attn_post_norm_args;";
-    "    ptlf_rmsnorm_args_t      ffn_post_norm_args;";
-    "    ptlf_rmsnorm_args_t      q_norm_args;";
-    "    ptlf_rmsnorm_args_t      k_norm_args;";
-    "    ptlf_moe_route_args_t    moe_route_args;";
-    "    const uint16_t         * ffn_pre_norm_2;";
-    "    const uint16_t         * ffn_post_norm_1;";
-    "    const uint16_t         * ffn_post_norm_2;";
-    "    const uint16_t         * ffn_gate_inp_s;";
-    "    const uint16_t         * out_scale;";
-    "    ptlf_rmsnorm_args_t      ffn_pre_norm_2_args;";
-    "    ptlf_rmsnorm_args_t      ffn_post_norm_1_args;";
-    "    ptlf_rmsnorm_args_t      ffn_post_norm_2_args;";
-    "    ptlf_rmsnorm_args_t      moe_router_norm_args;";
-    "    int                      kv_src_layer;";
-    "    ptlf_native_tensor_t     laurel_l_raw;";
-    "    ptlf_native_tensor_t     laurel_r_raw;";
-    "    const uint16_t         * laurel_post_norm;";
-    "    ptlf_rmsnorm_args_t      laurel_post_norm_args;";
-    "    ptlf_native_tensor_t     per_layer_inp_gate_raw;";
-    "    ptlf_native_tensor_t     per_layer_proj_raw;";
-    "    const uint16_t         * per_layer_post_norm;";
-    "    ptlf_rmsnorm_args_t      per_layer_post_norm_args;";
-    "    ptlf_native_tensor_t     altup_correct_coef_raw;";
-    "    const uint16_t         * altup_correct_scale;";
-    "    ptlf_native_tensor_t     altup_predict_coef_raw;";
-    "    ptlf_native_tensor_t     altup_router_raw;";
-    "    const uint16_t         * altup_router_norm;";
-    "    ptlf_rmsnorm_args_t      altup_router_norm_args;";
-    "} ptlf_packed_layer_t;";
-    "";
-    "typedef struct {";
-    "    int                   bpw_user;";
-    "    int                   n_layer;";
-    "    int                   n_embd;";
-    "    int                   n_ff;";
-    "    int                   n_head;";
-    "    int                   n_head_kv;";
-    "    int                   head_dim;";
-    "    int                   n_rot;";
-    "    int                   rope_type;";
-    "    int                   n_vocab;";
-    "    uint16_t              freq_base_p16;";
-    "    uint32_t            * rope_step;";
-    "    uint16_t            * sin_qtr;";
-    "    uint16_t              eps_p16;";
-    "    uint16_t              attn_scale;";
-    "    uint16_t              embd_scale_p16;";
-    "    uint16_t              final_softcap_p16;";
-    "    const uint16_t      * tok_embd;";
-    "    const uint16_t      * output_norm;";
-    "    ptlf_quant_tensor_t   output_w;";
-    "    ptlf_native_tensor_t  output_w_raw;";
-    "    ptlf_packed_layer_t * layers;";
-    "    ptlf_rmsnorm_args_t   out_norm_args;";
-    "    ptlf_rope_args_t      rope_args;";
-    "    int                   n_embd_per_layer;";
-    "    const uint16_t      * per_layer_tok_embd;";
-    "    ptlf_native_tensor_t  per_layer_model_proj_raw;";
-    "    const uint16_t      * per_layer_proj_norm;";
-    "    int                   n_altup;";
-    "    int                   i_altup_act;";
-    "    ptlf_moe_native_tensor_t altup_proj_raw;";
-    "    ptlf_moe_native_tensor_t altup_unembd_proj_raw;";
-    "} ptlf_packed_model_t;";
-    "";
-    "static inline float ptlf16_decode_f32_once(uint16_t c) {";
-    "    uint16_t r = p16_code_r(c);";
-    "    if (r == 0) return 0.0f;";
-    "    int neg = p16_code_neg(c);";
-    "    float e = (float)((int32_t)r - PTLF_BIAS16) / (float)PTLF_RUNGS16;";
-    "    float val = powf(1.8392867552141612f, e);";
-    "    return neg ? -val : val;";
-    "}";
-    "";
-    "/* Packed m7 token buffer layout in GGML_TYPE_I8: nb blocks + nb*32 x_u8 + nb x_scales + nb_pow2*32 hx_u8 + nb_pow2 hx_scales */";
-    "static inline size_t ptlf_m7_packed_stride(size_t n_cols) {";
-    "    size_t nb = (n_cols + 31) / 32;";
-    "    size_t nb_pow2 = ptlf_nb_pow2(nb, NULL);";
-    "    size_t off_u8   = (nb * sizeof(ptlf_m32_block_t) + 31u) & ~(size_t)31u;";
-    "    size_t off_sc   = off_u8 + nb * 32u;";
-    "    size_t off_hxu8 = (off_sc + nb * sizeof(uint16_t) + 31u) & ~(size_t)31u;";
-    "    size_t off_hxsc = off_hxu8 + nb_pow2 * 32u;";
-    "    return (off_hxsc + nb_pow2 * sizeof(uint16_t) + 31u) & ~(size_t)31u;";
-    "}";
-    "";
-    "static inline uint8_t * ptlf_m7_tok_u8(uint8_t * base, size_t nb) {";
-    "    size_t off_u8 = (nb * sizeof(ptlf_m32_block_t) + 31u) & ~(size_t)31u;";
-    "    return base + off_u8;";
-    "}";
-    "";
-    "static inline uint16_t * ptlf_m7_tok_scales(uint8_t * base, size_t nb) {";
-    "    size_t off_u8 = (nb * sizeof(ptlf_m32_block_t) + 31u) & ~(size_t)31u;";
-    "    return (uint16_t *)(base + off_u8 + nb * 32u);";
-    "}";
-    "";
-    "static inline uint8_t * ptlf_m7_tok_hxu8(uint8_t * base, size_t nb) {";
-    "    size_t off_u8   = (nb * sizeof(ptlf_m32_block_t) + 31u) & ~(size_t)31u;";
-    "    size_t off_sc   = off_u8 + nb * 32u;";
-    "    size_t off_hxu8 = (off_sc + nb * sizeof(uint16_t) + 31u) & ~(size_t)31u;";
-    "    return base + off_hxu8;";
-    "}";
-    "";
-    "static inline uint16_t * ptlf_m7_tok_hxscales(uint8_t * base, size_t nb, size_t nb_pow2) {";
-    "    return (uint16_t *)(ptlf_m7_tok_hxu8(base, nb) + nb_pow2 * 32u);";
-    "}";
-    "";
-    "/* Graph Op 1: Token embedding lookup directly into rotated m7 + SoA u8 + Hadamard modes (parallel over tokens) */";
-    "static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const int32_t * toks = (const int32_t *) t_tokens->data;";
-    "    const int64_t n_tokens = t_tokens->ne[0];";
-    "    const size_t n_cols = (size_t) pm->n_embd;";
-    "    const size_t nb = (n_cols + 31) / 32;";
-    "    const size_t nb_pow2 = ptlf_nb_pow2(nb, NULL);";
-    "    const size_t stride = ptlf_m7_packed_stride(n_cols);";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    uint16_t * scaled = (pm->embd_scale_p16 != 0 && t0 < t1) ? (uint16_t *) malloc(n_cols * sizeof(uint16_t)) : NULL;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        uint8_t * base = (uint8_t *) dst->data + (size_t) t * stride;";
-    "        const uint16_t * src_row = pm->tok_embd + (size_t) toks[t] * n_cols;";
-    "        if (scaled) {";
-    "            for (size_t c = 0; c < n_cols; ++c) scaled[c] = p16_mul(src_row[c], pm->embd_scale_p16);";
-    "            src_row = scaled;";
-    "        }";
-    "        ptlf_m7_pack_vec_soa((ptlf_m32_block_t *) base, ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb),";
-    "                             ptlf_m7_tok_hxu8(base, nb), ptlf_m7_tok_hxscales(base, nb, nb_pow2),";
-    "                             src_row, n_cols, 1);";
-    "    }";
-    "    free(scaled);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_embed_m7(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens) {";
-    "    size_t stride = ptlf_m7_packed_stride((size_t) pm->n_embd);";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) stride, n_tokens);";
-    "    return ggml_map_custom2(ctx, shape, t_tokens, ptlf_graph_embed_m7_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "/* Graph Op 2: RMS scale directly on rotated m7 via Parseval dot (parallel over tokens) */";
-    "static inline void ptlf_graph_rms_scale_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x_m7, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_rmsnorm_args_t * args = (const ptlf_rmsnorm_args_t *) userdata;";
-    "    const int64_t n_tokens = x_m7->ne[1];";
-    "    const size_t n_cols = args->n_cols;";
-    "    const size_t nb = (n_cols + 31) / 32;";
-    "    const size_t stride = ptlf_m7_packed_stride(n_cols);";
-    "    const uint16_t n_p16 = p16_of_pos_int((int32_t) n_cols);";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        const uint8_t * base = (const uint8_t *) x_m7->data + (size_t) t * stride;";
-    "        const ptlf_m32_block_t * blks = (const ptlf_m32_block_t *) base;";
-    "        const uint16_t * corr = (const uint16_t *)(base + nb * sizeof(ptlf_m32_block_t));";
-    "        uint16_t norm2 = ptlf_m7_dot_blocks(blks, corr, blks, corr, nb);";
-    "        ((uint16_t *) dst->data)[t] = p16_rsqrt(p16_add(p16_div(norm2, n_p16), args->eps));";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rms_scale_m7(struct ggml_context * ctx, struct ggml_tensor * x_m7, ptlf_rmsnorm_args_t * args) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, 1, x_m7->ne[1]);";
-    "    return ggml_map_custom2(ctx, shape, x_m7, ptlf_graph_rms_scale_m7_op, GGML_N_TASKS_MAX, args);";
-    "}";
-    "";
-    "/* Graph Op 3: Pack 2D PTLF16 activations into rotated m7 + sum_rot (parallel over tokens) */";
-    "static inline void ptlf_graph_pack_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const int do_rot = (int)(intptr_t) userdata;";
-    "    const int64_t n_cols = x->ne[0];";
-    "    const int64_t n_tokens = x->ne[1];";
-    "    const size_t nb = (size_t)(n_cols + 31) / 32;";
-    "    const size_t nb_pow2 = ptlf_nb_pow2(nb, NULL);";
-    "    const size_t stride = ptlf_m7_packed_stride((size_t) n_cols);";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        uint8_t * base = (uint8_t *) dst->data + (size_t) t * stride;";
-    "        ptlf_m7_pack_vec_soa((ptlf_m32_block_t *) base, ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb),";
-    "                             ptlf_m7_tok_hxu8(base, nb), ptlf_m7_tok_hxscales(base, nb, nb_pow2),";
-    "                             (const uint16_t *) x->data + (size_t) t * n_cols, (size_t) n_cols, do_rot);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_pack_m7(struct ggml_context * ctx, struct ggml_tensor * x) {";
-    "    ptlf_graph_check(x);";
-    "    size_t stride = ptlf_m7_packed_stride((size_t) x->ne[0]);";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) stride, x->ne[1]);";
-    "    return ggml_map_custom2(ctx, shape, x, ptlf_graph_pack_m7_op, GGML_N_TASKS_MAX, (void *)(intptr_t) 1);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_of_rot_m7(struct ggml_context * ctx, struct ggml_tensor * x_rot) {";
-    "    ptlf_graph_check(x_rot);";
-    "    size_t stride = ptlf_m7_packed_stride((size_t) x_rot->ne[0]);";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (int64_t) stride, x_rot->ne[1]);";
-    "    return ggml_map_custom2(ctx, shape, x_rot, ptlf_graph_pack_m7_op, GGML_N_TASKS_MAX, (void *)(intptr_t) 0);";
-    "}";
-    "";
-    "static inline void ptlf_unpack_u4_block_i8(int8_t * dst32, int B, const uint8_t * qs16) {";
-    "    for (size_t i = 0; i < 32; ++i) {";
-    "        dst32[i] = ptlf_m32_elem_to_i8(B, m32_get_u4(qs16, i));";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_acc_add_corr_row(";
-    "        ptlf_acc_t * acc, const ptlf_quant_tensor_t * W, size_t rr,";
-    "        const uint8_t * hxu8, const uint16_t * hxsc, const int32_t * mant) {";
-    "    if (!W->corr_i8) return;";
-    "    const int ck = (W->corr_k > 0) ? W->corr_k : 1;";
-    "    for (int cj = 0; cj < ck; ++cj) {";
-    "        const size_t slot = rr * (size_t) ck + (size_t) cj;";
-    "        const uint16_t cs_w = W->corr_scales[slot];";
-    "        if (cs_w == 0) continue;";
-    "        const size_t cm = (size_t) W->corr_modes[slot];";
-    "        int32_t dot = ptlf_dot32_u8_i8_vec(hxu8 + cm * 32, W->corr_i8 + slot * 32, W->corr_qsums[slot]);";
-    "        if (dot != 0) {";
-    "            uint16_t rs = p16_code_r(p16_mul(cs_w, hxsc[cm]));";
-    "            if (rs != 0) {";
-    "                int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                ptlf_acc_merge(acc, cs, cq);";
-    "            }";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "/* Graph Op 4: Multi-threaded 4x4 BLAS-tiled maddubs/dpbusd GEMM/GEMV (zero gather/scatter/shuffle/float) */";
-    "static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_quant_tensor_t * W, const struct ggml_tensor * x_m7, const uint16_t * s_rms, int ith, int nth) {";
-    "    const int64_t n_rows = (int64_t) W->n_rows;";
-    "    const int64_t n_tokens = x_m7->ne[1];";
-    "    const size_t nb = W->n_blocks_per_row;";
-    "    const size_t nb_pow2 = W->nb_pow2 ? W->nb_pow2 : ptlf_nb_pow2(nb, NULL);";
-    "    const int is_u4 = (W->qs_i8 == NULL && W->blocks4 != NULL);";
-    "    const size_t stride = ptlf_m7_packed_stride(W->n_cols);";
-    "    const uint16_t p128 = p16_of_pos_int(128);";
-    "    const uint16_t p127 = p16_of_pos_int(127);";
-    "    const uint16_t had5_scale = p16_mul(had_trib_corr_c(5), p16_div(p16_mul(p128, p128), p16_mul(p127, p127)));";
-    "    const int32_t * mant = p16_mant_table();";
-    "    const int64_t r0 = n_rows * ith / nth;";
-    "    const int64_t r1 = n_rows * (ith + 1) / nth;";
-    "";
-    "    int64_t r = r0;";
-    "#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)";
-    "    const int64_t r_amx_start = (r0 + 15) & ~(int64_t)15;";
-    "    const int64_t r_amx_end   = r1 & ~(int64_t)15;";
-    "    const int64_t n_tok_amx   = n_tokens & ~(int64_t)15;";
-    "    if (!is_u4 && W->amx_b && n_tokens >= 16 && r_amx_end > r_amx_start && ptlf_amx_enable_once()) {";
-    "        /* Row prefix [r0, r_amx_start) */";
-    "        for (int64_t rp = r0; rp < r_amx_start; ++rp) {";
-    "            const int8_t   * wi8 = W->qs_i8  + (size_t) rp * nb * 32;";
-    "            const uint16_t * wsc = W->scales + (size_t) rp * nb;";
-    "            const int16_t  * wqs = W->qsums  + (size_t) rp * nb;";
-    "            const uint16_t srt   = p16_mul(W->s_T, W->row_scales[rp]);";
-    "            for (int64_t t = 0; t < n_tokens; ++t) {";
-    "                uint8_t * base = (uint8_t *) x_m7->data + (size_t) t * stride;";
-    "                const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);";
-    "                const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);";
-    "                const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);";
-    "                const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "                ptlf_acc_t acc = {0, 0};";
-    "                for (size_t b = 0; b < nb; ++b) {";
-    "                    int32_t dot = ptlf_dot32_u8_i8_vec(xu8 + b * 32, wi8 + b * 32, wqs[b]);";
-    "                    if (dot != 0) {";
-    "                        uint16_t rs = p16_code_r(p16_mul(wsc[b], xsc[b]));";
-    "                        if (rs != 0) {";
-    "                            int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                            int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                            ptlf_acc_merge(&acc, cs, cq);";
-    "                        }";
-    "                    }";
-    "                }";
-    "                ptlf_acc_add_corr_row(&acc, W, (size_t) rp, hxu8, hxsc, mant);";
-    "                uint16_t val = p16_mul(srt, p16_mul(had5_scale, ptlf_acc_finish(acc)));";
-    "                ((uint16_t *) dst->data)[(size_t) t * n_rows + (size_t) rp] = s_rms ? p16_mul(s_rms[t], val) : val;";
-    "            }";
-    "        }";
-    "        /* 16x16 AMX-INT8 _tile_dpbusd over [r_amx_start, r_amx_end) x [0, n_tok_amx) */";
-    "        ptlf_amx_load_cfg_16x16_k32();";
-    "        for (int64_t ra = r_amx_start; ra < r_amx_end; ra += 16) {";
-    "            const size_t panel = (size_t) ra / 16;";
-    "            const uint16_t * wsc[16];";
-    "            const int16_t  * wqs[16];";
-    "            uint16_t srt[16];";
-    "            for (int ri = 0; ri < 16; ++ri) {";
-    "                size_t rr = (size_t) (ra + ri);";
-    "                wsc[ri] = W->scales + rr * nb;";
-    "                wqs[ri] = W->qsums  + rr * nb;";
-    "                srt[ri] = p16_mul(W->s_T, W->row_scales[rr]);";
-    "            }";
-    "            for (int64_t ta = 0; ta < n_tok_amx; ta += 16) {";
-    "                const uint16_t * xsc[16];";
-    "                const uint8_t  * hxu8[16];";
-    "                const uint16_t * hxsc[16];";
-    "                ptlf_acc_t acc[16][16];";
-    "                for (int ti = 0; ti < 16; ++ti) {";
-    "                    uint8_t * base = (uint8_t *) x_m7->data + (size_t) (ta + ti) * stride;";
-    "                    xsc[ti]  = ptlf_m7_tok_scales(base, nb);";
-    "                    hxu8[ti] = ptlf_m7_tok_hxu8(base, nb);";
-    "                    hxsc[ti] = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "                    for (int ri = 0; ri < 16; ++ri) { acc[ri][ti].sum = 0; acc[ri][ti].q = 0; }";
-    "                }";
-    "                uint8_t * x_t0_base = (uint8_t *) x_m7->data + (size_t) ta * stride;";
-    "                const uint8_t * x_u8_t0 = ptlf_m7_tok_u8(x_t0_base, nb);";
-    "#if defined(__AVX512F__) && defined(__AVX512DQ__)";
-    "                int32_t acc_sum[16][16];";
-    "                int32_t acc_q[16][16];";
-    "                memset(acc_sum, 0, sizeof(acc_sum));";
-    "                memset(acc_q, 0, sizeof(acc_q));";
-    "                for (size_t b = 0; b < nb; ++b) {";
-    "                    int32_t dots[256];";
-    "                    uint16_t wsc16[16];";
-    "                    int32_t  wqs16_sh7[16];";
-    "                    uint16_t xsc16[16];";
-    "                    for (int i = 0; i < 16; ++i) {";
-    "                        wsc16[i]     = wsc[i][b];";
-    "                        wqs16_sh7[i] = (int32_t) wqs[i][b] << 7;";
-    "                        xsc16[i]     = xsc[i][b];";
-    "                    }";
-    "                    ptlf_amx_dpbusd_16x16_k32(dots, x_u8_t0 + b * 32, stride, W->amx_b + (panel * nb + b) * 512);";
-    "                    ptlf_amx_merge_16x16_k32(acc_sum, acc_q, dots, wsc16, wqs16_sh7, xsc16);";
-    "                }";
-    "                for (int ti = 0; ti < 16; ++ti) {";
-    "                    for (int ri = 0; ri < 16; ++ri) {";
-    "                        acc[ri][ti].sum = acc_sum[ti][ri];";
-    "                        acc[ri][ti].q   = acc_q[ti][ri];";
-    "                    }";
-    "                }";
-    "#else";
-    "                for (size_t b = 0; b < nb; ++b) {";
-    "                    int32_t dots[256];";
-    "                    ptlf_amx_dpbusd_16x16_k32(dots, x_u8_t0 + b * 32, stride, W->amx_b + (panel * nb + b) * 512);";
-    "                    for (int ti = 0; ti < 16; ++ti) {";
-    "                        const uint16_t xs = xsc[ti][b];";
-    "                        const int32_t * drow = dots + ti * 16;";
-    "                        for (int ri = 0; ri < 16; ++ri) {";
-    "                            int32_t dot = drow[ri] - ((int32_t) wqs[ri][b] << 7);";
-    "                            if (dot != 0) {";
-    "                                uint16_t rs = p16_code_r(p16_mul(wsc[ri][b], xs));";
-    "                                if (rs != 0) {";
-    "                                    int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                                    int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                                    ptlf_acc_merge(&acc[ri][ti], cs, cq);";
-    "                                }";
-    "                            }";
-    "                        }";
-    "                    }";
-    "                }";
-    "#endif";
-    "                if (W->corr_i8) {";
-    "                    for (int ri = 0; ri < 16; ++ri) {";
-    "                        const size_t rr = (size_t) (ra + ri);";
-    "                        for (int ti = 0; ti < 16; ++ti) {";
-    "                            ptlf_acc_add_corr_row(&acc[ri][ti], W, rr, hxu8[ti], hxsc[ti], mant);";
-    "                        }";
-    "                    }";
-    "                }";
-    "                for (int ri = 0; ri < 16; ++ri) {";
-    "                    for (int ti = 0; ti < 16; ++ti) {";
-    "                        uint16_t val = p16_mul(srt[ri], p16_mul(had5_scale, ptlf_acc_finish(acc[ri][ti])));";
-    "                        ((uint16_t *) dst->data)[(size_t)(ta + ti) * n_rows + (size_t)(ra + ri)] = s_rms ? p16_mul(s_rms[ta + ti], val) : val;";
-    "                    }";
-    "                }";
-    "            }";
-    "            /* Token tail [n_tok_amx, n_tokens) for rows [ra, ra + 16) */";
-    "            for (int64_t t = n_tok_amx; t < n_tokens; ++t) {";
-    "                uint8_t * base = (uint8_t *) x_m7->data + (size_t) t * stride;";
-    "                const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);";
-    "                const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);";
-    "                const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);";
-    "                const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "                for (int ri = 0; ri < 16; ++ri) {";
-    "                    const size_t rr = (size_t) (ra + ri);";
-    "                    const int8_t * wi8 = W->qs_i8 + rr * nb * 32;";
-    "                    ptlf_acc_t acc = {0, 0};";
-    "                    for (size_t b = 0; b < nb; ++b) {";
-    "                        int32_t dot = ptlf_dot32_u8_i8_vec(xu8 + b * 32, wi8 + b * 32, wqs[ri][b]);";
-    "                        if (dot != 0) {";
-    "                            uint16_t rs = p16_code_r(p16_mul(wsc[ri][b], xsc[b]));";
-    "                            if (rs != 0) {";
-    "                                int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                                int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                                ptlf_acc_merge(&acc, cs, cq);";
-    "                            }";
-    "                        }";
-    "                    }";
-    "                    ptlf_acc_add_corr_row(&acc, W, rr, hxu8, hxsc, mant);";
-    "                    uint16_t val = p16_mul(srt[ri], p16_mul(had5_scale, ptlf_acc_finish(acc)));";
-    "                    ((uint16_t *) dst->data)[(size_t) t * n_rows + rr] = s_rms ? p16_mul(s_rms[t], val) : val;";
-    "                }";
-    "            }";
-    "        }";
-    "        _tile_release();";
-    "        r = r_amx_end;";
-    "    }";
-    "#endif";
-    "    for (; r + 4 <= r1; r += 4) {";
-    "        const int8_t   * wi8[4];";
-    "        const ptlf_m32_block4_t * wb4[4];";
-    "        const uint16_t * wsc[4];";
-    "        const int16_t  * wqs[4];";
-    "        uint16_t s_row_total[4];";
-    "        for (int ri = 0; ri < 4; ++ri) {";
-    "            size_t rr = (size_t) (r + ri);";
-    "            wi8[ri] = is_u4 ? NULL : (W->qs_i8 + rr * nb * 32);";
-    "            wb4[ri] = is_u4 ? (W->blocks4 + rr * nb) : NULL;";
-    "            wsc[ri] = W->scales + rr * nb;";
-    "            wqs[ri] = W->qsums  + rr * nb;";
-    "            s_row_total[ri] = p16_mul(W->s_T, W->row_scales[rr]);";
-    "        }";
-    "";
-    "        int64_t t = 0;";
-    "        for (; t + 4 <= n_tokens; t += 4) {";
-    "            const uint8_t  * xu8[4];";
-    "            const uint16_t * xsc[4];";
-    "            const uint8_t  * hxu8[4];";
-    "            const uint16_t * hxsc[4];";
-    "            ptlf_acc_t acc[4][4];";
-    "            for (int ti = 0; ti < 4; ++ti) {";
-    "                uint8_t * base = (uint8_t *) x_m7->data + (size_t) (t + ti) * stride;";
-    "                xu8[ti]  = ptlf_m7_tok_u8(base, nb);";
-    "                xsc[ti]  = ptlf_m7_tok_scales(base, nb);";
-    "                hxu8[ti] = ptlf_m7_tok_hxu8(base, nb);";
-    "                hxsc[ti] = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "                for (int ri = 0; ri < 4; ++ri) { acc[ri][ti].sum = 0; acc[ri][ti].q = 0; }";
-    "            }";
-    "            for (size_t b = 0; b < nb; ++b) {";
-    "                int8_t wtmp[4][32];";
-    "                const int8_t * wp[4];";
-    "                if (is_u4) {";
-    "                    for (int ri = 0; ri < 4; ++ri) { ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs); wp[ri] = wtmp[ri]; }";
-    "                } else {";
-    "                    for (int ri = 0; ri < 4; ++ri) wp[ri] = wi8[ri] + b * 32;";
-    "                }";
-    "                const uint8_t * xp[4] = { xu8[0] + b * 32, xu8[1] + b * 32, xu8[2] + b * 32, xu8[3] + b * 32 };";
-    "                const uint16_t xs[4]  = { xsc[0][b], xsc[1][b], xsc[2][b], xsc[3][b] };";
-    "                for (int ri = 0; ri < 4; ++ri) {";
-    "                    const uint16_t ws = wsc[ri][b];";
-    "                    const int16_t  wq = wqs[ri][b];";
-    "                    for (int ti = 0; ti < 4; ++ti) {";
-    "                        int32_t dot = ptlf_dot32_u8_i8_vec(xp[ti], wp[ri], wq);";
-    "                        if (dot != 0) {";
-    "                            uint16_t ws_ab = p16_mul(ws, xs[ti]);";
-    "                            uint16_t rs = p16_code_r(ws_ab);";
-    "                            if (rs != 0) {";
-    "                                int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                                int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                                ptlf_acc_merge(&acc[ri][ti], cs, cq);";
-    "                            }";
-    "                        }";
-    "                    }";
-    "                }";
-    "            }";
-    "            if (W->corr_i8) {";
-    "                for (int ri = 0; ri < 4; ++ri) {";
-    "                    const size_t rr = (size_t) (r + ri);";
-    "                    for (int ti = 0; ti < 4; ++ti) {";
-    "                        ptlf_acc_add_corr_row(&acc[ri][ti], W, rr, hxu8[ti], hxsc[ti], mant);";
-    "                    }";
-    "                }";
-    "            }";
-    "            for (int ri = 0; ri < 4; ++ri) {";
-    "                for (int ti = 0; ti < 4; ++ti) {";
-    "                    uint16_t val = p16_mul(s_row_total[ri], p16_mul(had5_scale, ptlf_acc_finish(acc[ri][ti])));";
-    "                    ((uint16_t *) dst->data)[(size_t)(t + ti) * n_rows + (size_t)(r + ri)] = s_rms ? p16_mul(s_rms[t + ti], val) : val;";
-    "                }";
-    "            }";
-    "        }";
-    "        for (; t < n_tokens; ++t) {";
-    "            uint8_t * base = (uint8_t *) x_m7->data + (size_t) t * stride;";
-    "            const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);";
-    "            const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);";
-    "            const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);";
-    "            const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "            ptlf_acc_t acc[4] = {{0,0}, {0,0}, {0,0}, {0,0}};";
-    "            for (size_t b = 0; b < nb; ++b) {";
-    "                const uint8_t * xp = xu8 + b * 32;";
-    "                const uint16_t xs = xsc[b];";
-    "                for (int ri = 0; ri < 4; ++ri) {";
-    "                    int8_t wtmp[32];";
-    "                    const int8_t * wp = is_u4 ? (ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[ri][b].qs), wtmp) : (wi8[ri] + b * 32);";
-    "                    int32_t dot = ptlf_dot32_u8_i8_vec(xp, wp, wqs[ri][b]);";
-    "                    if (dot != 0) {";
-    "                        uint16_t ws_ab = p16_mul(wsc[ri][b], xs);";
-    "                        uint16_t rs = p16_code_r(ws_ab);";
-    "                        if (rs != 0) {";
-    "                            int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                            int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                            ptlf_acc_merge(&acc[ri], cs, cq);";
-    "                        }";
-    "                    }";
-    "                }";
-    "            }";
-    "            if (W->corr_i8) {";
-    "                for (int ri = 0; ri < 4; ++ri) {";
-    "                    ptlf_acc_add_corr_row(&acc[ri], W, (size_t) (r + ri), hxu8, hxsc, mant);";
-    "                }";
-    "            }";
-    "            for (int ri = 0; ri < 4; ++ri) {";
-    "                uint16_t val = p16_mul(s_row_total[ri], p16_mul(had5_scale, ptlf_acc_finish(acc[ri])));";
-    "                ((uint16_t *) dst->data)[(size_t) t * n_rows + (size_t)(r + ri)] = s_rms ? p16_mul(s_rms[t], val) : val;";
-    "            }";
-    "        }";
-    "    }";
-    "    for (; r < r1; ++r) {";
-    "        const int8_t   * wi8 = is_u4 ? NULL : (W->qs_i8 + (size_t) r * nb * 32);";
-    "        const ptlf_m32_block4_t * wb4 = is_u4 ? (W->blocks4 + (size_t) r * nb) : NULL;";
-    "        const uint16_t * wsc = W->scales + (size_t) r * nb;";
-    "        const int16_t  * wqs = W->qsums  + (size_t) r * nb;";
-    "        const uint16_t s_row_total = p16_mul(W->s_T, W->row_scales[r]);";
-    "        for (int64_t t = 0; t < n_tokens; ++t) {";
-    "            uint8_t * base = (uint8_t *) x_m7->data + (size_t) t * stride;";
-    "            const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);";
-    "            const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);";
-    "            const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);";
-    "            const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "            ptlf_acc_t acc = {0, 0};";
-    "            for (size_t b = 0; b < nb; ++b) {";
-    "                int8_t wtmp[32];";
-    "                const int8_t * wp = is_u4 ? (ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs), wtmp) : (wi8 + b * 32);";
-    "                int32_t dot = ptlf_dot32_u8_i8_vec(xu8 + b * 32, wp, wqs[b]);";
-    "                if (dot != 0) {";
-    "                    uint16_t ws_ab = p16_mul(wsc[b], xsc[b]);";
-    "                    uint16_t rs = p16_code_r(ws_ab);";
-    "                    if (rs != 0) {";
-    "                        int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                        int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                        ptlf_acc_merge(&acc, cs, cq);";
-    "                    }";
-    "                }";
-    "            }";
-    "            ptlf_acc_add_corr_row(&acc, W, (size_t) r, hxu8, hxsc, mant);";
-    "            uint16_t val = p16_mul(s_row_total, p16_mul(had5_scale, ptlf_acc_finish(acc)));";
-    "            ((uint16_t *) dst->data)[(size_t) t * n_rows + (size_t) r] = s_rms ? p16_mul(s_rms[t], val) : val;";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_graph_gemm_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x_m7, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    ptlf_graph_gemm_core(dst, (const ptlf_quant_tensor_t *) userdata, x_m7, NULL, ith, nth);";
-    "}";
-    "";
-    "static inline void ptlf_graph_gemm_scaled_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x_m7, const struct ggml_tensor * s_rms, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    ptlf_graph_gemm_core(dst, (const ptlf_quant_tensor_t *) userdata, x_m7, (const uint16_t *) s_rms->data, ith, nth);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_gemm(struct ggml_context * ctx, ptlf_quant_tensor_t * W, struct ggml_tensor * x_m7) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) W->n_rows, x_m7->ne[1]);";
-    "    return ggml_map_custom2(ctx, shape, x_m7, ptlf_graph_gemm_op, GGML_N_TASKS_MAX, W);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_gemm_scaled(struct ggml_context * ctx, ptlf_quant_tensor_t * W, struct ggml_tensor * x_m7, struct ggml_tensor * s_rms) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) W->n_rows, x_m7->ne[1]);";
-    "    return ggml_map_custom3(ctx, shape, x_m7, s_rms, ptlf_graph_gemm_scaled_op, GGML_N_TASKS_MAX, W);";
-    "}";
-    "";
-    "/* Graph Op 4b: Rotated-domain residual add (x_m7 + delta_p16 -> x_next_m7, parallel over tokens) */";
-    "static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * x_m7, const struct ggml_tensor * delta_p16, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const int64_t n_cols = delta_p16->ne[0];";
-    "    const int64_t n_tokens = delta_p16->ne[1];";
-    "    const size_t nb = (size_t)(n_cols + 31) / 32;";
-    "    int k_pow2 = 0;";
-    "    const size_t nb_pow2 = ptlf_nb_pow2(nb, &k_pow2);";
-    "    const size_t stride = ptlf_m7_packed_stride((size_t) n_cols);";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    uint16_t * rot_all = nb > 0 ? (uint16_t *) malloc(nb * 32 * sizeof(uint16_t)) : NULL;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * delta_t = (const uint16_t *) delta_p16->data + (size_t) t * n_cols;";
-    "        const ptlf_m32_block_t * x_blks = (const ptlf_m32_block_t *) ((const uint8_t *) x_m7->data + (size_t) t * stride);";
-    "        uint8_t * o_base = (uint8_t *) dst->data + (size_t) t * stride;";
-    "        ptlf_m32_block_t * o_blks = (ptlf_m32_block_t *) o_base;";
-    "        uint8_t  * o_u8  = ptlf_m7_tok_u8(o_base, nb);";
-    "        uint16_t * o_sc  = ptlf_m7_tok_scales(o_base, nb);";
-    "        for (size_t b = 0; b < nb; ++b) {";
-    "            size_t off = b * 32;";
-    "            size_t len = ((size_t) n_cols - off) < 32 ? ((size_t) n_cols - off) : 32;";
-    "            uint16_t rd[32], rs[32];";
-    "            p16_pad_rot32(rd, delta_t + off, len);";
-    "            for (size_t i = 0; i < 32; ++i) {";
-    "                uint16_t rx = m32_dequant_elem(7, x_blks[b].scale, m32_unpack_u8(x_blks[b].qs[i]));";
-    "                rs[i] = p16_add(rx, rd[i]);";
-    "            }";
-    "            if (rot_all) memcpy(rot_all + b * 32, rs, 32 * sizeof(uint16_t));";
-    "            uint16_t sc = p16_max_r_vec(rs, 32);";
-    "            o_blks[b].len = 32;";
-    "            o_blks[b].scale = sc;";
-    "            o_sc[b] = sc;";
-    "            uint8_t * ou = o_u8 + b * 32;";
-    "            for (size_t i = 0; i < 32; ++i) {";
-    "                ptlf_m32_elem_t q = m32_quant_elem(7, sc, rs[i]);";
-    "                o_blks[b].qs[i] = m32_pack_u8(q);";
-    "                ou[i] = (uint8_t)((uint8_t) ptlf_m32_elem_to_i8(7, q) ^ 0x80u);";
-    "            }";
-    "        }";
-    "        if (rot_all) ptlf_m7_pack_hmodes(ptlf_m7_tok_hxu8(o_base, nb), ptlf_m7_tok_hxscales(o_base, nb, nb_pow2), rot_all, nb, nb_pow2, k_pow2);";
-    "    }";
-    "    free(rot_all);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_res_add_m7(struct ggml_context * ctx, struct ggml_tensor * x_m7, struct ggml_tensor * delta_p16) {";
-    "    return ggml_map_custom2(ctx, x_m7, delta_p16, ptlf_graph_res_add_m7_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "/* Graph Op 5: Broadcast 1D bias add over 2D PTLF16 tensor */";
-    "static inline void ptlf_graph_bias_add_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    const uint16_t * bias = (const uint16_t *) userdata;";
-    "    const int64_t ne0 = x->ne[0];";
-    "    const int64_t n_tokens = x->ne[1];";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * px = (const uint16_t *) x->data + (size_t) t * ne0;";
-    "        uint16_t       * pd = (uint16_t *) dst->data + (size_t) t * ne0;";
-    "        ptlf_p16_add_vec(pd, px, bias, (size_t) ne0);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_bias_add(struct ggml_context * ctx, struct ggml_tensor * x, const uint16_t * bias) {";
-    "    ptlf_graph_check(x);";
-    "    if (!bias) return x;";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_bias_add_op, GGML_N_TASKS_MAX, (void *)(intptr_t) bias);";
-    "}";
-    "";
-    "/* Graph Op 6: RoPE per-token per-head using vk_rope */";
-    "static inline uint16_t ptlf_encode_f64(double v) {";
-    "    if (v == 0.0) return 0;";
-    "    int neg = v < 0.0;";
-    "    double av = neg ? -v : v;";
-    "    double lg = log(av) / log(1.8392867552141612);";
-    "    int32_t r = (int32_t) llround(lg * (double) PTLF_RUNGS16) + PTLF_BIAS16;";
-    "    if (r < 1) r = 1;";
-    "    if (r > PTLF_CODE_MAX16) r = PTLF_CODE_MAX16;";
-    "    return neg ? (uint16_t)(PTLF_SIGN16 | r) : (uint16_t) r;";
-    "}";
-    "";
-    "static inline void ptlf_bam_sincos_p16(uint32_t ang, const uint16_t * sin_qtr, uint16_t * out_c, uint16_t * out_s) {";
-    "    uint32_t quad = ang >> 30;";
-    "    uint32_t idx  = (ang >> 20) & 1023u;";
-    "    uint16_t s0   = sin_qtr[idx];";
-    "    uint16_t c0   = sin_qtr[1024u - idx];";
-    "    if      (quad == 0u) { *out_c = c0;          *out_s = s0;          }";
-    "    else if (quad == 1u) { *out_c = p16_neg(s0); *out_s = c0;          }";
-    "    else if (quad == 2u) { *out_c = p16_neg(c0); *out_s = p16_neg(s0); }";
-    "    else                 { *out_c = s0;          *out_s = p16_neg(c0); }";
-    "}";
-    "";
-    "static inline void ptlf_graph_rope_pos_op(struct ggml_tensor * dst, const struct ggml_tensor * x, const struct ggml_tensor * t_pos, int ith, int nth, void * userdata) {";
-    "    const ptlf_rope_args_t * args = (const ptlf_rope_args_t *) userdata;";
-    "    const int hd = args->head_dim;";
-    "    const int n_rot = (args->n_rot > 0 && args->n_rot <= hd) ? args->n_rot : hd;";
-    "    const int half = n_rot / 2;";
-    "    const int is_split = (args->rope_type == 2 || args->rope_type == 8 || args->rope_type == 40);";
-    "    const size_t ne0 = (size_t) x->ne[0];";
-    "    const int n_heads = (int)(ne0 / (size_t) hd);";
-    "    const size_t n_tokens = (size_t) x->ne[1];";
-    "    const int32_t * poss = (const int32_t *) t_pos->data;";
-    "    const size_t t0 = n_tokens * (size_t) ith / (size_t) nth;";
-    "    const size_t t1 = n_tokens * (size_t)(ith + 1) / (size_t) nth;";
-    "    uint16_t * angles = (uint16_t *) malloc((size_t) n_rot * sizeof(uint16_t));";
-    "    for (size_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * px = (const uint16_t *) x->data + t * ne0;";
-    "        uint16_t       * pd = (uint16_t *) dst->data + t * ne0;";
-    "        const uint32_t pos_u = (uint32_t) poss[t];";
-    "        for (int j = 0; j < half; ++j) {";
-    "            uint32_t ang = pos_u * args->rope_step[j];";
-    "            ptlf_bam_sincos_p16(ang, args->sin_qtr, &angles[2 * j], &angles[2 * j + 1]);";
-    "        }";
-    "        if (is_split) {";
-    "            for (int h = 0; h < n_heads; ++h) {";
-    "                const uint16_t * phx = px + (size_t) h * (size_t) hd;";
-    "                uint16_t       * phd = pd + (size_t) h * (size_t) hd;";
-    "                for (int j = 0; j < half; ++j) {";
-    "                    uint16_t c = angles[2 * j], s = angles[2 * j + 1];";
-    "                    uint16_t x0 = phx[j], x1 = phx[j + half];";
-    "                    phd[j]        = p16_sub(p16_mul(x0, c), p16_mul(x1, s));";
-    "                    phd[j + half] = p16_add(p16_mul(x0, s), p16_mul(x1, c));";
-    "                }";
-    "                if (n_rot < hd) memcpy(phd + n_rot, phx + n_rot, (size_t)(hd - n_rot) * sizeof(uint16_t));";
-    "            }";
-    "        } else {";
-    "            for (int h = 0; h < n_heads; ++h) {";
-    "                const uint16_t * phx = px + (size_t) h * (size_t) hd;";
-    "                uint16_t       * phd = pd + (size_t) h * (size_t) hd;";
-    "                vk_rope(phd, angles, phx, (size_t) n_rot);";
-    "                if (n_rot < hd) memcpy(phd + n_rot, phx + n_rot, (size_t)(hd - n_rot) * sizeof(uint16_t));";
-    "            }";
-    "        }";
-    "    }";
-    "    free(angles);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rope_pos(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * t_pos, const ptlf_rope_args_t * args) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom2(ctx, x, t_pos, ptlf_graph_rope_pos_op, GGML_N_TASKS_MAX, (void *)(intptr_t) args);";
-    "}";
-    "";
-    "/* Graph Op 7: Radix prefix KV cache push (parallel over KV heads) */";
-    "static inline void ptlf_graph_radix_kv_push_op(struct ggml_tensor * dst, const struct ggml_tensor * k_rope, const struct ggml_tensor * v, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {";
-    "    ptlf_packed_layer_t * ly = (ptlf_packed_layer_t *) userdata;";
-    "    const int32_t * toks = (const int32_t *) t_tokens->data;";
-    "    const int64_t n_tokens = t_tokens->ne[0];";
-    "    const int64_t kv_dim = k_rope->ne[0];";
-    "    const int hd = ly->head_dim;";
-    "    const int n_kv = ly->n_head_kv;";
-    "    const int32_t * poss = (ly->t_pos_cur && ly->t_pos_cur->data) ? (const int32_t *) ly->t_pos_cur->data : NULL;";
-    "    const int reset_seq = (poss && n_tokens > 0 && poss[0] == 0);";
-    "    const int h0 = (int)(n_kv * ith / nth);";
-    "    const int h1 = (int)(n_kv * (ith + 1) / nth);";
-    "    for (int h = h0; h < h1; ++h) {";
-    "        ptlf_radix_m7_head_t * kh = &ly->kv_heads[h];";
-    "        if (!kh->root) kh->root = ptlf_radix_m7_new();";
-    "        if (reset_seq) kh->seq_len = 0;";
-    "        size_t need = kh->seq_len + (size_t) n_tokens;";
-    "        if (need > kh->seq_cap) {";
-    "            size_t nc = need * 2;";
-    "            kh->seq = (ptlf_radix_m7_node_t **) realloc(kh->seq, nc * sizeof(ptlf_radix_m7_node_t *));";
-    "            kh->seq_cap = nc;";
-    "        }";
-    "        if ((size_t) n_tokens > kh->batch_cap) {";
-    "            kh->batch_start = (size_t *) realloc(kh->batch_start, (size_t) n_tokens * sizeof(size_t));";
-    "            kh->batch_pos   = (size_t *) realloc(kh->batch_pos,   (size_t) n_tokens * sizeof(size_t));";
-    "            kh->batch_cap   = (size_t) n_tokens;";
-    "        }";
-    "        size_t seq_base = 0;";
-    "        ptlf_radix_m7_node_t * cur = (kh->seq_len == 0) ? kh->root : kh->seq[kh->seq_len - 1];";
-    "        for (int64_t t = 0; t < n_tokens; ++t) {";
-    "            if (poss && poss[t] == 0) {";
-    "                seq_base = kh->seq_len;";
-    "                cur = kh->root;";
-    "            }";
-    "            cur = ptlf_radix_m7_get_or_add(cur, toks[t]);";
-    "            if (!cur->has_val) {";
-    "                ptlf_m7_pack_vec(&cur->k, (const uint16_t *) k_rope->data + (size_t) t * kv_dim + h * hd, (size_t) hd);";
-    "                ptlf_m7_pack_vec(&cur->v, (const uint16_t *) v->data      + (size_t) t * kv_dim + h * hd, (size_t) hd);";
-    "                cur->has_val = 1;";
-    "            }";
-    "            kh->batch_start[t] = seq_base;";
-    "            kh->batch_pos[t]   = kh->seq_len;";
-    "            kh->seq[kh->seq_len++] = cur;";
-    "        }";
-    "    }";
-    "    if (ith == 0 && n_tokens > 0 && dst->data) ((uint16_t *) dst->data)[0] = 0;";
-    "}";
-    "";
-    "/* Graph Op 8: Multi-head causal attention over radix KV cache (parallel over (t, h)) */";
-    "static inline void ptlf_softmax_with_sink(uint16_t * probs, const uint16_t * scores, size_t n, uint16_t sink_logit);";
-    "";
-    "static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_rope, const struct ggml_tensor * kv_sync, int ith, int nth, void * userdata) {";
-    "    (void) shape; (void) kv_sync;";
-    "    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;";
-    "    const int n_head = ly->n_head;";
-    "    const int kv_group = n_head / ly->n_head_kv;";
-    "    const int hd = ly->head_dim;";
-    "    const int64_t q_dim = q_rope->ne[0];";
-    "    const int64_t n_tokens = q_rope->ne[1];";
-    "    const int64_t total = n_tokens * n_head;";
-    "    const int64_t j0 = total * ith / nth;";
-    "    const int64_t j1 = total * (ith + 1) / nth;";
-    "    for (int64_t j = j0; j < j1; ++j) {";
-    "        const int64_t t = j / n_head;";
-    "        const int h = (int)(j % n_head);";
-    "        const int kh_idx = h / kv_group;";
-    "        const ptlf_radix_m7_head_t * kh = &ly->kv_heads[kh_idx];";
-    "        const size_t c_start = kh->batch_start[t];";
-    "        const size_t c_end   = kh->batch_pos[t];";
-    "        const size_t n_ctx   = (c_end >= c_start) ? (c_end - c_start + 1) : 1;";
-    "        ptlf_m7_vec_t q_m7 = {};";
-    "        ptlf_m7_pack_vec(&q_m7, (const uint16_t *) q_rope->data + (size_t) t * q_dim + h * hd, (size_t) hd);";
-    "        uint16_t * scores = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));";
-    "        uint16_t * probs  = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));";
-    "        for (size_t c = 0; c < n_ctx; ++c) {";
-    "            scores[c] = p16_mul(ly->attn_scale, ptlf_m7_dot_vec(&q_m7, &kh->seq[c_start + c]->k));";
-    "        }";
-    "        if (ly->attn_sinks) ptlf_softmax_with_sink(probs, scores, n_ctx, ly->attn_sinks[h]);";
-    "        else                vk_softmax(probs, scores, n_ctx);";
-    "        uint16_t * out_h = (uint16_t *) dst->data + (size_t) t * q_dim + h * hd;";
-    "        uint16_t * tmp_c = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));";
-    "        for (int i = 0; i < hd; ++i) {";
-    "            size_t b = (size_t) i / 32;";
-    "            size_t bi = (size_t) i % 32;";
-    "            for (size_t c = 0; c < n_ctx; ++c) {";
-    "                const ptlf_m7_vec_t * vv = &kh->seq[c_start + c]->v;";
-    "                uint16_t rc = m32_dequant_elem(7, vv->blocks[b].scale, m32_unpack_u8(vv->blocks[b].qs[bi]));";
-    "                tmp_c[c] = p16_mul(probs[c], rc);";
-    "            }";
-    "            out_h[i] = p16_sum_n(tmp_c, n_ctx);";
-    "        }";
-    "        free(tmp_c);";
-    "        free(scores);";
-    "        free(probs);";
-    "        ptlf_m7_vec_free(&q_m7);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor ** out_kv_sync) {";
-    "    struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_radix_kv_push_op, GGML_N_TASKS_MAX, ly);";
-    "    if (out_kv_sync) *out_kv_sync = kv_sync;";
-    "    struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);";
-    "    return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_radix_attn_op, GGML_N_TASKS_MAX, ly);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_radix_attn(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens) {";
-    "    return ptlf_graph_radix_attn_with_sync(ctx, ly, q_rope, k_rope, v, t_tokens, NULL);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_radix_attn_shared(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * kv_sync) {";
-    "    struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);";
-    "    return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_radix_attn_op, GGML_N_TASKS_MAX, ly);";
-    "}";
-    "";
-    "/* Graph Op 9: Final PTLF16 -> F32 decode (once at output logits, parallel) */";
-    "static inline void ptlf_graph_decode_f32_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * logits_p16, int ith, int nth, void * userdata) {";
-    "    (void) shape; (void) userdata;";
-    "    const int64_t n = ggml_nelements(logits_p16);";
-    "    const int64_t i0 = n * ith / nth;";
-    "    const int64_t i1 = n * (ith + 1) / nth;";
-    "    const uint16_t * src = (const uint16_t *) logits_p16->data;";
-    "    float * out = (float *) dst->data;";
-    "    for (int64_t i = i0; i < i1; ++i) out[i] = ptlf16_decode_f32_once(src[i]);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_decode_f32(struct ggml_context * ctx, struct ggml_tensor * logits_p16) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, logits_p16->ne[0], logits_p16->ne[1]);";
-    "    return ggml_map_custom2(ctx, shape, logits_p16, ptlf_graph_decode_f32_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "/* Per-head RMSNorm in pure PTLF16 (for QK-norm in Qwen3 / MoE) */";
-    "static inline void ptlf_graph_rmsnorm_head_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    const ptlf_rmsnorm_args_t * args = (const ptlf_rmsnorm_args_t *) userdata;";
-    "    const size_t hd = args->n_cols;";
-    "    const size_t n_heads = (size_t) x->ne[0] / hd;";
-    "    const size_t n_tokens = (size_t) x->ne[1];";
-    "    const size_t total = n_tokens * n_heads;";
-    "    const uint16_t n_p16 = p16_of_pos_int((int32_t) hd);";
-    "    const size_t h0 = total * (size_t) ith / (size_t) nth;";
-    "    const size_t h1 = total * (size_t)(ith + 1) / (size_t) nth;";
-    "    uint16_t * sq = (uint16_t *) malloc(hd * sizeof(uint16_t));";
-    "    for (size_t idx = h0; idx < h1; ++idx) {";
-    "        const uint16_t * px = (const uint16_t *) x->data + idx * hd;";
-    "        uint16_t       * pd = (uint16_t *) dst->data + idx * hd;";
-    "        ptlf_p16_mul_vec(sq, px, px, hd);";
-    "        uint16_t mean_sq = p16_div(p16_sum_n(sq, hd), n_p16);";
-    "        uint16_t irms = p16_rsqrt(p16_add(mean_sq, args->eps));";
-    "        for (size_t i = 0; i < hd; ++i) pd[i] = p16_mul(px[i], irms);";
-    "        if (args->gamma) ptlf_p16_mul_vec(pd, pd, args->gamma, hd);";
-    "    }";
-    "    free(sq);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rmsnorm_head_p16(struct ggml_context * ctx, struct ggml_tensor * x, ptlf_rmsnorm_args_t * args) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_rmsnorm_head_p16_op, GGML_N_TASKS_MAX, args);";
-    "}";
-    "";
-    "/* Pure-integer signed PTLF16 comparison: returns 1 if a > b */";
-    "static inline int ptlf_p16_gt(uint16_t a, uint16_t b) {";
-    "    uint16_t ra = p16_code_r(a), rb = p16_code_r(b);";
-    "    int sa = (ra == 0) ? 0 : (p16_code_neg(a) ? -1 : 1);";
-    "    int sb = (rb == 0) ? 0 : (p16_code_neg(b) ? -1 : 1);";
-    "    if (sa != sb) return sa > sb;";
-    "    if (sa > 0) return ra > rb;";
-    "    if (sa < 0) return ra < rb;";
-    "    return 0;";
-    "}";
-    "";
-    "/* Pure-PTLF16 MoE top-k router (ptlf_moe.v): softmax + top-k expert ids */";
-    "static inline void ptlf_graph_moe_route_ids_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * logits, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_moe_route_args_t * args = (const ptlf_moe_route_args_t *) userdata;";
-    "    const size_t E = (size_t) logits->ne[0];";
-    "    const size_t nt = (size_t) logits->ne[1];";
-    "    const size_t nk = (size_t) args->n_expert_used;";
-    "    const size_t t0 = nt * (size_t) ith / (size_t) nth;";
-    "    const size_t t1 = nt * (size_t)(ith + 1) / (size_t) nth;";
-    "    if (t0 >= t1 || E == 0) return;";
-    "    uint8_t * used = (uint8_t *) malloc(E);";
-    "    for (size_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * lt = (const uint16_t *) logits->data + t * E;";
-    "        int32_t * out_ids = (int32_t *) dst->data + t * nk;";
-    "        memset(used, 0, E);";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            size_t best_e = 0;";
-    "            int have = 0;";
-    "            for (size_t e = 0; e < E; ++e) {";
-    "                if (used[e]) continue;";
-    "                if (!have || ptlf_p16_gt(lt[e], lt[best_e])) { best_e = e; have = 1; }";
-    "            }";
-    "            if (have) { used[best_e] = 1; out_ids[k] = (int32_t) best_e; }";
-    "            else      { out_ids[k] = 0; }";
-    "        }";
-    "    }";
-    "    free(used);";
-    "}";
-    "";
-    "static inline void ptlf_graph_moe_route_w_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * logits, const struct ggml_tensor * ids, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_moe_route_args_t * args = (const ptlf_moe_route_args_t *) userdata;";
-    "    const size_t E = (size_t) logits->ne[0];";
-    "    const size_t nt = (size_t) logits->ne[1];";
-    "    const size_t nk = (size_t) args->n_expert_used;";
-    "    const size_t t0 = nt * (size_t) ith / (size_t) nth;";
-    "    const size_t t1 = nt * (size_t)(ith + 1) / (size_t) nth;";
-    "    if (t0 >= t1 || E == 0) return;";
-    "    uint16_t * probs = (uint16_t *) malloc(E * sizeof(uint16_t));";
-    "    for (size_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * lt = (const uint16_t *) logits->data + t * E;";
-    "        const int32_t  * it = (const int32_t *) ids->data + t * nk;";
-    "        uint16_t       * wt = (uint16_t *) dst->data + t * nk;";
-    "        vk_softmax(probs, lt, E);";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            int32_t e = it[k];";
-    "            wt[k] = (e >= 0 && (size_t) e < E) ? probs[e] : 0;";
-    "        }";
-    "        if (args->norm_weights) {";
-    "            uint16_t s = p16_sum_n(wt, nk);";
-    "            if (p16_code_r(s) != 0) {";
-    "                for (size_t k = 0; k < nk; ++k) wt[k] = p16_div(wt[k], s);";
-    "            }";
-    "        }";
-    "    }";
-    "    free(probs);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_moe_route_p16(struct ggml_context * ctx, struct ggml_tensor * logits, ptlf_moe_route_args_t * args, struct ggml_tensor ** out_weights) {";
-    "    ptlf_graph_check(logits);";
-    "    struct ggml_tensor * ids_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,    args->n_expert_used, logits->ne[1]);";
-    "    struct ggml_tensor * w_shape   = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, args->n_expert_used, logits->ne[1]);";
-    "    struct ggml_tensor * ids = ggml_map_custom2(ctx, ids_shape, logits, ptlf_graph_moe_route_ids_op, GGML_N_TASKS_MAX, args);";
-    "    *out_weights = ggml_map_custom3(ctx, w_shape, logits, ids, ptlf_graph_moe_route_w_op, GGML_N_TASKS_MAX, args);";
-    "    return ids;";
-    "}";
-    "";
-    "/* Pure-PTLF16 MUL_MAT_ID (ptlf_moe.v): flat row map e*n+r, per-expert routing lists, thread row slice [r0, r1) */";
-    "static inline void ptlf_graph_moe_mmid_native_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x, const struct ggml_tensor * ids, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_moe_native_tensor_t * W = (const ptlf_moe_native_tensor_t *) userdata;";
-    "    const size_t n = W->n_rows, ne0 = W->n_cols, E = W->n_experts;";
-    "    const size_t nk = (size_t) ids->ne[0], nt = (size_t) ids->ne[1];";
-    "    if (nt == 0 || nk == 0 || E == 0) return;";
-    "    const size_t k_in = (size_t) x->ne[1] / nt;";
-    "    const size_t r0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t r1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    if (r0 >= r1) return;";
-    "    const int32_t * id_ptr = (const int32_t *) ids->data;";
-    "    size_t * counts = (size_t *) calloc(E, sizeof(size_t));";
-    "    size_t * offs   = (size_t *) calloc(E + 1, sizeof(size_t));";
-    "    size_t * cursor = (size_t *) calloc(E, sizeof(size_t));";
-    "    size_t * pairs  = (size_t *) malloc(nk * nt * sizeof(size_t));";
-    "    for (size_t t = 0; t < nt; ++t) {";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            int32_t e = id_ptr[t * nk + k];";
-    "            if (e >= 0 && (size_t) e < E) counts[e]++;";
-    "        }";
-    "    }";
-    "    for (size_t e = 0; e < E; ++e) { offs[e + 1] = offs[e] + counts[e]; cursor[e] = offs[e]; }";
-    "    for (size_t t = 0; t < nt; ++t) {";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            int32_t e = id_ptr[t * nk + k];";
-    "            if (e >= 0 && (size_t) e < E) pairs[cursor[e]++] = t * nk + k;";
-    "        }";
-    "    }";
-    "    const uint16_t * x_data = (const uint16_t *) x->data;";
-    "    uint16_t * dst_data = (uint16_t *) dst->data;";
-    "    for (size_t e = 0; e < E; ++e) {";
-    "        if (counts[e] == 0) continue;";
-    "        const uint16_t * W_e = W->data + (e * n) * ne0;";
-    "        for (size_t p = offs[e]; p < offs[e + 1]; ++p) {";
-    "            const size_t slot = pairs[p];";
-    "            const size_t t = slot / nk;";
-    "            const size_t k = slot % nk;";
-    "            const size_t x_row = (k_in == 1) ? t : (t * k_in + k);";
-    "            ptlf_p16_gemv(dst_data + slot * n, W_e, x_data + x_row * ne0, n, ne0, r0, r1);";
-    "        }";
-    "    }";
-    "    free(pairs); free(cursor); free(offs); free(counts);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_moe_mmid_native(struct ggml_context * ctx, ptlf_moe_native_tensor_t * W, struct ggml_tensor * x, struct ggml_tensor * ids) {";
-    "    ptlf_graph_check(x);";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) W->n_rows, ids->ne[0] * ids->ne[1]);";
-    "    return ggml_map_custom3(ctx, shape, x, ids, ptlf_graph_moe_mmid_native_op, GGML_N_TASKS_MAX, W);";
-    "}";
-    "";
-    "/* Packed m-format MUL_MAT_ID (ptlf_moe.v): flat packed rows [e*n, (e+1)*n) */";
-    "static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x_m7, const struct ggml_tensor * ids, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_moe_quant_tensor_t * Wm = (const ptlf_moe_quant_tensor_t *) userdata;";
-    "    const ptlf_quant_tensor_t * W = &Wm->flat;";
-    "    const size_t n = Wm->n_rows, E = Wm->n_experts;";
-    "    const size_t nb = W->n_blocks_per_row;";
-    "    const size_t nb_pow2 = W->nb_pow2 ? W->nb_pow2 : ptlf_nb_pow2(nb, NULL);";
-    "    const size_t stride = ptlf_m7_packed_stride(W->n_cols);";
-    "    const uint16_t p128 = p16_of_pos_int(128);";
-    "    const uint16_t p127 = p16_of_pos_int(127);";
-    "    const uint16_t had5_scale = p16_mul(had_trib_corr_c(5), p16_div(p16_mul(p128, p128), p16_mul(p127, p127)));";
-    "    const int is_u4 = (W->qs_i8 == NULL && W->blocks4 != NULL);";
-    "    const int32_t * mant = p16_mant_table();";
-    "    const size_t nk = (size_t) ids->ne[0], nt = (size_t) ids->ne[1];";
-    "    if (nt == 0 || nk == 0 || E == 0) return;";
-    "    const size_t k_in = (size_t) x_m7->ne[1] / nt;";
-    "    const size_t r0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t r1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    if (r0 >= r1) return;";
-    "    const int32_t * id_ptr = (const int32_t *) ids->data;";
-    "    size_t * counts = (size_t *) calloc(E, sizeof(size_t));";
-    "    size_t * offs   = (size_t *) calloc(E + 1, sizeof(size_t));";
-    "    size_t * cursor = (size_t *) calloc(E, sizeof(size_t));";
-    "    size_t * pairs  = (size_t *) malloc(nk * nt * sizeof(size_t));";
-    "    for (size_t t = 0; t < nt; ++t) {";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            int32_t e = id_ptr[t * nk + k];";
-    "            if (e >= 0 && (size_t) e < E) counts[e]++;";
-    "        }";
-    "    }";
-    "    for (size_t e = 0; e < E; ++e) { offs[e + 1] = offs[e] + counts[e]; cursor[e] = offs[e]; }";
-    "    for (size_t t = 0; t < nt; ++t) {";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            int32_t e = id_ptr[t * nk + k];";
-    "            if (e >= 0 && (size_t) e < E) pairs[cursor[e]++] = t * nk + k;";
-    "        }";
-    "    }";
-    "    uint16_t * dst_data = (uint16_t *) dst->data;";
-    "    for (size_t e = 0; e < E; ++e) {";
-    "        if (counts[e] == 0) continue;";
-    "        const size_t base_r = e * n;";
-    "        for (size_t r = r0; r < r1; ++r) {";
-    "            const size_t fr = base_r + r;";
-    "            const int8_t   * wi8 = is_u4 ? NULL : (W->qs_i8 + fr * nb * 32);";
-    "            const ptlf_m32_block4_t * wb4 = is_u4 ? (W->blocks4 + fr * nb) : NULL;";
-    "            const uint16_t * wsc = W->scales + fr * nb;";
-    "            const int16_t  * wqs = W->qsums  + fr * nb;";
-    "            const uint16_t s_row_total = p16_mul(W->s_T, W->row_scales[fr]);";
-    "            for (size_t p = offs[e]; p < offs[e + 1]; ++p) {";
-    "                const size_t slot = pairs[p];";
-    "                const size_t t = slot / nk;";
-    "                const size_t k = slot % nk;";
-    "                const size_t x_row = (k_in == 1) ? t : (t * k_in + k);";
-    "                uint8_t * base = (uint8_t *) x_m7->data + x_row * stride;";
-    "                const uint8_t  * xu8  = ptlf_m7_tok_u8(base, nb);";
-    "                const uint16_t * xsc  = ptlf_m7_tok_scales(base, nb);";
-    "                const uint8_t  * hxu8 = ptlf_m7_tok_hxu8(base, nb);";
-    "                const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);";
-    "                ptlf_acc_t row_acc = {0, 0};";
-    "                for (size_t b = 0; b < nb; ++b) {";
-    "                    int8_t wtmp[32];";
-    "                    const int8_t * wp = is_u4 ? (ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs), wtmp) : (wi8 + b * 32);";
-    "                    int32_t dot = ptlf_dot32_u8_i8_vec(xu8 + b * 32, wp, wqs[b]);";
-    "                    if (dot != 0) {";
-    "                        uint16_t ws_ab = p16_mul(wsc[b], xsc[b]);";
-    "                        uint16_t rs = p16_code_r(ws_ab);";
-    "                        if (rs != 0) {";
-    "                            int32_t cq = (int32_t)(rs >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);";
-    "                            int32_t cs = (dot * mant[rs & 255]) >> 13;";
-    "                            ptlf_acc_merge(&row_acc, cs, cq);";
-    "                        }";
-    "                    }";
-    "                }";
-    "                ptlf_acc_add_corr_row(&row_acc, W, fr, hxu8, hxsc, mant);";
-    "                dst_data[slot * n + r] = p16_mul(s_row_total, p16_mul(had5_scale, ptlf_acc_finish(row_acc)));";
-    "            }";
-    "        }";
-    "    }";
-    "    free(pairs); free(cursor); free(offs); free(counts);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_moe_mmid_m32(struct ggml_context * ctx, ptlf_moe_quant_tensor_t * Wm, struct ggml_tensor * x_m7, struct ggml_tensor * ids) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) Wm->n_rows, ids->ne[0] * ids->ne[1]);";
-    "    return ggml_map_custom3(ctx, shape, x_m7, ids, ptlf_graph_moe_mmid_m32_op, GGML_N_TASKS_MAX, Wm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_moe_scale_tok_op(struct ggml_tensor * dst, const struct ggml_tensor * x, const struct ggml_tensor * s_rms, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const size_t n = (size_t) x->ne[0];";
-    "    const size_t n_slots = (size_t) x->ne[1];";
-    "    const size_t nt = (size_t) s_rms->ne[1];";
-    "    if (nt == 0 || n_slots < nt) return;";
-    "    const size_t nk = n_slots / nt;";
-    "    const size_t s0 = n_slots * (size_t) ith / (size_t) nth;";
-    "    const size_t s1 = n_slots * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * sr = (const uint16_t *) s_rms->data;";
-    "    for (size_t slot = s0; slot < s1; ++slot) {";
-    "        const uint16_t sc = sr[slot / nk];";
-    "        const uint16_t * px = (const uint16_t *) x->data + slot * n;";
-    "        uint16_t       * pd = (uint16_t *) dst->data + slot * n;";
-    "        for (size_t i = 0; i < n; ++i) pd[i] = p16_mul(px[i], sc);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_moe_scale_tok(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * s_rms) {";
-    "    return ggml_map_custom2(ctx, x, s_rms, ptlf_graph_moe_scale_tok_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_softmax_with_sink(uint16_t * probs, const uint16_t * scores, size_t n, uint16_t sink_logit) {";
-    "    uint16_t m = sink_logit;";
-    "    for (size_t i = 0; i < n; ++i) {";
-    "        if (ptlf_p16_gt(scores[i], m)) m = scores[i];";
-    "    }";
-    "    uint16_t * ex = (uint16_t *) malloc(n * sizeof(uint16_t));";
-    "    for (size_t i = 0; i < n; ++i) ex[i] = p16_exp(p16_sub(scores[i], m));";
-    "    uint16_t e_sink = p16_exp(p16_sub(sink_logit, m));";
-    "    uint16_t denom  = p16_add(p16_sum_n(ex, n), e_sink);";
-    "    for (size_t i = 0; i < n; ++i) probs[i] = p16_div(ex[i], denom);";
-    "    free(ex);";
-    "}";
-    "";
-    "static inline void ptlf_graph_moe_bias_add_op(struct ggml_tensor * dst, const struct ggml_tensor * x, const struct ggml_tensor * ids, int ith, int nth, void * userdata) {";
-    "    const uint16_t * bias = (const uint16_t *) userdata;";
-    "    const size_t n = (size_t) x->ne[0];";
-    "    const size_t n_slots = (size_t) (ggml_nelements(x) / x->ne[0]);";
-    "    const int32_t * id_ptr = (const int32_t *) ids->data;";
-    "    const uint16_t * px = (const uint16_t *) x->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    const size_t s0 = n_slots * (size_t) ith / (size_t) nth;";
-    "    const size_t s1 = n_slots * (size_t)(ith + 1) / (size_t) nth;";
-    "    for (size_t s = s0; s < s1; ++s) {";
-    "        const int32_t e = id_ptr[s];";
-    "        const uint16_t * bx = bias + (size_t) e * n;";
-    "        const uint16_t * sx = px + s * n;";
-    "        uint16_t * dx = pd + s * n;";
-    "        for (size_t i = 0; i < n; ++i) dx[i] = p16_add(sx[i], bx[i]);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_moe_bias_add(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * ids, const uint16_t * bias) {";
-    "    if (!bias) return x;";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom2(ctx, x, ids, ptlf_graph_moe_bias_add_op, GGML_N_TASKS_MAX, (void *)(uintptr_t) bias);";
-    "}";
-    "";
-    "static inline void ptlf_graph_swiglu_clamped_op(struct ggml_tensor * dst, const struct ggml_tensor * gate, const struct ggml_tensor * up, int ith, int nth, void * userdata) {";
-    "    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;";
-    "    const uint16_t alpha = ly->swiglu_alpha;";
-    "    const uint16_t limit = ly->swiglu_limit;";
-    "    const uint16_t neg_lim = p16_neg(limit);";
-    "    const size_t n = (size_t) ggml_nelements(gate);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * pg = (const uint16_t *) gate->data;";
-    "    const uint16_t * pu = (const uint16_t *) up->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) {";
-    "        uint16_t gx = ptlf_p16_gt(pg[i], limit) ? limit : pg[i];";
-    "        uint16_t uy = ptlf_p16_gt(pu[i], limit) ? limit : (ptlf_p16_gt(neg_lim, pu[i]) ? neg_lim : pu[i]);";
-    "        uint16_t glu = p16_mul(gx, p16_sigmoid(p16_mul(alpha, gx)));";
-    "        pd[i] = p16_mul(glu, p16_add(uy, PTLF_ONE16));";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_swiglu_clamped(struct ggml_context * ctx, struct ggml_tensor * gate, struct ggml_tensor * up, ptlf_packed_layer_t * ly) {";
-    "    ptlf_graph_check(gate); ptlf_graph_check(up);";
-    "    return ggml_map_custom2(ctx, gate, up, ptlf_graph_swiglu_clamped_op, GGML_N_TASKS_MAX, ly);";
-    "}";
-    "";
-    "static inline void ptlf_graph_moe_combine_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * exp_out, const struct ggml_tensor * weights, int ith, int nth, void * userdata) {";
-    "    (void) shape; (void) userdata;";
-    "    const size_t n = (size_t) exp_out->ne[0];";
-    "    const size_t nk = (size_t) weights->ne[0];";
-    "    const size_t nt = (size_t) weights->ne[1];";
-    "    const size_t total = nt * n;";
-    "    const size_t i0 = total * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = total * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * eo = (const uint16_t *) exp_out->data;";
-    "    const uint16_t * wt = (const uint16_t *) weights->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t idx = i0; idx < i1; ++idx) {";
-    "        const size_t t = idx / n;";
-    "        const size_t c = idx % n;";
-    "        uint16_t acc = 0;";
-    "        for (size_t k = 0; k < nk; ++k) {";
-    "            acc = p16_add(acc, p16_mul(wt[t * nk + k], eo[(t * nk + k) * n + c]));";
-    "        }";
-    "        out[idx] = acc;";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_moe_combine_p16(struct ggml_context * ctx, struct ggml_tensor * exp_out, struct ggml_tensor * weights) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, exp_out->ne[0], weights->ne[1]);";
-    "    return ggml_map_custom3(ctx, shape, exp_out, weights, ptlf_graph_moe_combine_p16_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "/* Pure log-domain PTLF16 Gemma 4 ops (ptlf_gemma4.v): tanh, gelu_tanh, GeGLU, softcap */";
-    "static inline uint16_t p16_tanh(uint16_t x) {";
-    "    return p16_sub(p16_mul(16675, p16_sigmoid(p16_mul(16675, x))), PTLF_ONE16);";
-    "}";
-    "";
-    "static inline uint16_t p16_gelu_tanh(uint16_t x) {";
-    "    uint16_t x3 = p16_mul(x, p16_mul(x, x));";
-    "    uint16_t inner = p16_mul(16271, p16_add(x, p16_mul(15071, x3)));";
-    "    return p16_mul(16083, p16_mul(x, p16_add(PTLF_ONE16, p16_tanh(inner))));";
-    "}";
-    "";
-    "static inline uint16_t p16_geglu(uint16_t gate, uint16_t up) {";
-    "    return p16_mul(p16_gelu_tanh(gate), up);";
-    "}";
-    "";
-    "static inline uint16_t p16_softcap(uint16_t x, uint16_t cap) {";
-    "    return p16_mul(cap, p16_tanh(p16_div(x, cap)));";
-    "}";
-    "";
-    "static inline void ptlf_graph_geglu_op(struct ggml_tensor * dst, const struct ggml_tensor * gate, const struct ggml_tensor * up, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(gate);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * pg = (const uint16_t *) gate->data;";
-    "    const uint16_t * pu = (const uint16_t *) up->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) pd[i] = p16_geglu(pg[i], pu[i]);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_geglu(struct ggml_context * ctx, struct ggml_tensor * gate, struct ggml_tensor * up) {";
-    "    ptlf_graph_check(gate); ptlf_graph_check(up);";
-    "    return ggml_map_custom2(ctx, gate, up, ptlf_graph_geglu_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_softcap_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    const uint16_t cap = *(const uint16_t *) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(x);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * px = (const uint16_t *) x->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) pd[i] = p16_softcap(px[i], cap);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_softcap(struct ggml_context * ctx, struct ggml_tensor * x, uint16_t * cap_ptr) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_softcap_op, GGML_N_TASKS_MAX, cap_ptr);";
-    "}";
-    "";
-    "/* Qwen3.5 full-attention Q-gate split + sigmoid gate (pure log-domain PTLF16) */";
-    "static inline void ptlf_graph_qgate_extract_q_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_full, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;";
-    "    const int64_t n_tok = q_full->ne[1];";
-    "    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;";
-    "    const size_t nh = (size_t) ly->n_head, hd = (size_t) ly->head_dim;";
-    "    const uint16_t * src = (const uint16_t *) q_full->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        for (size_t h = 0; h < nh; ++h) {";
-    "            memcpy(pd + ((size_t) t * nh + h) * hd, src + ((size_t) t * 2 * nh + 2 * h) * hd, hd * sizeof(uint16_t));";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_graph_qgate_extract_g_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_full, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;";
-    "    const int64_t n_tok = q_full->ne[1];";
-    "    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;";
-    "    const size_t nh = (size_t) ly->n_head, hd = (size_t) ly->head_dim;";
-    "    const uint16_t * src = (const uint16_t *) q_full->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        for (size_t h = 0; h < nh; ++h) {";
-    "            memcpy(pd + ((size_t) t * nh + h) * hd, src + ((size_t) t * 2 * nh + 2 * h + 1) * hd, hd * sizeof(uint16_t));";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_graph_mul_sigmoid_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * b, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(dst);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth, i1 = n * (size_t) (ith + 1) / (size_t) nth;";
-    "    const uint16_t * pa = (const uint16_t *) a->data, * pb = (const uint16_t *) b->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) pd[i] = p16_mul(pa[i], p16_sigmoid(pb[i]));";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_mul_sigmoid(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {";
-    "    ptlf_graph_check(a); ptlf_graph_check(b);";
-    "    return ggml_map_custom2(ctx, a, b, ptlf_graph_mul_sigmoid_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_unrot_mul_sigmoid_op(struct ggml_tensor * dst, const struct ggml_tensor * a_rot, const struct ggml_tensor * gate, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const int64_t n_tok = a_rot->ne[1];";
-    "    const size_t n_cols = (size_t) a_rot->ne[0];";
-    "    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;";
-    "    const uint16_t corr5 = had_trib_corr_c(5);";
-    "    const uint16_t * pa = (const uint16_t *) a_rot->data, * pg = (const uint16_t *) gate->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * ar = pa + (size_t) t * n_cols;";
-    "        const uint16_t * gr = pg + (size_t) t * n_cols;";
-    "        uint16_t * dr = pd + (size_t) t * n_cols;";
-    "        for (size_t off = 0; off < n_cols; off += 32) {";
-    "            size_t len = (n_cols - off < 32) ? (n_cols - off) : 32;";
-    "            if (len == 32) {";
-    "                uint16_t tmp[32];";
-    "                for (size_t i = 0; i < 32; ++i) tmp[i] = ar[off + i];";
-    "                p16_fwht(5, tmp);";
-    "                for (size_t i = 0; i < 32; ++i) {";
-    "                    uint16_t v = p16_mul(corr5, p16_shift_rung(-3, tmp[i]));";
-    "                    if ((PTLF_HAD32_SIGN_MASK >> i) & 1U) v = p16_neg(v);";
-    "                    dr[off + i] = p16_mul(v, p16_sigmoid(gr[off + i]));";
-    "                }";
-    "            } else {";
-    "                for (size_t i = 0; i < len; ++i) dr[off + i] = p16_mul(ar[off + i], p16_sigmoid(gr[off + i]));";
-    "            }";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_unrot_mul_sigmoid(struct ggml_context * ctx, struct ggml_tensor * a_rot, struct ggml_tensor * gate) {";
-    "    ptlf_graph_check(a_rot); ptlf_graph_check(gate);";
-    "    return ggml_map_custom2(ctx, a_rot, gate, ptlf_graph_unrot_mul_sigmoid_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "/* Gated DeltaNet / Qwen3.5 recurrent ops (ptlf_deltanet.v, pure log-domain PTLF16) */";
-    "static inline void ptlf_graph_dn_extract_z_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * qkvz, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;";
-    "    const int64_t n_tok = qkvz->ne[1];";
-    "    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;";
-    "    const size_t n_z = (size_t) ly->dn_head_v_dim * (size_t) ly->dn_n_v_heads;";
-    "    const size_t src_cols = (size_t) qkvz->ne[0];";
-    "    const size_t off = src_cols - n_z;";
-    "    const uint16_t * src = (const uint16_t *) qkvz->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        memcpy(pd + (size_t) t * n_z, src + (size_t) t * src_cols + off, n_z * sizeof(uint16_t));";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_graph_dn_concat_ba_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * beta, const struct ggml_tensor * alpha, int ith, int nth, void * userdata) {";
-    "    (void) shape; (void) userdata;";
-    "    const int64_t n_tok = beta->ne[1];";
-    "    const int64_t t0 = n_tok * ith / nth, t1 = n_tok * (ith + 1) / nth;";
-    "    const size_t nh = (size_t) beta->ne[0];";
-    "    const uint16_t * pb = (const uint16_t *) beta->data, * pa = (const uint16_t *) alpha->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        memcpy(pd + (size_t) t * 2 * nh,      pb + (size_t) t * nh, nh * sizeof(uint16_t));";
-    "        memcpy(pd + (size_t) t * 2 * nh + nh, pa + (size_t) t * nh, nh * sizeof(uint16_t));";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_graph_dn_conv_silu_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * qkv, const struct ggml_tensor * t_pos, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    ptlf_packed_layer_t * ly = (ptlf_packed_layer_t *) userdata;";
-    "    const int64_t n_tok = qkv->ne[1];";
-    "    const size_t conv_ch = (size_t) dst->ne[0];";
-    "    const size_t src_cols = (size_t) qkv->ne[0];";
-    "    const int d_conv = ly->dn_d_conv;";
-    "    const int hist_len = d_conv > 1 ? d_conv - 1 : 0;";
-    "    const size_t c0 = conv_ch * (size_t) ith / (size_t) nth;";
-    "    const size_t c1 = conv_ch * (size_t) (ith + 1) / (size_t) nth;";
-    "    const int32_t pos0 = (t_pos && t_pos->data && n_tok > 0) ? ((const int32_t *) t_pos->data)[0] : -1;";
-    "    if (pos0 == 0 && hist_len > 0 && ly->dn_conv_state) {";
-    "        memset(ly->dn_conv_state + c0 * (size_t) hist_len, 0, (c1 - c0) * (size_t) hist_len * sizeof(uint16_t));";
-    "    }";
-    "    const uint16_t * src = (const uint16_t *) qkv->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (size_t c = c0; c < c1; ++c) {";
-    "        uint16_t * st = ly->dn_conv_state ? (ly->dn_conv_state + c * (size_t) hist_len) : NULL;";
-    "        const uint16_t * kw = ly->ssm_conv1d + c * (size_t) d_conv;";
-    "        for (int64_t t = 0; t < n_tok; ++t) {";
-    "            uint16_t x_cur = src[(size_t) t * src_cols + c];";
-    "            uint16_t acc = 0;";
-    "            for (int j = 0; j < hist_len; ++j) {";
-    "                acc = p16_add(acc, p16_mul(st[j], kw[j]));";
-    "            }";
-    "            acc = p16_add(acc, p16_mul(x_cur, kw[hist_len]));";
-    "            pd[(size_t) t * conv_ch + c] = p16_silu(acc);";
-    "            if (hist_len > 0 && st) {";
-    "                for (int j = 0; j + 1 < hist_len; ++j) st[j] = st[j + 1];";
-    "                st[hist_len - 1] = x_cur;";
-    "            }";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline void ptlf_graph_dn_rec_op(struct ggml_tensor * dst, const struct ggml_tensor * z, const struct ggml_tensor * conv_qkv, const struct ggml_tensor * ba, int ith, int nth, void * userdata) {";
-    "    ptlf_packed_layer_t * ly = (ptlf_packed_layer_t *) userdata;";
-    "    const int64_t n_tok = z->ne[1];";
-    "    const int dk = ly->dn_head_k_dim, dv = ly->dn_head_v_dim;";
-    "    const int n_kh = ly->dn_n_k_heads, n_vh = ly->dn_n_v_heads;";
-    "    const size_t key_dim = (size_t) dk * (size_t) n_kh;";
-    "    const size_t val_dim = (size_t) dv * (size_t) n_vh;";
-    "    const size_t conv_ch = (size_t) conv_qkv->ne[0];";
-    "    const int h0 = n_vh * ith / nth, h1 = n_vh * (ith + 1) / nth;";
-    "    const int32_t pos0 = (ly->t_pos_cur && ly->t_pos_cur->data && n_tok > 0) ? ((const int32_t *) ly->t_pos_cur->data)[0] : -1;";
-    "    const uint16_t inv_sqrt_dk = p16_inv_sqrt_dim(dk);";
-    "    const uint16_t inv_dv = p16_div(PTLF_ONE16, p16_of_pos_int(dv));";
-    "    const int max_d = dk > dv ? dk : dv;";
-    "    uint16_t q_stk[256], k_stk[256], y_stk[256], p_stk[256];";
-    "    uint16_t * q_buf = (dk <= 256) ? q_stk : (uint16_t *) malloc((size_t) dk * sizeof(uint16_t));";
-    "    uint16_t * k_buf = (dk <= 256) ? k_stk : (uint16_t *) malloc((size_t) dk * sizeof(uint16_t));";
-    "    uint16_t * y_buf = (dv <= 256) ? y_stk : (uint16_t *) malloc((size_t) dv * sizeof(uint16_t));";
-    "    uint16_t * p_buf = (max_d <= 256) ? p_stk : (uint16_t *) malloc((size_t) max_d * sizeof(uint16_t));";
-    "    const uint16_t * p_conv = (const uint16_t *) conv_qkv->data;";
-    "    const uint16_t * p_z    = (const uint16_t *) z->data;";
-    "    const uint16_t * p_ba   = (const uint16_t *) ba->data;";
-    "    uint16_t * p_dst        = (uint16_t *) dst->data;";
-    "    for (int h = h0; h < h1; ++h) {";
-    "        const int hk = h % n_kh;";
-    "        uint16_t * S_h = ly->dn_rec_state + (size_t) h * (size_t) dk * (size_t) dv;";
-    "        if (pos0 == 0) {";
-    "            memset(S_h, 0, (size_t) dk * (size_t) dv * sizeof(uint16_t));";
-    "        }";
-    "        for (int64_t t = 0; t < n_tok; ++t) {";
-    "            const uint16_t * crow = p_conv + (size_t) t * conv_ch;";
-    "            const uint16_t * q_in = crow + (size_t) hk * (size_t) dk;";
-    "            const uint16_t * k_in = crow + key_dim + (size_t) hk * (size_t) dk;";
-    "            const uint16_t * v_in = crow + 2 * key_dim + (size_t) h * (size_t) dv;";
-    "            const uint16_t * z_in = p_z + (size_t) t * val_dim + (size_t) h * (size_t) dv;";
-    "            const uint16_t * bar  = p_ba + (size_t) t * (size_t) (2 * n_vh);";
-    "            uint16_t beta = p16_sigmoid(bar[h]);";
-    "            uint16_t alpha_b = ly->ssm_dt ? p16_add(bar[n_vh + h], ly->ssm_dt[h]) : bar[n_vh + h];";
-    "            uint16_t g = p16_mul(ly->ssm_a[h], p16_softplus(alpha_b));";
-    "            uint16_t decay = p16_exp(g);";
-    "            for (int i = 0; i < dk; ++i) p_buf[i] = p16_mul(q_in[i], q_in[i]);";
-    "            uint16_t q_sc = p16_mul(p16_rsqrt(p16_add(ptlf_p16_sum_n_vec(p_buf, (size_t) dk), ly->dn_eps)), inv_sqrt_dk);";
-    "            for (int i = 0; i < dk; ++i) q_buf[i] = p16_mul(q_in[i], q_sc);";
-    "            for (int i = 0; i < dk; ++i) p_buf[i] = p16_mul(k_in[i], k_in[i]);";
-    "            uint16_t k_inv = p16_rsqrt(p16_add(ptlf_p16_sum_n_vec(p_buf, (size_t) dk), ly->dn_eps));";
-    "            for (int i = 0; i < dk; ++i) k_buf[i] = p16_mul(k_in[i], k_inv);";
-    "            for (int j = 0; j < dv; ++j) {";
-    "                uint16_t * row = S_h + (size_t) j * (size_t) dk;";
-    "                for (int i = 0; i < dk; ++i) { row[i] = p16_mul(row[i], decay); p_buf[i] = p16_mul(row[i], k_buf[i]); }";
-    "                uint16_t v_pred = ptlf_p16_sum_n_vec(p_buf, (size_t) dk);";
-    "                uint16_t delta_j = p16_mul(beta, p16_sub(v_in[j], v_pred));";
-    "                for (int i = 0; i < dk; ++i) { row[i] = p16_add(row[i], p16_mul(k_buf[i], delta_j)); p_buf[i] = p16_mul(row[i], q_buf[i]); }";
-    "                y_buf[j] = ptlf_p16_sum_n_vec(p_buf, (size_t) dk);";
-    "            }";
-    "            for (int j = 0; j < dv; ++j) p_buf[j] = p16_mul(y_buf[j], y_buf[j]);";
-    "            uint16_t y_irms = p16_rsqrt(p16_add(p16_mul(ptlf_p16_sum_n_vec(p_buf, (size_t) dv), inv_dv), ly->dn_eps));";
-    "            uint16_t * drow = p_dst + (size_t) t * val_dim + (size_t) h * (size_t) dv;";
-    "            for (int j = 0; j < dv; ++j) {";
-    "                uint16_t yn = p16_mul(y_buf[j], y_irms);";
-    "                if (ly->ssm_norm) yn = p16_mul(yn, ly->ssm_norm[j]);";
-    "                drow[j] = p16_mul(yn, p16_silu(z_in[j]));";
-    "            }";
-    "        }";
-    "    }";
-    "    if (q_buf != q_stk) free(q_buf);";
-    "    if (k_buf != k_stk) free(k_buf);";
-    "    if (y_buf != y_stk) free(y_buf);";
-    "    if (p_buf != p_stk) free(p_buf);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_deltanet(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * qkv_in, struct ggml_tensor * z, struct ggml_tensor * ba, struct ggml_tensor * t_pos) {";
-    "    ptlf_graph_check(qkv_in); ptlf_graph_check(z); ptlf_graph_check(ba);";
-    "    const int64_t conv_ch = (int64_t) ly->dn_head_k_dim * (int64_t) ly->dn_n_k_heads * 2 + (int64_t) ly->dn_head_v_dim * (int64_t) ly->dn_n_v_heads;";
-    "    struct ggml_tensor * conv_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, conv_ch, qkv_in->ne[1]);";
-    "    struct ggml_tensor * conv_qkv = ggml_map_custom3(ctx, conv_shape, qkv_in, t_pos, ptlf_graph_dn_conv_silu_op, GGML_N_TASKS_MAX, ly);";
-    "    return ggml_map_custom3(ctx, z, conv_qkv, ba, ptlf_graph_dn_rec_op, GGML_N_TASKS_MAX, ly);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rmsnorm_p16(struct ggml_context * ctx, struct ggml_tensor * x, ptlf_rmsnorm_args_t * args);";
-    "static inline struct ggml_tensor * ptlf_graph_native_gemm(struct ggml_context * ctx, ptlf_native_tensor_t * W, struct ggml_tensor * x);";
-    "static inline struct ggml_tensor * ptlf_graph_embed_p16(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens);";
-    "";
-    "/* Pure log-domain PTLF16 ops for AltUp, Laurel, PLE, and Dual-FFN MoE */";
-    "static inline void ptlf_graph_scale_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    const uint16_t s = (uint16_t)(uintptr_t) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(x);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * src = (const uint16_t *) x->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) out[i] = p16_mul(src[i], s);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_scale_p16(struct ggml_context * ctx, struct ggml_tensor * x, uint16_t s) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_scale_p16_op, GGML_N_TASKS_MAX, (void *)(uintptr_t) s);";
-    "}";
-    "";
-    "static inline void ptlf_graph_mul_row_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    const uint16_t * vec = (const uint16_t *) userdata;";
-    "    const size_t ne0 = (size_t) x->ne[0];";
-    "    const size_t nrows = (size_t) ggml_nrows(x);";
-    "    const size_t r0 = nrows * (size_t) ith / (size_t) nth;";
-    "    const size_t r1 = nrows * (size_t)(ith + 1) / (size_t) nth;";
-    "    for (size_t r = r0; r < r1; ++r) {";
-    "        ptlf_p16_mul_vec((uint16_t *) dst->data + r * ne0, (const uint16_t *) x->data + r * ne0, vec, ne0);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_mul_row_p16(struct ggml_context * ctx, struct ggml_tensor * x, const uint16_t * vec) {";
-    "    ptlf_graph_check(x);";
-    "    if (!vec) return x;";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_mul_row_p16_op, GGML_N_TASKS_MAX, (void *)(intptr_t) vec);";
-    "}";
-    "";
-    "static inline void ptlf_graph_tanh_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(x);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * src = (const uint16_t *) x->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) out[i] = p16_tanh(src[i]);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_tanh_p16(struct ggml_context * ctx, struct ggml_tensor * x) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_tanh_p16_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_gelu_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(x);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * src = (const uint16_t *) x->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) out[i] = p16_gelu_tanh(src[i]);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_gelu_p16(struct ggml_context * ctx, struct ggml_tensor * x) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_gelu_p16_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_add_one_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const size_t n = (size_t) ggml_nelements(x);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * src = (const uint16_t *) x->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) out[i] = p16_add(src[i], PTLF_ONE16);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_add_one_p16(struct ggml_context * ctx, struct ggml_tensor * x) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_add_one_p16_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_add_scale_inv_sqrt2_op(struct ggml_tensor * dst, const struct ggml_tensor * a, const struct ggml_tensor * b, int ith, int nth, void * userdata) {";
-    "    (void) userdata;";
-    "    const uint16_t inv_sq2 = p16_rsqrt(p16_of_pos_int(2));";
-    "    const size_t n = (size_t) ggml_nelements(a);";
-    "    const size_t i0 = n * (size_t) ith / (size_t) nth;";
-    "    const size_t i1 = n * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * pa = (const uint16_t *) a->data;";
-    "    const uint16_t * pb = (const uint16_t *) b->data;";
-    "    uint16_t * pd = (uint16_t *) dst->data;";
-    "    for (size_t i = i0; i < i1; ++i) pd[i] = p16_mul(p16_add(pa[i], pb[i]), inv_sq2);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_add_scale_inv_sqrt2(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {";
-    "    ptlf_graph_check(a); ptlf_graph_check(b);";
-    "    return ggml_map_custom2(ctx, a, b, ptlf_graph_add_scale_inv_sqrt2_op, GGML_N_TASKS_MAX, NULL);";
-    "}";
-    "";
-    "static inline void ptlf_graph_ple_combine_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * proj, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const size_t d_ple = (size_t) pm->n_embd_per_layer;";
-    "    const size_t n_lay = (size_t) pm->n_layer;";
-    "    const size_t n_tok = (size_t) t_tokens->ne[0];";
-    "    const size_t total = n_lay * n_tok;";
-    "    const size_t j0 = total * (size_t) ith / (size_t) nth;";
-    "    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;";
-    "    const int32_t * toks = (const int32_t *) t_tokens->data;";
-    "    const uint16_t tok_sc  = p16_sqrt(p16_of_pos_int((int32_t) d_ple));";
-    "    const uint16_t proj_sc = p16_rsqrt(p16_of_pos_int((int32_t) pm->n_embd));";
-    "    const uint16_t inv_sq2 = p16_rsqrt(p16_of_pos_int(2));";
-    "    const uint16_t d_p16   = p16_of_pos_int((int32_t) d_ple);";
-    "    uint16_t * tmp = (uint16_t *) malloc(d_ple * sizeof(uint16_t));";
-    "    uint16_t * sq  = (uint16_t *) malloc(d_ple * sizeof(uint16_t));";
-    "    for (size_t j = j0; j < j1; ++j) {";
-    "        const size_t l = j / n_tok;";
-    "        const size_t t = j % n_tok;";
-    "        const uint16_t * p_src = (const uint16_t *) proj->data + (t * n_lay + l) * d_ple;";
-    "        for (size_t c = 0; c < d_ple; ++c) tmp[c] = p16_mul(p_src[c], proj_sc);";
-    "        ptlf_p16_mul_vec(sq, tmp, tmp, d_ple);";
-    "        uint16_t mean_sq = p16_div(p16_sum_n(sq, d_ple), d_p16);";
-    "        uint16_t irms = p16_rsqrt(p16_add(mean_sq, pm->eps_p16));";
-    "        for (size_t c = 0; c < d_ple; ++c) tmp[c] = p16_mul(tmp[c], irms);";
-    "        if (pm->per_layer_proj_norm) ptlf_p16_mul_vec(tmp, tmp, pm->per_layer_proj_norm, d_ple);";
-    "        const uint16_t * e_src = pm->per_layer_tok_embd + ((size_t) toks[t] * n_lay + l) * d_ple;";
-    "        uint16_t * out = (uint16_t *) dst->data + (l * n_tok + t) * d_ple;";
-    "        for (size_t c = 0; c < d_ple; ++c) {";
-    "            out[c] = p16_mul(p16_add(tmp[c], p16_mul(e_src[c], tok_sc)), inv_sq2);";
-    "        }";
-    "    }";
-    "    free(sq);";
-    "    free(tmp);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_ple_precompute(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * x0, struct ggml_tensor * t_tokens) {";
-    "    struct ggml_tensor * proj = ptlf_graph_native_gemm(ctx, &pm->per_layer_model_proj_raw, x0);";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd_per_layer, t_tokens->ne[0] * pm->n_layer);";
-    "    return ggml_map_custom3(ctx, shape, proj, t_tokens, ptlf_graph_ple_combine_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_altup_expand_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x0, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const size_t n_embd = (size_t) pm->n_embd;";
-    "    const size_t n_tok  = (size_t) x0->ne[1];";
-    "    const size_t n_alt  = (size_t) pm->n_altup;";
-    "    const size_t t0 = n_tok * (size_t) ith / (size_t) nth;";
-    "    const size_t t1 = n_tok * (size_t)(ith + 1) / (size_t) nth;";
-    "    uint16_t * sq  = (uint16_t *) malloc(n_embd * sizeof(uint16_t));";
-    "    uint16_t * tmp = (uint16_t *) malloc(n_embd * sizeof(uint16_t));";
-    "    for (size_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * xt = (const uint16_t *) x0->data + t * n_embd;";
-    "        uint16_t * dst0 = (uint16_t *) dst->data + t * n_embd;";
-    "        memcpy(dst0, xt, n_embd * sizeof(uint16_t));";
-    "        ptlf_p16_mul_vec(sq, xt, xt, n_embd);";
-    "        uint16_t target_mag = p16_sqrt(p16_sum_n(sq, n_embd));";
-    "        for (size_t s = 1; s < n_alt; ++s) {";
-    "            const uint16_t * W = pm->altup_proj_raw.data + (s - 1) * n_embd * n_embd;";
-    "            for (size_t r = 0; r < n_embd; ++r) tmp[r] = ptlf_p16_dot_vec(W + r * n_embd, xt, n_embd);";
-    "            ptlf_p16_mul_vec(sq, tmp, tmp, n_embd);";
-    "            uint16_t new_mag = p16_sqrt(p16_sum_n(sq, n_embd));";
-    "            uint16_t sc = (p16_code_r(new_mag) != 0) ? p16_div(target_mag, new_mag) : PTLF_ONE16;";
-    "            uint16_t * dst_s = (uint16_t *) dst->data + (s * n_tok + t) * n_embd;";
-    "            for (size_t c = 0; c < n_embd; ++c) dst_s[c] = p16_mul(tmp[c], sc);";
-    "        }";
-    "    }";
-    "    free(tmp);";
-    "    free(sq);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_altup_expand(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * x0) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd, x0->ne[1] * pm->n_altup);";
-    "    return ggml_map_custom2(ctx, shape, x0, ptlf_graph_altup_expand_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_altup_predict_mix_op(struct ggml_tensor * dst, const struct ggml_tensor * streams, const struct ggml_tensor * all_coefs, int ith, int nth, void * userdata) {";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const size_t n_embd = (size_t) pm->n_embd;";
-    "    const size_t n_alt  = (size_t) pm->n_altup;";
-    "    const size_t n_tok  = (size_t) all_coefs->ne[1];";
-    "    const size_t total  = n_alt * n_tok;";
-    "    const size_t j0 = total * (size_t) ith / (size_t) nth;";
-    "    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * src = (const uint16_t *) streams->data;";
-    "    const uint16_t * cf  = (const uint16_t *) all_coefs->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t idx = j0; idx < j1; ++idx) {";
-    "        const size_t s = idx / n_tok;";
-    "        const size_t t = idx % n_tok;";
-    "        const uint16_t * cf_row = cf + (t * n_alt + s) * n_alt;";
-    "        uint16_t * out_row = out + (s * n_tok + t) * n_embd;";
-    "        for (size_t c = 0; c < n_embd; ++c) {";
-    "            uint16_t acc = 0;";
-    "            for (size_t j = 0; j < n_alt; ++j) {";
-    "                acc = p16_add(acc, p16_mul(cf_row[j], src[(j * n_tok + t) * n_embd + c]));";
-    "            }";
-    "            out_row[c] = p16_add(src[(s * n_tok + t) * n_embd + c], acc);";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_altup_router_modalities(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * x) {";
-    "    ly->altup_router_norm_args.n_cols = (size_t) pm->n_embd; ly->altup_router_norm_args.eps = pm->eps_p16; ly->altup_router_norm_args.gamma = ly->altup_router_norm;";
-    "    struct ggml_tensor * r_in = ptlf_graph_rmsnorm_p16(ctx, x, &ly->altup_router_norm_args);";
-    "    r_in = ptlf_graph_scale_p16(ctx, r_in, p16_div(PTLF_ONE16, p16_of_pos_int((int32_t) pm->n_embd)));";
-    "    return ptlf_graph_tanh_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->altup_router_raw, r_in));";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_altup_predict(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * streams, int32_t n_tok) {";
-    "    struct ggml_tensor * act = ggml_view_2d(ctx, streams, pm->n_embd, n_tok, streams->nb[1], (size_t) pm->i_altup_act * (size_t) n_tok * streams->nb[1]);";
-    "    struct ggml_tensor * mod = ptlf_graph_altup_router_modalities(ctx, pm, ly, act);";
-    "    struct ggml_tensor * coefs = ptlf_graph_native_gemm(ctx, &ly->altup_predict_coef_raw, mod);";
-    "    return ggml_map_custom2(ctx, streams, coefs, ptlf_graph_altup_predict_mix_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_altup_correct_mix_op(struct ggml_tensor * dst, const struct ggml_tensor * preds, const struct ggml_tensor * activated, const struct ggml_tensor * all_coefs, int ith, int nth, void * userdata) {";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const size_t n_embd = (size_t) pm->n_embd;";
-    "    const size_t n_alt  = (size_t) pm->n_altup;";
-    "    const size_t i_act  = (size_t) pm->i_altup_act;";
-    "    const size_t n_tok  = (size_t) activated->ne[1];";
-    "    const size_t total  = n_alt * n_tok;";
-    "    const size_t j0 = total * (size_t) ith / (size_t) nth;";
-    "    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * pr = (const uint16_t *) preds->data;";
-    "    const uint16_t * ac = (const uint16_t *) activated->data;";
-    "    const uint16_t * cf = (const uint16_t *) all_coefs->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t idx = j0; idx < j1; ++idx) {";
-    "        const size_t s = idx / n_tok;";
-    "        const size_t t = idx % n_tok;";
-    "        const uint16_t coef = cf[t * n_alt + s];";
-    "        const uint16_t * pr_act = pr + (i_act * n_tok + t) * n_embd;";
-    "        const uint16_t * pr_s   = pr + (s * n_tok + t) * n_embd;";
-    "        const uint16_t * ac_t   = ac + t * n_embd;";
-    "        uint16_t * out_s = out + (s * n_tok + t) * n_embd;";
-    "        for (size_t c = 0; c < n_embd; ++c) {";
-    "            uint16_t innov = p16_sub(ac_t[c], pr_act[c]);";
-    "            out_s[c] = p16_add(pr_s[c], p16_mul(innov, coef));";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_altup_correct(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * preds, struct ggml_tensor * activated) {";
-    "    struct ggml_tensor * mod = ptlf_graph_altup_router_modalities(ctx, pm, ly, activated);";
-    "    struct ggml_tensor * coefs = ptlf_graph_add_one_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->altup_correct_coef_raw, mod));";
-    "    return ggml_map_custom3(ctx, preds, activated, coefs, ptlf_graph_altup_correct_mix_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_altup_ple_add_op(struct ggml_tensor * dst, const struct ggml_tensor * corrected, const struct ggml_tensor * ple_out, int ith, int nth, void * userdata) {";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const size_t n_embd = (size_t) pm->n_embd;";
-    "    const size_t n_alt  = (size_t) pm->n_altup;";
-    "    const size_t n_tok  = (size_t) ple_out->ne[1];";
-    "    const size_t total  = n_alt * n_tok;";
-    "    const size_t j0 = total * (size_t) ith / (size_t) nth;";
-    "    const size_t j1 = total * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t * src = (const uint16_t *) corrected->data;";
-    "    const uint16_t * ple = (const uint16_t *) ple_out->data;";
-    "    uint16_t * out = (uint16_t *) dst->data;";
-    "    for (size_t idx = j0; idx < j1; ++idx) {";
-    "        const size_t s = idx / n_tok;";
-    "        const size_t t = idx % n_tok;";
-    "        const uint16_t * src_s = src + (s * n_tok + t) * n_embd;";
-    "        uint16_t * out_s = out + (s * n_tok + t) * n_embd;";
-    "        if (s == 0) {";
-    "            memcpy(out_s, src_s, n_embd * sizeof(uint16_t));";
-    "        } else {";
-    "            ptlf_p16_add_vec(out_s, src_s, ple + t * n_embd, n_embd);";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_altup_ple_add(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * corrected, struct ggml_tensor * ple_out) {";
-    "    return ggml_map_custom2(ctx, corrected, ple_out, ptlf_graph_altup_ple_add_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_altup_unembed_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * streams, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const size_t n_embd = (size_t) pm->n_embd;";
-    "    const size_t n_alt  = (size_t) pm->n_altup;";
-    "    const size_t i_act  = (size_t) pm->i_altup_act;";
-    "    const size_t n_tok  = (size_t) dst->ne[1];";
-    "    const size_t t0 = n_tok * (size_t) ith / (size_t) nth;";
-    "    const size_t t1 = n_tok * (size_t)(ith + 1) / (size_t) nth;";
-    "    const uint16_t inv_n = p16_div(PTLF_ONE16, p16_of_pos_int((int32_t) n_alt));";
-    "    uint16_t * sq  = (uint16_t *) malloc(n_embd * sizeof(uint16_t));";
-    "    uint16_t * tmp = (uint16_t *) malloc(n_embd * sizeof(uint16_t));";
-    "    uint16_t * acc = (uint16_t *) malloc(n_embd * sizeof(uint16_t));";
-    "    for (size_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * act = (const uint16_t *) streams->data + (i_act * n_tok + t) * n_embd;";
-    "        ptlf_p16_mul_vec(sq, act, act, n_embd);";
-    "        uint16_t target_mag = p16_sqrt(p16_sum_n(sq, n_embd));";
-    "        const uint16_t * s0 = (const uint16_t *) streams->data + t * n_embd;";
-    "        memcpy(acc, s0, n_embd * sizeof(uint16_t));";
-    "        for (size_t s = 1; s < n_alt; ++s) {";
-    "            const uint16_t * st = (const uint16_t *) streams->data + (s * n_tok + t) * n_embd;";
-    "            const uint16_t * W  = pm->altup_unembd_proj_raw.data + (s - 1) * n_embd * n_embd;";
-    "            for (size_t r = 0; r < n_embd; ++r) tmp[r] = ptlf_p16_dot_vec(W + r * n_embd, st, n_embd);";
-    "            ptlf_p16_mul_vec(sq, tmp, tmp, n_embd);";
-    "            uint16_t new_mag = p16_sqrt(p16_sum_n(sq, n_embd));";
-    "            uint16_t sc = (p16_code_r(new_mag) != 0) ? p16_div(target_mag, new_mag) : PTLF_ONE16;";
-    "            for (size_t c = 0; c < n_embd; ++c) acc[c] = p16_add(acc[c], p16_mul(tmp[c], sc));";
-    "        }";
-    "        uint16_t * out_t = (uint16_t *) dst->data + t * n_embd;";
-    "        for (size_t c = 0; c < n_embd; ++c) out_t[c] = p16_mul(acc[c], inv_n);";
-    "    }";
-    "    free(acc);";
-    "    free(tmp);";
-    "    free(sq);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_altup_unembed(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * streams, int32_t n_tok) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd, n_tok);";
-    "    return ggml_map_custom2(ctx, shape, streams, ptlf_graph_altup_unembed_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_laurel(struct ggml_context * ctx, ptlf_packed_model_t * pm, ptlf_packed_layer_t * ly, struct ggml_tensor * x_norm) {";
-    "    struct ggml_tensor * h = ptlf_graph_native_gemm(ctx, &ly->laurel_l_raw, x_norm);";
-    "    h = ptlf_graph_native_gemm(ctx, &ly->laurel_r_raw, h);";
-    "    if (ly->laurel_post_norm) {";
-    "        ly->laurel_post_norm_args.n_cols = (size_t) pm->n_embd; ly->laurel_post_norm_args.eps = pm->eps_p16; ly->laurel_post_norm_args.gamma = ly->laurel_post_norm;";
-    "        h = ptlf_graph_rmsnorm_p16(ctx, h, &ly->laurel_post_norm_args);";
-    "    }";
-    "    return ptlf_graph_add(ctx, h, x_norm);";
-    "}";
-    "";
-    "/* Full LLaMA/Qwen2/Qwen3/Gemma3n/Gemma4/MoE ggml_cgraph builder using Coq-emitted PTLF ops */";
-    "static inline struct ggml_tensor * ptlf_llama_build_graph(";
-    "        struct ggml_context * ctx, ptlf_packed_model_t * pm,";
-    "        struct ggml_tensor * t_tokens, struct ggml_tensor * t_pos,";
-    "        int64_t n_tokens, int64_t n_outputs) {";
-    "    const int has_altup = (pm->n_altup > 1 && pm->altup_proj_raw.data != NULL);";
-    "    const int has_ple   = (pm->per_layer_tok_embd != NULL && pm->n_embd_per_layer > 0);";
-    "    int need_p16 = has_ple;";
-    "    for (int l = 0; l < pm->n_layer; ++l) {";
-    "        if (pm->layers[l].laurel_l_raw.data || pm->layers[l].out_scale) need_p16 = 1;";
-    "    }";
-    "    struct ggml_tensor * x0_p16 = (has_altup || need_p16) ? ptlf_graph_embed_p16(ctx, pm, t_tokens, n_tokens) : NULL;";
-    "    struct ggml_tensor * inp_per_layer = has_ple ? ptlf_graph_ple_precompute(ctx, pm, x0_p16, t_tokens) : NULL;";
-    "    struct ggml_tensor * streams = has_altup ? ptlf_graph_altup_expand(ctx, pm, x0_p16) : NULL;";
-    "    struct ggml_tensor * x_p16   = (!has_altup && need_p16) ? x0_p16 : NULL;";
-    "    struct ggml_tensor * x_m7    = has_altup ? NULL : ptlf_graph_embed_m7(ctx, pm, t_tokens, n_tokens);";
-    "    struct ggml_tensor ** kv_syncs = (struct ggml_tensor **) calloc((size_t)(pm->n_layer > 0 ? pm->n_layer : 1), sizeof(struct ggml_tensor *));";
-    "    pm->rope_args.head_dim = pm->head_dim;";
-    "    pm->rope_args.n_rot = pm->n_rot;";
-    "    pm->rope_args.rope_type = pm->rope_type;";
-    "    pm->rope_args.rope_step = pm->rope_step;";
-    "    pm->rope_args.sin_qtr = pm->sin_qtr;";
-    "";
-    "    for (int l = 0; l < pm->n_layer; ++l) {";
-    "        ptlf_packed_layer_t * ly = &pm->layers[l];";
-    "        ly->t_pos_cur = t_pos;";
-    "        struct ggml_tensor * preds = NULL;";
-    "        struct ggml_tensor * act_pred = NULL;";
-    "        if (has_altup) {";
-    "            preds = ptlf_graph_altup_predict(ctx, pm, ly, streams, (int32_t) n_tokens);";
-    "            act_pred = ggml_view_2d(ctx, preds, pm->n_embd, n_tokens, preds->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * preds->nb[1]);";
-    "            x_m7 = ptlf_graph_pack_m7(ctx, act_pred);";
-    "        }";
-    "        ly->attn_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_norm_args.eps = pm->eps_p16;";
-    "        struct ggml_tensor * s_attn = ptlf_graph_rms_scale_m7(ctx, x_m7, &ly->attn_norm_args);";
-    "        struct ggml_tensor * laurel_out = NULL;";
-    "        if (ly->laurel_l_raw.data && ly->laurel_r_raw.data) {";
-    "            ly->attn_norm_args.gamma = ly->attn_norm;";
-    "            struct ggml_tensor * ln_in = ptlf_graph_rmsnorm_p16(ctx, has_altup ? act_pred : x_p16, &ly->attn_norm_args);";
-    "            laurel_out = ptlf_graph_laurel(ctx, pm, ly, ln_in);";
-    "        }";
-    "        struct ggml_tensor * attn_out = NULL;";
-    "        if (ly->is_recr) {";
-    "            struct ggml_tensor * qkv_in = NULL;";
-    "            struct ggml_tensor * z_dn = NULL;";
-    "            if (ly->wqkv_z.n_rows > 0) {";
-    "                qkv_in = ptlf_graph_gemm_scaled(ctx, &ly->wqkv_z, x_m7, s_attn);";
-    "                struct ggml_tensor * z_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->dn_head_v_dim * (int64_t) ly->dn_n_v_heads, qkv_in->ne[1]);";
-    "                z_dn = ggml_map_custom2(ctx, z_shape, qkv_in, ptlf_graph_dn_extract_z_op, GGML_N_TASKS_MAX, ly);";
-    "            } else {";
-    "                qkv_in = ptlf_graph_gemm_scaled(ctx, &ly->wqkv,      x_m7, s_attn);";
-    "                z_dn   = ptlf_graph_gemm_scaled(ctx, &ly->wqkv_gate, x_m7, s_attn);";
-    "            }";
-    "            struct ggml_tensor * ba_dn = NULL;";
-    "            if (ly->ssm_ba.n_rows > 0) {";
-    "                ba_dn = ptlf_graph_gemm_scaled(ctx, &ly->ssm_ba, x_m7, s_attn);";
-    "            } else {";
-    "                struct ggml_tensor * beta_dn  = ptlf_graph_gemm_scaled(ctx, &ly->ssm_beta,  x_m7, s_attn);";
-    "                struct ggml_tensor * alpha_dn = ptlf_graph_gemm_scaled(ctx, &ly->ssm_alpha, x_m7, s_attn);";
-    "                struct ggml_tensor * ba_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) 2 * ly->dn_n_v_heads, beta_dn->ne[1]);";
-    "                ba_dn = ggml_map_custom3(ctx, ba_shape, beta_dn, alpha_dn, ptlf_graph_dn_concat_ba_op, GGML_N_TASKS_MAX, NULL);";
-    "            }";
-    "            struct ggml_tensor * dn_ctx = ptlf_graph_deltanet(ctx, ly, qkv_in, z_dn, ba_dn, t_pos);";
-    "            struct ggml_tensor * dn_m7  = ptlf_graph_pack_m7(ctx, dn_ctx);";
-    "            attn_out = ptlf_graph_gemm(ctx, &ly->ssm_out, dn_m7);";
-    "        } else {";
-    "            struct ggml_tensor * q = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wq, x_m7, s_attn), ly->bq);";
-    "            struct ggml_tensor * q_gate = NULL;";
-    "            if (ly->has_q_gate) {";
-    "                struct ggml_tensor * q_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);";
-    "                struct ggml_tensor * g_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);";
-    "                q_gate = ggml_map_custom2(ctx, g_shape, q, ptlf_graph_qgate_extract_g_op, GGML_N_TASKS_MAX, ly);";
-    "                q      = ggml_map_custom2(ctx, q_shape, q, ptlf_graph_qgate_extract_q_op, GGML_N_TASKS_MAX, ly);";
-    "            }";
-    "            if (ly->attn_q_norm) {";
-    "                ly->q_norm_args.n_cols = (size_t) ly->head_dim; ly->q_norm_args.eps = pm->eps_p16; ly->q_norm_args.gamma = ly->attn_q_norm;";
-    "                q = ptlf_graph_rmsnorm_head_p16(ctx, q, &ly->q_norm_args);";
-    "            }";
-    "            q = ptlf_graph_rope_pos(ctx, q, t_pos, &pm->rope_args);";
-    "            struct ggml_tensor * attn_ctx = NULL;";
-    "            if (ly->kv_src_layer >= 0 && ly->kv_src_layer < l) {";
-    "                attn_ctx = ptlf_graph_radix_attn_shared(ctx, ly, q, kv_syncs[ly->kv_src_layer]);";
-    "            } else {";
-    "                struct ggml_tensor * k = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wk, x_m7, s_attn), ly->bk);";
-    "                struct ggml_tensor * v = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->wv, x_m7, s_attn), ly->bv);";
-    "                if (ly->attn_k_norm) {";
-    "                    ly->k_norm_args.n_cols = (size_t) ly->head_dim; ly->k_norm_args.eps = pm->eps_p16; ly->k_norm_args.gamma = ly->attn_k_norm;";
-    "                    k = ptlf_graph_rmsnorm_head_p16(ctx, k, &ly->k_norm_args);";
-    "                }";
-    "                k = ptlf_graph_rope_pos(ctx, k, t_pos, &pm->rope_args);";
-    "                attn_ctx = ptlf_graph_radix_attn_with_sync(ctx, ly, q, k, v, t_tokens, &kv_syncs[l]);";
-    "            }";
-    "            struct ggml_tensor * ctx_m7   = q_gate ? ptlf_graph_pack_m7(ctx, ptlf_graph_unrot_mul_sigmoid(ctx, attn_ctx, q_gate)) : ptlf_graph_of_rot_m7(ctx, attn_ctx);";
-    "            attn_out = ptlf_graph_bias_add(ctx, ptlf_graph_gemm(ctx, &ly->wo, ctx_m7), ly->bo);";
-    "        }";
-    "        if (ly->attn_post_norm) {";
-    "            ly->attn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_post_norm_args.eps = pm->eps_p16; ly->attn_post_norm_args.gamma = ly->attn_post_norm;";
-    "            attn_out = ptlf_graph_rmsnorm_p16(ctx, attn_out, &ly->attn_post_norm_args);";
-    "        }";
-    "        struct ggml_tensor * attn_laurel = NULL;";
-    "        if (laurel_out) {";
-    "            struct ggml_tensor * cur_p16 = ptlf_graph_add(ctx, has_altup ? act_pred : x_p16, attn_out);";
-    "            attn_laurel = ptlf_graph_add_scale_inv_sqrt2(ctx, cur_p16, laurel_out);";
-    "            x_m7 = ptlf_graph_pack_m7(ctx, attn_laurel);";
-    "            if (!has_altup && x_p16) x_p16 = attn_laurel;";
-    "        } else if (has_altup) {";
-    "            attn_laurel = ptlf_graph_add(ctx, act_pred, attn_out);";
-    "            x_m7 = ptlf_graph_pack_m7(ctx, attn_laurel);";
-    "        } else {";
-    "            x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, attn_out);";
-    "            if (x_p16) x_p16 = ptlf_graph_add(ctx, x_p16, attn_out);";
-    "        }";
-    "";
-    "        ly->ffn_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_norm_args.eps = pm->eps_p16;";
-    "        struct ggml_tensor * s_ffn = ptlf_graph_rms_scale_m7(ctx, x_m7, &ly->ffn_norm_args);";
-    "        struct ggml_tensor * ff_out = NULL;";
-    "        if (ly->n_expert > 0) {";
-    "            ly->moe_route_args.n_expert_used = ly->n_expert_used;";
-    "            ly->moe_route_args.norm_weights  = ly->moe_norm_weights;";
-    "            struct ggml_tensor * s_router = ly->ffn_gate_inp_s ? ptlf_graph_scale_p16(ctx, s_ffn, p16_rsqrt(p16_of_pos_int((int32_t) pm->n_embd))) : s_ffn;";
-    "            struct ggml_tensor * r_logits = ptlf_graph_bias_add(ctx, ptlf_graph_gemm_scaled(ctx, &ly->ffn_gate_inp, x_m7, s_router), ly->ffn_gate_inp_b);";
-    "            struct ggml_tensor * r_weights = NULL;";
-    "            struct ggml_tensor * r_ids = ptlf_graph_moe_route_p16(ctx, r_logits, &ly->moe_route_args, &r_weights);";
-    "            struct ggml_tensor * gate   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_gate_exps, x_m7, r_ids), s_ffn), r_ids, ly->w_gate_exps_b);";
-    "            struct ggml_tensor * up     = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_up_exps,   x_m7, r_ids), s_ffn), r_ids, ly->w_up_exps_b);";
-    "            struct ggml_tensor * ff_h   = ly->swiglu_limit ? ptlf_graph_swiglu_clamped(ctx, gate, up, ly) : (ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up));";
-    "            struct ggml_tensor * ff_m7  = ptlf_graph_pack_m7(ctx, ff_h);";
-    "            struct ggml_tensor * down   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_m32(ctx, &ly->w_down_exps, ff_m7, r_ids), r_ids, ly->w_down_exps_b);";
-    "            ff_out = ptlf_graph_moe_combine_p16(ctx, down, r_weights);";
-    "            if (ly->ffn_post_norm_2) {";
-    "                ly->ffn_post_norm_2_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_2_args.eps = pm->eps_p16; ly->ffn_post_norm_2_args.gamma = ly->ffn_post_norm_2;";
-    "                ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_2_args);";
-    "            }";
-    "            if (ly->w_gate.n_rows > 0) {";
-    "                struct ggml_tensor * dg = ptlf_graph_gemm_scaled(ctx, &ly->w_gate, x_m7, s_ffn);";
-    "                struct ggml_tensor * du = ptlf_graph_gemm_scaled(ctx, &ly->w_up,   x_m7, s_ffn);";
-    "                struct ggml_tensor * dh = ptlf_graph_pack_m7(ctx, ly->use_geglu ? ptlf_graph_geglu(ctx, dg, du) : ptlf_graph_swiglu(ctx, dg, du));";
-    "                struct ggml_tensor * dm = ptlf_graph_gemm(ctx, &ly->w_down, dh);";
-    "                if (ly->ffn_post_norm_1) {";
-    "                    ly->ffn_post_norm_1_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_1_args.eps = pm->eps_p16; ly->ffn_post_norm_1_args.gamma = ly->ffn_post_norm_1;";
-    "                    dm = ptlf_graph_rmsnorm_p16(ctx, dm, &ly->ffn_post_norm_1_args);";
-    "                }";
-    "                ff_out = ptlf_graph_add(ctx, ff_out, dm);";
-    "            } else if (ly->w_gate_shexp.n_rows > 0) {";
-    "                struct ggml_tensor * sg = ptlf_graph_gemm_scaled(ctx, &ly->w_gate_shexp, x_m7, s_ffn);";
-    "                struct ggml_tensor * su = ptlf_graph_gemm_scaled(ctx, &ly->w_up_shexp,   x_m7, s_ffn);";
-    "                struct ggml_tensor * sh = ptlf_graph_pack_m7(ctx, ly->use_geglu ? ptlf_graph_geglu(ctx, sg, su) : ptlf_graph_swiglu(ctx, sg, su));";
-    "                ff_out = ptlf_graph_add(ctx, ff_out, ptlf_graph_gemm(ctx, &ly->w_down_shexp, sh));";
-    "            }";
-    "        } else {";
-    "            struct ggml_tensor * gate    = ptlf_graph_gemm_scaled(ctx, &ly->w_gate, x_m7, s_ffn);";
-    "            struct ggml_tensor * up      = ptlf_graph_gemm_scaled(ctx, &ly->w_up,   x_m7, s_ffn);";
-    "            struct ggml_tensor * ff_h    = ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up);";
-    "            struct ggml_tensor * ff_m7   = ptlf_graph_pack_m7(ctx, ff_h);";
-    "            ff_out                       = ptlf_graph_gemm(ctx, &ly->w_down, ff_m7);";
-    "        }";
-    "        if (ly->ffn_post_norm) {";
-    "            ly->ffn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_args.eps = pm->eps_p16; ly->ffn_post_norm_args.gamma = ly->ffn_post_norm;";
-    "            ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_args);";
-    "        }";
-    "        if (has_altup) {";
-    "            struct ggml_tensor * act_ffn = ptlf_graph_add(ctx, attn_laurel, ff_out);";
-    "            struct ggml_tensor * corrected = ptlf_graph_altup_correct(ctx, pm, ly, preds, act_ffn);";
-    "            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {";
-    "                struct ggml_tensor * fp = ggml_view_2d(ctx, corrected, pm->n_embd, n_tokens, corrected->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * corrected->nb[1]);";
-    "                fp = ptlf_graph_mul_row_p16(ctx, fp, ly->altup_correct_scale);";
-    "                fp = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, fp));";
-    "                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);";
-    "                fp = ptlf_graph_mul(ctx, fp, ple_l);";
-    "                fp = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, fp);";
-    "                if (ly->per_layer_post_norm) {";
-    "                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;";
-    "                    fp = ptlf_graph_rmsnorm_p16(ctx, fp, &ly->per_layer_post_norm_args);";
-    "                }";
-    "                corrected = ptlf_graph_altup_ple_add(ctx, pm, corrected, fp);";
-    "            }";
-    "            streams = corrected;";
-    "        } else {";
-    "            x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, ff_out);";
-    "            if (x_p16) x_p16 = ptlf_graph_add(ctx, x_p16, ff_out);";
-    "            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {";
-    "                struct ggml_tensor * pe = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, x_p16));";
-    "                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);";
-    "                pe = ptlf_graph_mul(ctx, pe, ple_l);";
-    "                pe = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, pe);";
-    "                if (ly->per_layer_post_norm) {";
-    "                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;";
-    "                    pe = ptlf_graph_rmsnorm_p16(ctx, pe, &ly->per_layer_post_norm_args);";
-    "                }";
-    "                x_p16 = ptlf_graph_add(ctx, x_p16, pe);";
-    "                x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, pe);";
-    "            }";
-    "            if (ly->out_scale && x_p16) {";
-    "                x_p16 = ptlf_graph_scale_p16(ctx, x_p16, ly->out_scale[0]);";
-    "                x_m7 = ptlf_graph_pack_m7(ctx, x_p16);";
-    "            }";
-    "        }";
-    "    }";
-    "    free(kv_syncs);";
-    "    if (has_altup) {";
-    "        x_m7 = ptlf_graph_pack_m7(ctx, ptlf_graph_altup_unembed(ctx, pm, streams, (int32_t) n_tokens));";
-    "    }";
-    "";
-    "    struct ggml_tensor * x_out_m7 = x_m7;";
-    "    if (n_outputs < n_tokens) {";
-    "        x_out_m7 = ggml_view_2d(ctx, x_m7, x_m7->ne[0], n_outputs, x_m7->nb[1], (size_t)(n_tokens - n_outputs) * x_m7->nb[1]);";
-    "    }";
-    "    pm->out_norm_args.n_cols = (size_t) pm->n_embd; pm->out_norm_args.eps = pm->eps_p16;";
-    "    struct ggml_tensor * s_out      = ptlf_graph_rms_scale_m7(ctx, x_out_m7, &pm->out_norm_args);";
-    "    struct ggml_tensor * logits_p16 = ptlf_graph_gemm_scaled(ctx, &pm->output_w, x_out_m7, s_out);";
-    "    if (pm->final_softcap_p16 != 0) {";
-    "        logits_p16 = ptlf_graph_softcap(ctx, logits_p16, &pm->final_softcap_p16);";
-    "    }";
-    "    return ptlf_graph_decode_f32(ctx, logits_p16);";
-    "}";
-    "";
-    "/* Native PTLF16 graph ops (no m-format quantization/rotation) */";
-    "static inline void ptlf_graph_embed_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_packed_model_t * pm = (const ptlf_packed_model_t *) userdata;";
-    "    const int32_t * toks = (const int32_t *) t_tokens->data;";
-    "    const int64_t n_tokens = t_tokens->ne[0];";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        uint16_t * dst_row = (uint16_t *) dst->data + (size_t) t * pm->n_embd;";
-    "        const uint16_t * src_row = pm->tok_embd + (size_t) toks[t] * pm->n_embd;";
-    "        if (pm->embd_scale_p16 != 0) {";
-    "            for (int c = 0; c < pm->n_embd; ++c) dst_row[c] = p16_mul(src_row[c], pm->embd_scale_p16);";
-    "        } else {";
-    "            memcpy(dst_row, src_row, (size_t) pm->n_embd * sizeof(uint16_t));";
-    "        }";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_embed_p16(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, pm->n_embd, n_tokens);";
-    "    return ggml_map_custom2(ctx, shape, t_tokens, ptlf_graph_embed_p16_op, GGML_N_TASKS_MAX, pm);";
-    "}";
-    "";
-    "static inline void ptlf_graph_rmsnorm_p16_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    const ptlf_rmsnorm_args_t * args = (const ptlf_rmsnorm_args_t *) userdata;";
-    "    const int64_t ne0 = x->ne[0];";
-    "    const int64_t n_tokens = x->ne[1];";
-    "    const uint16_t n_p16 = p16_of_pos_int((int32_t) ne0);";
-    "    const int64_t t0 = n_tokens * ith / nth;";
-    "    const int64_t t1 = n_tokens * (ith + 1) / nth;";
-    "    uint16_t * sq = (uint16_t *) malloc((size_t) ne0 * sizeof(uint16_t));";
-    "    for (int64_t t = t0; t < t1; ++t) {";
-    "        const uint16_t * px = (const uint16_t *) x->data + (size_t) t * ne0;";
-    "        uint16_t       * pd = (uint16_t *) dst->data + (size_t) t * ne0;";
-    "        ptlf_p16_mul_vec(sq, px, px, (size_t) ne0);";
-    "        uint16_t mean_sq = p16_div(p16_sum_n(sq, (size_t) ne0), n_p16);";
-    "        uint16_t irms = p16_rsqrt(p16_add(mean_sq, args->eps));";
-    "        for (int64_t i = 0; i < ne0; ++i) pd[i] = p16_mul(px[i], irms);";
-    "        if (args->gamma) ptlf_p16_mul_vec(pd, pd, args->gamma, (size_t) ne0);";
-    "    }";
-    "    free(sq);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_rmsnorm_p16(struct ggml_context * ctx, struct ggml_tensor * x, ptlf_rmsnorm_args_t * args) {";
-    "    ptlf_graph_check(x);";
-    "    return ggml_map_custom1(ctx, x, ptlf_graph_rmsnorm_p16_op, GGML_N_TASKS_MAX, args);";
-    "}";
-    "";
-    "static inline void ptlf_graph_native_gemm_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x, int ith, int nth, void * userdata) {";
-    "    (void) shape;";
-    "    const ptlf_native_tensor_t * W = (const ptlf_native_tensor_t *) userdata;";
-    "    const size_t n_rows = W->n_rows;";
-    "    const size_t n_cols = W->n_cols;";
-    "    const size_t n_tokens = (size_t) x->ne[1];";
-    "    const size_t r0 = n_rows * (size_t) ith / (size_t) nth;";
-    "    const size_t r1 = n_rows * (size_t)(ith + 1) / (size_t) nth;";
-    "    if (n_tokens == 1) {";
-    "        ptlf_p16_gemv((uint16_t *) dst->data, W->data, (const uint16_t *) x->data, n_rows, n_cols, r0, r1);";
-    "    } else {";
-    "        ptlf_p16_gemm((uint16_t *) dst->data, W->data, (const uint16_t *) x->data, n_rows, n_cols, n_tokens, r0, r1);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_native_gemm(struct ggml_context * ctx, ptlf_native_tensor_t * W, struct ggml_tensor * x) {";
-    "    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) W->n_rows, x->ne[1]);";
-    "    return ggml_map_custom2(ctx, shape, x, ptlf_graph_native_gemm_op, GGML_N_TASKS_MAX, W);";
-    "}";
-    "";
-    "static inline void ptlf_graph_native_kv_push_op(struct ggml_tensor * dst, const struct ggml_tensor * k_rope, const struct ggml_tensor * v, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {";
-    "    ptlf_packed_layer_t * ly = (ptlf_packed_layer_t *) userdata;";
-    "    const int32_t * toks = (const int32_t *) t_tokens->data;";
-    "    const int64_t n_tokens = t_tokens->ne[0];";
-    "    const int64_t kv_dim = k_rope->ne[0];";
-    "    const int hd = ly->head_dim;";
-    "    const int n_kv = ly->n_head_kv;";
-    "    const int32_t * poss = (ly->t_pos_cur && ly->t_pos_cur->data) ? (const int32_t *) ly->t_pos_cur->data : NULL;";
-    "    const int reset_seq = (poss && n_tokens > 0 && poss[0] == 0);";
-    "    const int h0 = (int)(n_kv * ith / nth);";
-    "    const int h1 = (int)(n_kv * (ith + 1) / nth);";
-    "    for (int h = h0; h < h1; ++h) {";
-    "        ptlf_radix_p16_head_t * kh = &ly->kv_heads_p16[h];";
-    "        if (!kh->root) kh->root = ptlf_radix_p16_new();";
-    "        if (reset_seq) kh->seq_len = 0;";
-    "        size_t need = kh->seq_len + (size_t) n_tokens;";
-    "        if (need > kh->seq_cap) {";
-    "            size_t nc = need * 2;";
-    "            kh->seq = (ptlf_radix_p16_node_t **) realloc(kh->seq, nc * sizeof(ptlf_radix_p16_node_t *));";
-    "            kh->seq_cap = nc;";
-    "        }";
-    "        if ((size_t) n_tokens > kh->batch_cap) {";
-    "            kh->batch_start = (size_t *) realloc(kh->batch_start, (size_t) n_tokens * sizeof(size_t));";
-    "            kh->batch_pos   = (size_t *) realloc(kh->batch_pos,   (size_t) n_tokens * sizeof(size_t));";
-    "            kh->batch_cap   = (size_t) n_tokens;";
-    "        }";
-    "        size_t seq_base = 0;";
-    "        ptlf_radix_p16_node_t * cur = (kh->seq_len == 0) ? kh->root : kh->seq[kh->seq_len - 1];";
-    "        for (int64_t t = 0; t < n_tokens; ++t) {";
-    "            if (poss && poss[t] == 0) {";
-    "                seq_base = kh->seq_len;";
-    "                cur = kh->root;";
-    "            }";
-    "            cur = ptlf_radix_p16_get_or_add(cur, toks[t]);";
-    "            if (!cur->has_val) {";
-    "                cur->k = (uint16_t *) malloc((size_t) hd * sizeof(uint16_t));";
-    "                cur->v = (uint16_t *) malloc((size_t) hd * sizeof(uint16_t));";
-    "                memcpy(cur->k, (const uint16_t *) k_rope->data + (size_t) t * kv_dim + h * hd, (size_t) hd * sizeof(uint16_t));";
-    "                memcpy(cur->v, (const uint16_t *) v->data      + (size_t) t * kv_dim + h * hd, (size_t) hd * sizeof(uint16_t));";
-    "                cur->has_val = 1;";
-    "            }";
-    "            kh->batch_start[t] = seq_base;";
-    "            kh->batch_pos[t]   = kh->seq_len;";
-    "            kh->seq[kh->seq_len++] = cur;";
-    "        }";
-    "    }";
-    "    if (ith == 0 && n_tokens > 0 && dst->data) ((uint16_t *) dst->data)[0] = 0;";
-    "}";
-    "";
-    "static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * q_rope, const struct ggml_tensor * kv_sync, int ith, int nth, void * userdata) {";
-    "    (void) shape; (void) kv_sync;";
-    "    const ptlf_packed_layer_t * ly = (const ptlf_packed_layer_t *) userdata;";
-    "    const int n_head = ly->n_head;";
-    "    const int kv_group = n_head / ly->n_head_kv;";
-    "    const int hd = ly->head_dim;";
-    "    const int64_t q_dim = q_rope->ne[0];";
-    "    const int64_t n_tokens = q_rope->ne[1];";
-    "    const int64_t total = n_tokens * n_head;";
-    "    const int64_t j0 = total * ith / nth;";
-    "    const int64_t j1 = total * (ith + 1) / nth;";
-    "    for (int64_t j = j0; j < j1; ++j) {";
-    "        const int64_t t = j / n_head;";
-    "        const int h = (int)(j % n_head);";
-    "        const int kh_idx = h / kv_group;";
-    "        const ptlf_radix_p16_head_t * kh = &ly->kv_heads_p16[kh_idx];";
-    "        const size_t c_start = kh->batch_start[t];";
-    "        const size_t c_end   = kh->batch_pos[t];";
-    "        const size_t n_ctx   = (c_end >= c_start) ? (c_end - c_start + 1) : 1;";
-    "        const uint16_t * qt_h = (const uint16_t *) q_rope->data + (size_t) t * q_dim + h * hd;";
-    "        uint16_t * scores = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));";
-    "        uint16_t * probs  = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));";
-    "        for (size_t c = 0; c < n_ctx; ++c) {";
-    "            scores[c] = p16_mul(ly->attn_scale, ptlf_p16_dot_vec(qt_h, kh->seq[c_start + c]->k, (size_t) hd));";
-    "        }";
-    "        if (ly->attn_sinks) ptlf_softmax_with_sink(probs, scores, n_ctx, ly->attn_sinks[h]);";
-    "        else                vk_softmax(probs, scores, n_ctx);";
-    "        uint16_t * out_h = (uint16_t *) dst->data + (size_t) t * q_dim + h * hd;";
-    "        uint16_t * tmp_c = (uint16_t *) malloc(n_ctx * sizeof(uint16_t));";
-    "        for (int i = 0; i < hd; ++i) {";
-    "            for (size_t c = 0; c < n_ctx; ++c) {";
-    "                tmp_c[c] = p16_mul(probs[c], kh->seq[c_start + c]->v[i]);";
-    "            }";
-    "            out_h[i] = p16_sum_n(tmp_c, n_ctx);";
-    "        }";
-    "        free(tmp_c);";
-    "        free(scores);";
-    "        free(probs);";
-    "    }";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_native_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor ** out_kv_sync) {";
-    "    struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_native_kv_push_op, GGML_N_TASKS_MAX, ly);";
-    "    if (out_kv_sync) *out_kv_sync = kv_sync;";
-    "    struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);";
-    "    return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_native_radix_attn_op, GGML_N_TASKS_MAX, ly);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_native_radix_attn(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens) {";
-    "    return ptlf_graph_native_radix_attn_with_sync(ctx, ly, q_rope, k_rope, v, t_tokens, NULL);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_graph_native_radix_attn_shared(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * kv_sync) {";
-    "    struct ggml_tensor * out_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, q_rope->ne[0], q_rope->ne[1]);";
-    "    return ggml_map_custom3(ctx, out_shape, q_rope, kv_sync, ptlf_graph_native_radix_attn_op, GGML_N_TASKS_MAX, ly);";
-    "}";
-    "";
-    "static inline struct ggml_tensor * ptlf_llama_build_native_graph(";
-    "        struct ggml_context * ctx, ptlf_packed_model_t * pm,";
-    "        struct ggml_tensor * t_tokens, struct ggml_tensor * t_pos,";
-    "        int64_t n_tokens, int64_t n_outputs) {";
-    "    const int has_altup = (pm->n_altup > 1 && pm->altup_proj_raw.data != NULL);";
-    "    const int has_ple   = (pm->per_layer_tok_embd != NULL && pm->n_embd_per_layer > 0);";
-    "    struct ggml_tensor * x = ptlf_graph_embed_p16(ctx, pm, t_tokens, n_tokens);";
-    "    struct ggml_tensor * inp_per_layer = has_ple ? ptlf_graph_ple_precompute(ctx, pm, x, t_tokens) : NULL;";
-    "    struct ggml_tensor * streams = has_altup ? ptlf_graph_altup_expand(ctx, pm, x) : NULL;";
-    "    struct ggml_tensor ** kv_syncs = (struct ggml_tensor **) calloc((size_t)(pm->n_layer > 0 ? pm->n_layer : 1), sizeof(struct ggml_tensor *));";
-    "    pm->rope_args.head_dim = pm->head_dim;";
-    "    pm->rope_args.n_rot = pm->n_rot;";
-    "    pm->rope_args.rope_type = pm->rope_type;";
-    "    pm->rope_args.rope_step = pm->rope_step;";
-    "    pm->rope_args.sin_qtr = pm->sin_qtr;";
-    "";
-    "    for (int l = 0; l < pm->n_layer; ++l) {";
-    "        ptlf_packed_layer_t * ly = &pm->layers[l];";
-    "        ly->t_pos_cur = t_pos;";
-    "        struct ggml_tensor * preds = NULL;";
-    "        if (has_altup) {";
-    "            preds = ptlf_graph_altup_predict(ctx, pm, ly, streams, (int32_t) n_tokens);";
-    "            x = ggml_view_2d(ctx, preds, pm->n_embd, n_tokens, preds->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * preds->nb[1]);";
-    "        }";
-    "        ly->attn_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_norm_args.eps = pm->eps_p16; ly->attn_norm_args.gamma = ly->attn_norm;";
-    "        struct ggml_tensor * x_norm = ptlf_graph_rmsnorm_p16(ctx, x, &ly->attn_norm_args);";
-    "        struct ggml_tensor * laurel_out = (ly->laurel_l_raw.data && ly->laurel_r_raw.data) ? ptlf_graph_laurel(ctx, pm, ly, x_norm) : NULL;";
-    "        struct ggml_tensor * attn_out = NULL;";
-    "        if (ly->is_recr) {";
-    "            struct ggml_tensor * qkv_in = NULL;";
-    "            struct ggml_tensor * z_dn = NULL;";
-    "            if (ly->wqkv_z_raw.data) {";
-    "                qkv_in = ptlf_graph_native_gemm(ctx, &ly->wqkv_z_raw, x_norm);";
-    "                struct ggml_tensor * z_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->dn_head_v_dim * (int64_t) ly->dn_n_v_heads, qkv_in->ne[1]);";
-    "                z_dn = ggml_map_custom2(ctx, z_shape, qkv_in, ptlf_graph_dn_extract_z_op, GGML_N_TASKS_MAX, ly);";
-    "            } else {";
-    "                qkv_in = ptlf_graph_native_gemm(ctx, &ly->wqkv_raw,      x_norm);";
-    "                z_dn   = ptlf_graph_native_gemm(ctx, &ly->wqkv_gate_raw, x_norm);";
-    "            }";
-    "            struct ggml_tensor * ba_dn = NULL;";
-    "            if (ly->ssm_ba_raw.data) {";
-    "                ba_dn = ptlf_graph_native_gemm(ctx, &ly->ssm_ba_raw, x_norm);";
-    "            } else {";
-    "                struct ggml_tensor * beta_dn  = ptlf_graph_native_gemm(ctx, &ly->ssm_beta_raw,  x_norm);";
-    "                struct ggml_tensor * alpha_dn = ptlf_graph_native_gemm(ctx, &ly->ssm_alpha_raw, x_norm);";
-    "                struct ggml_tensor * ba_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) 2 * ly->dn_n_v_heads, beta_dn->ne[1]);";
-    "                ba_dn = ggml_map_custom3(ctx, ba_shape, beta_dn, alpha_dn, ptlf_graph_dn_concat_ba_op, GGML_N_TASKS_MAX, NULL);";
-    "            }";
-    "            struct ggml_tensor * dn_ctx = ptlf_graph_deltanet(ctx, ly, qkv_in, z_dn, ba_dn, t_pos);";
-    "            attn_out = ptlf_graph_native_gemm(ctx, &ly->ssm_out_raw, dn_ctx);";
-    "        } else {";
-    "            struct ggml_tensor * q = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wq_raw, x_norm), ly->bq);";
-    "            struct ggml_tensor * q_gate = NULL;";
-    "            if (ly->has_q_gate) {";
-    "                struct ggml_tensor * q_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);";
-    "                struct ggml_tensor * g_shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, (int64_t) ly->n_head * (int64_t) ly->head_dim, q->ne[1]);";
-    "                q_gate = ggml_map_custom2(ctx, g_shape, q, ptlf_graph_qgate_extract_g_op, GGML_N_TASKS_MAX, ly);";
-    "                q      = ggml_map_custom2(ctx, q_shape, q, ptlf_graph_qgate_extract_q_op, GGML_N_TASKS_MAX, ly);";
-    "            }";
-    "            if (ly->attn_q_norm) {";
-    "                ly->q_norm_args.n_cols = (size_t) ly->head_dim; ly->q_norm_args.eps = pm->eps_p16; ly->q_norm_args.gamma = ly->attn_q_norm;";
-    "                q = ptlf_graph_rmsnorm_head_p16(ctx, q, &ly->q_norm_args);";
-    "            }";
-    "            q = ptlf_graph_rope_pos(ctx, q, t_pos, &pm->rope_args);";
-    "            struct ggml_tensor * attn_ctx = NULL;";
-    "            if (ly->kv_src_layer >= 0 && ly->kv_src_layer < l) {";
-    "                attn_ctx = ptlf_graph_native_radix_attn_shared(ctx, ly, q, kv_syncs[ly->kv_src_layer]);";
-    "            } else {";
-    "                struct ggml_tensor * k = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wk_raw, x_norm), ly->bk);";
-    "                struct ggml_tensor * v = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wv_raw, x_norm), ly->bv);";
-    "                if (ly->attn_k_norm) {";
-    "                    ly->k_norm_args.n_cols = (size_t) ly->head_dim; ly->k_norm_args.eps = pm->eps_p16; ly->k_norm_args.gamma = ly->attn_k_norm;";
-    "                    k = ptlf_graph_rmsnorm_head_p16(ctx, k, &ly->k_norm_args);";
-    "                }";
-    "                k = ptlf_graph_rope_pos(ctx, k, t_pos, &pm->rope_args);";
-    "                attn_ctx = ptlf_graph_native_radix_attn_with_sync(ctx, ly, q, k, v, t_tokens, &kv_syncs[l]);";
-    "            }";
-    "            if (q_gate) attn_ctx = ptlf_graph_mul_sigmoid(ctx, attn_ctx, q_gate);";
-    "            attn_out = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->wo_raw, attn_ctx), ly->bo);";
-    "        }";
-    "        if (ly->attn_post_norm) {";
-    "            ly->attn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->attn_post_norm_args.eps = pm->eps_p16; ly->attn_post_norm_args.gamma = ly->attn_post_norm;";
-    "            attn_out = ptlf_graph_rmsnorm_p16(ctx, attn_out, &ly->attn_post_norm_args);";
-    "        }";
-    "        x = ptlf_graph_add(ctx, x, attn_out);";
-    "        if (laurel_out) {";
-    "            x = ptlf_graph_add_scale_inv_sqrt2(ctx, x, laurel_out);";
-    "        }";
-    "";
-    "        ly->ffn_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_norm_args.eps = pm->eps_p16; ly->ffn_norm_args.gamma = ly->ffn_norm;";
-    "        struct ggml_tensor * xf_norm = ptlf_graph_rmsnorm_p16(ctx, x, &ly->ffn_norm_args);";
-    "        struct ggml_tensor * ff_out = NULL;";
-    "        if (ly->n_expert > 0) {";
-    "            ly->moe_route_args.n_expert_used = ly->n_expert_used;";
-    "            ly->moe_route_args.norm_weights  = ly->moe_norm_weights;";
-    "            struct ggml_tensor * xf_moe = xf_norm;";
-    "            if (ly->ffn_pre_norm_2) {";
-    "                ly->ffn_pre_norm_2_args.n_cols = (size_t) pm->n_embd; ly->ffn_pre_norm_2_args.eps = pm->eps_p16; ly->ffn_pre_norm_2_args.gamma = ly->ffn_pre_norm_2;";
-    "                xf_moe = ptlf_graph_rmsnorm_p16(ctx, x, &ly->ffn_pre_norm_2_args);";
-    "            }";
-    "            struct ggml_tensor * r_in = xf_moe;";
-    "            if (ly->ffn_gate_inp_s) {";
-    "                ly->moe_router_norm_args.n_cols = (size_t) pm->n_embd; ly->moe_router_norm_args.eps = pm->eps_p16; ly->moe_router_norm_args.gamma = NULL;";
-    "                r_in = ptlf_graph_rmsnorm_p16(ctx, x, &ly->moe_router_norm_args);";
-    "                r_in = ptlf_graph_scale_p16(ctx, r_in, p16_rsqrt(p16_of_pos_int((int32_t) pm->n_embd)));";
-    "                r_in = ptlf_graph_mul_row_p16(ctx, r_in, ly->ffn_gate_inp_s);";
-    "            }";
-    "            struct ggml_tensor * r_logits = ptlf_graph_bias_add(ctx, ptlf_graph_native_gemm(ctx, &ly->ffn_gate_inp_raw, r_in), ly->ffn_gate_inp_b);";
-    "            struct ggml_tensor * r_weights = NULL;";
-    "            struct ggml_tensor * r_ids = ptlf_graph_moe_route_p16(ctx, r_logits, &ly->moe_route_args, &r_weights);";
-    "            struct ggml_tensor * gate   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_native(ctx, &ly->w_gate_exps_raw, xf_moe, r_ids), r_ids, ly->w_gate_exps_b);";
-    "            struct ggml_tensor * up     = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_native(ctx, &ly->w_up_exps_raw,   xf_moe, r_ids), r_ids, ly->w_up_exps_b);";
-    "            struct ggml_tensor * ff_h   = ly->swiglu_limit ? ptlf_graph_swiglu_clamped(ctx, gate, up, ly) : (ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up));";
-    "            struct ggml_tensor * down   = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_native(ctx, &ly->w_down_exps_raw, ff_h, r_ids), r_ids, ly->w_down_exps_b);";
-    "            ff_out = ptlf_graph_moe_combine_p16(ctx, down, r_weights);";
-    "            if (ly->ffn_post_norm_2) {";
-    "                ly->ffn_post_norm_2_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_2_args.eps = pm->eps_p16; ly->ffn_post_norm_2_args.gamma = ly->ffn_post_norm_2;";
-    "                ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_2_args);";
-    "            }";
-    "            if (ly->w_gate_raw.data) {";
-    "                struct ggml_tensor * dg = ptlf_graph_native_gemm(ctx, &ly->w_gate_raw, xf_norm);";
-    "                struct ggml_tensor * du = ptlf_graph_native_gemm(ctx, &ly->w_up_raw,   xf_norm);";
-    "                struct ggml_tensor * dh = ly->use_geglu ? ptlf_graph_geglu(ctx, dg, du) : ptlf_graph_swiglu(ctx, dg, du);";
-    "                struct ggml_tensor * dm = ptlf_graph_native_gemm(ctx, &ly->w_down_raw, dh);";
-    "                if (ly->ffn_post_norm_1) {";
-    "                    ly->ffn_post_norm_1_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_1_args.eps = pm->eps_p16; ly->ffn_post_norm_1_args.gamma = ly->ffn_post_norm_1;";
-    "                    dm = ptlf_graph_rmsnorm_p16(ctx, dm, &ly->ffn_post_norm_1_args);";
-    "                }";
-    "                ff_out = ptlf_graph_add(ctx, ff_out, dm);";
-    "            } else if (ly->w_gate_shexp_raw.data) {";
-    "                struct ggml_tensor * sg = ptlf_graph_native_gemm(ctx, &ly->w_gate_shexp_raw, xf_norm);";
-    "                struct ggml_tensor * su = ptlf_graph_native_gemm(ctx, &ly->w_up_shexp_raw,   xf_norm);";
-    "                struct ggml_tensor * sh = ly->use_geglu ? ptlf_graph_geglu(ctx, sg, su) : ptlf_graph_swiglu(ctx, sg, su);";
-    "                ff_out = ptlf_graph_add(ctx, ff_out, ptlf_graph_native_gemm(ctx, &ly->w_down_shexp_raw, sh));";
-    "            }";
-    "        } else {";
-    "            struct ggml_tensor * gate    = ptlf_graph_native_gemm(ctx, &ly->w_gate_raw, xf_norm);";
-    "            struct ggml_tensor * up      = ptlf_graph_native_gemm(ctx, &ly->w_up_raw,   xf_norm);";
-    "            struct ggml_tensor * ff_h    = ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up);";
-    "            ff_out                       = ptlf_graph_native_gemm(ctx, &ly->w_down_raw, ff_h);";
-    "        }";
-    "        if (ly->ffn_post_norm) {";
-    "            ly->ffn_post_norm_args.n_cols = (size_t) pm->n_embd; ly->ffn_post_norm_args.eps = pm->eps_p16; ly->ffn_post_norm_args.gamma = ly->ffn_post_norm;";
-    "            ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, &ly->ffn_post_norm_args);";
-    "        }";
-    "        x = ptlf_graph_add(ctx, x, ff_out);";
-    "        if (has_altup) {";
-    "            struct ggml_tensor * corrected = ptlf_graph_altup_correct(ctx, pm, ly, preds, x);";
-    "            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {";
-    "                struct ggml_tensor * fp = ggml_view_2d(ctx, corrected, pm->n_embd, n_tokens, corrected->nb[1], (size_t) pm->i_altup_act * (size_t) n_tokens * corrected->nb[1]);";
-    "                fp = ptlf_graph_mul_row_p16(ctx, fp, ly->altup_correct_scale);";
-    "                fp = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, fp));";
-    "                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);";
-    "                fp = ptlf_graph_mul(ctx, fp, ple_l);";
-    "                fp = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, fp);";
-    "                if (ly->per_layer_post_norm) {";
-    "                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;";
-    "                    fp = ptlf_graph_rmsnorm_p16(ctx, fp, &ly->per_layer_post_norm_args);";
-    "                }";
-    "                corrected = ptlf_graph_altup_ple_add(ctx, pm, corrected, fp);";
-    "            }";
-    "            streams = corrected;";
-    "        } else {";
-    "            if (has_ple && ly->per_layer_inp_gate_raw.data && ly->per_layer_proj_raw.data) {";
-    "                struct ggml_tensor * pe = ptlf_graph_gelu_p16(ctx, ptlf_graph_native_gemm(ctx, &ly->per_layer_inp_gate_raw, x));";
-    "                struct ggml_tensor * ple_l = ggml_view_2d(ctx, inp_per_layer, pm->n_embd_per_layer, n_tokens, inp_per_layer->nb[1], (size_t) l * (size_t) n_tokens * inp_per_layer->nb[1]);";
-    "                pe = ptlf_graph_mul(ctx, pe, ple_l);";
-    "                pe = ptlf_graph_native_gemm(ctx, &ly->per_layer_proj_raw, pe);";
-    "                if (ly->per_layer_post_norm) {";
-    "                    ly->per_layer_post_norm_args.n_cols = (size_t) pm->n_embd; ly->per_layer_post_norm_args.eps = pm->eps_p16; ly->per_layer_post_norm_args.gamma = ly->per_layer_post_norm;";
-    "                    pe = ptlf_graph_rmsnorm_p16(ctx, pe, &ly->per_layer_post_norm_args);";
-    "                }";
-    "                x = ptlf_graph_add(ctx, x, pe);";
-    "            }";
-    "            if (ly->out_scale) {";
-    "                x = ptlf_graph_scale_p16(ctx, x, ly->out_scale[0]);";
-    "            }";
-    "        }";
-    "    }";
-    "    free(kv_syncs);";
-    "    if (has_altup) {";
-    "        x = ptlf_graph_altup_unembed(ctx, pm, streams, (int32_t) n_tokens);";
-    "    }";
-    "";
-    "    struct ggml_tensor * x_out = x;";
-    "    if (n_outputs < n_tokens) {";
-    "        x_out = ggml_view_2d(ctx, x, x->ne[0], n_outputs, x->nb[1], (size_t)(n_tokens - n_outputs) * x->nb[1]);";
-    "    }";
-    "    pm->out_norm_args.n_cols = (size_t) pm->n_embd; pm->out_norm_args.eps = pm->eps_p16; pm->out_norm_args.gamma = pm->output_norm;";
-    "    struct ggml_tensor * x_out_norm = ptlf_graph_rmsnorm_p16(ctx, x_out, &pm->out_norm_args);";
-    "    struct ggml_tensor * logits_p16 = ptlf_graph_native_gemm(ctx, &pm->output_w_raw, x_out_norm);";
-    "    if (pm->final_softcap_p16 != 0) {";
-    "        logits_p16 = ptlf_graph_softcap(ctx, logits_p16, &pm->final_softcap_p16);";
-    "    }";
-    "    return ptlf_graph_decode_f32(ctx, logits_p16);";
-    "}"
+(* --------------------------------------------------------------------- *)
+(* 2. Header Prologue                                                    *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_header_ast : list cdecl :=
+  [ CD_Comment "SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
+    CD_Comment "Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.";
+    CD_Comment "Generated by docs/ptlf-spec/ptlf_cgraph.v from ptlf_graph_attn.v, ptlf_graph_ffn.v, ptlf_kernels.v, ptlf_radix_kv.v. Do not edit.";
+    CD_PragmaOnce;
+    CD_Include false "ggml.h";
+    CD_Include false "ptlf.h";
+    CD_Include false "ptlf_lemmas.h";
+    CD_Include false "ptlf_simd.h";
+    CD_Include true "math.h";
+    CD_Include true "stdint.h";
+    CD_Include true "stdlib.h";
+    CD_Include true "string.h";
+    CD_IfDef "defined(PTLF_HAVE_CUDA)" [CD_Include false "ptlf_cuda_runtime.h"] []
   ].
 
+(* --------------------------------------------------------------------- *)
+(* 3. Quarantined F32/F64 API Boundary (3 functions only)                *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_boundary_ast : list cdecl :=
+  [ CD_Comment "Quarantined F32/F64 API boundary (only float/double conversions in ptlf_graph.h)";
+    FN CT_F32_Boundary "ptlf16_decode_f32_once" [(CT_U16, "c")]
+      [ DECL CT_U16 "r" (CALL "p16_code_r" [V "c"]);
+        IF1 (EQ (V "r") (ZI 0)) [RET (V "0.0f")];
+        DECL CT_Int "neg" (CALL "p16_code_neg" [V "c"]);
+        DECL CT_F32_Boundary "e"
+          (DIV (CAST CT_F32_Boundary (SUB (CAST CT_I32 (V "r")) (V "PTLF_BIAS16")))
+               (CAST CT_F32_Boundary (V "PTLF_RUNGS16")));
+        DECL CT_F32_Boundary "val" (CALL "powf" [V "1.8392867552141612f"; V "e"]);
+        RET (TERN (V "neg") (NEG (V "val")) (V "val"))
+      ];
+    FN CT_U16 "ptlf_encode_f64" [(CT_F64_Boundary, "v")]
+      [ IF1 (EQ (V "v") (V "0.0")) [RET (ZI 0)];
+        DECL CT_Int "neg" (LT (V "v") (V "0.0"));
+        DECL CT_F64_Boundary "av" (TERN (V "neg") (NEG (V "v")) (V "v"));
+        DECL CT_F64_Boundary "lg" (DIV (CALL "log" [V "av"]) (CALL "log" [V "1.8392867552141612"]));
+        DECL CT_I32 "r"
+          (ADD (CAST CT_I32 (CALL "llround" [MUL (V "lg") (CAST CT_F64_Boundary (V "PTLF_RUNGS16"))]))
+               (V "PTLF_BIAS16"));
+        IF1 (LT (V "r") (ZI 1)) [SET (V "r") (ZI 1)];
+        IF1 (GT (V "r") (V "PTLF_CODE_MAX16")) [SET (V "r") (V "PTLF_CODE_MAX16")];
+        RET (TERN (V "neg") (CAST CT_U16 (BOR (V "PTLF_SIGN16") (V "r"))) (CAST CT_U16 (V "r")))
+      ];
+    FN CT_Void "ptlf_graph_decode_f32_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "logits_p16"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape"; VUSE "userdata";
+        CDECL CT_I64 "n" (CALL "ggml_nelements" [V "logits_p16"]);
+        CDECL CT_I64 "i0" (DIV (MUL (V "n") (V "ith")) (V "nth"));
+        CDECL CT_I64 "i1" (DIV (MUL (V "n") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "logits_p16") "data"));
+        DECL (P CT_F32_Boundary) "out" (CAST (P CT_F32_Boundary) (ARR (V "dst") "data"));
+        FOR_INC CT_I64 "i" (V "i0") (V "i1")
+          [ SET (IDX (V "out") (V "i")) (CALL "ptlf16_decode_f32_once" [IDX (V "src") (V "i")]) ]
+      ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 4. Core Pure-Integer Elementwise Ops (Gallina binop generator)        *)
+(* --------------------------------------------------------------------- *)
+
+Definition mk_graph_binop (name vec_fn : string) : list cdecl :=
+  let op_name := String.append "ptlf_graph_" (String.append name "_op") in
+  let fn_name := String.append "ptlf_graph_" name in
+  [ FN CT_Void op_name
+      [(p_ten, "dst"); (cp_ten, "a"); (cp_ten, "b"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        DECLU CT_I64 "i0";
+        DECLU CT_I64 "i1";
+        EX (CALL "ptlf_graph_range" [V "a"; V "ith"; V "nth"; ADR (V "i0"); ADR (V "i1")]);
+        EX (CALL vec_fn
+              [ ADD (CAST p_u16 (ARR (V "dst") "data")) (V "i0");
+                ADD (CAST cp_u16 (ARR (V "a") "data")) (V "i0");
+                ADD (CAST cp_u16 (ARR (V "b") "data")) (V "i0");
+                CAST CT_Size (SUB (V "i1") (V "i0")) ])
+      ];
+    FN p_ten fn_name [(p_ctx, "ctx"); (p_ten, "a"); (p_ten, "b")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "ptlf_graph_check" [V "b"]);
+        EX (CALL "GGML_ASSERT"
+              [ LAND (CALL "ggml_is_contiguous" [V "a"])
+                     (LAND (CALL "ggml_is_contiguous" [V "b"])
+                           (CALL "ggml_are_same_shape" [V "a"; V "b"])) ]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "a"; V "b"; V op_name; V "GGML_N_TASKS_MAX"; V "NULL"])
+      ]
+  ].
+
+Definition ptlf_graph_elem_ast : list cdecl :=
+  [ FN CT_Void "ptlf_graph_check" [(cp_ten, "a")]
+      [ EX (CALL "GGML_ASSERT" [EQ (ARR (V "a") "type") (V "GGML_TYPE_PTLF16")]) ];
+    FN p_ten "ptlf_graph_relu" [(p_ctx, "ctx"); (p_ten, "a")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        RET (CALL "ggml_relu" [V "ctx"; V "a"])
+      ];
+    FN p_ten "ptlf_graph_neg" [(p_ctx, "ctx"); (p_ten, "a")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        RET (CALL "ggml_neg" [V "ctx"; V "a"])
+      ];
+    FN p_ten "ptlf_graph_sqrt" [(p_ctx, "ctx"); (p_ten, "a")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        RET (CALL "ggml_sqrt" [V "ctx"; V "a"])
+      ];
+    FN CT_Void "ptlf_graph_range" [(cp_ten, "a"); (CT_Int, "ith"); (CT_Int, "nth"); (p_i64, "i0"); (p_i64, "i1")]
+      [ CDECL CT_I64 "n" (CALL "ggml_nelements" [V "a"]);
+        SET (DRF (V "i0")) (DIV (MUL (V "n") (V "ith")) (V "nth"));
+        SET (DRF (V "i1")) (DIV (MUL (V "n") (ADD (V "ith") (ZI 1))) (V "nth"))
+      ];
+    FN CT_Void "ptlf_graph_rsqrt_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        DECLU CT_I64 "i0";
+        DECLU CT_I64 "i1";
+        EX (CALL "ptlf_graph_range" [V "a"; V "ith"; V "nth"; ADR (V "i0"); ADR (V "i1")]);
+        EX (CALL "ptlf_rsqrt"
+              [ ADD (CAST p_u16 (ARR (V "dst") "data")) (V "i0");
+                ADD (CAST cp_u16 (ARR (V "a") "data")) (V "i0");
+                CAST CT_Size (SUB (V "i1") (V "i0")) ])
+      ];
+    FN CT_Void "ptlf_graph_shift_rung_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ DECLU CT_I64 "i0";
+        DECLU CT_I64 "i1";
+        EX (CALL "ptlf_graph_range" [V "a"; V "ith"; V "nth"; ADR (V "i0"); ADR (V "i1")]);
+        CDECL CT_U16 "p" (CAST CT_U16 (CAST CT_UIntPtr (V "userdata")));
+        EX (CALL "ptlf_shift_rung"
+              [ ADD (CAST p_u16 (ARR (V "dst") "data")) (V "i0");
+                ADD (CAST cp_u16 (ARR (V "a") "data")) (V "i0");
+                CAST CT_Size (SUB (V "i1") (V "i0"));
+                V "p" ])
+      ];
+    FN p_ten "ptlf_graph_rsqrt" [(p_ctx, "ctx"); (p_ten, "a")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "GGML_ASSERT" [CALL "ggml_is_contiguous" [V "a"]]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "a"; V "ptlf_graph_rsqrt_op"; V "GGML_N_TASKS_MAX"; V "NULL"])
+      ];
+    FN p_ten "ptlf_graph_shift_rung" [(p_ctx, "ctx"); (p_ten, "a"); (CT_Int, "dq")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "GGML_ASSERT" [CALL "ggml_is_contiguous" [V "a"]]);
+        DECL p_void "userdata" (CAST p_void (CAST CT_UIntPtr (CALL "ptlf_rung_delta" [V "dq"])));
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "a"; V "ptlf_graph_shift_rung_op"; V "GGML_N_TASKS_MAX"; V "userdata"])
+      ]
+  ]
+  ++ mk_graph_binop "add" "ptlf_p16_add_vec"
+  ++ mk_graph_binop "sub" "ptlf_p16_sub_vec"
+  ++ mk_graph_binop "mul" "ptlf_p16_mul_vec"
+  ++ mk_graph_binop "div" "ptlf_p16_div_vec"
+  ++ mk_graph_binop "swiglu" "ptlf_p16_swiglu_vec"
+  ++ [
+    FN CT_Void "ptlf_graph_silu_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        DECLU CT_I64 "i0";
+        DECLU CT_I64 "i1";
+        EX (CALL "ptlf_graph_range" [V "a"; V "ith"; V "nth"; ADR (V "i0"); ADR (V "i1")]);
+        EX (CALL "ptlf_p16_silu_vec"
+              [ ADD (CAST p_u16 (ARR (V "dst") "data")) (V "i0");
+                ADD (CAST cp_u16 (ARR (V "a") "data")) (V "i0");
+                CAST CT_Size (SUB (V "i1") (V "i0")) ])
+      ];
+    FN p_ten "ptlf_graph_silu" [(p_ctx, "ctx"); (p_ten, "a")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "GGML_ASSERT" [CALL "ggml_is_contiguous" [V "a"]]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "a"; V "ptlf_graph_silu_op"; V "GGML_N_TASKS_MAX"; V "NULL"])
+      ];
+    FN CT_Void "ptlf_graph_softmax_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_I64 "ne0" (IDX (ARR (V "a") "ne") (ZI 0));
+        CDECL CT_I64 "nrows" (CALL "ggml_nrows" [V "a"]);
+        CDECL CT_I64 "r0" (DIV (MUL (V "nrows") (V "ith")) (V "nth"));
+        CDECL CT_I64 "r1" (DIV (MUL (V "nrows") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "r" (V "r0") (V "r1")
+          [ EX (CALL "vk_softmax"
+                  [ ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "r") (V "ne0"));
+                    ADD (CAST cp_u16 (ARR (V "a") "data")) (MUL (V "r") (V "ne0"));
+                    CAST CT_Size (V "ne0") ]) ]
+      ];
+    FN p_ten "ptlf_graph_softmax" [(p_ctx, "ctx"); (p_ten, "a")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "GGML_ASSERT" [CALL "ggml_is_contiguous" [V "a"]]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "a"; V "ptlf_graph_softmax_op"; V "GGML_N_TASKS_MAX"; V "NULL"])
+      ];
+    FN CT_Void "ptlf_graph_rope_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (cp_ten, "angles"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_I64 "ne0" (IDX (ARR (V "a") "ne") (ZI 0));
+        CDECL CT_I64 "nrows" (CALL "ggml_nrows" [V "a"]);
+        CDECL CT_I64 "r0" (DIV (MUL (V "nrows") (V "ith")) (V "nth"));
+        CDECL CT_I64 "r1" (DIV (MUL (V "nrows") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "r" (V "r0") (V "r1")
+          [ EX (CALL "vk_rope"
+                  [ ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "r") (V "ne0"));
+                    CAST cp_u16 (ARR (V "angles") "data");
+                    ADD (CAST cp_u16 (ARR (V "a") "data")) (MUL (V "r") (V "ne0"));
+                    CAST CT_Size (V "ne0") ]) ]
+      ];
+    FN p_ten "ptlf_graph_rope" [(p_ctx, "ctx"); (p_ten, "a"); (p_ten, "angles")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "ptlf_graph_check" [V "angles"]);
+        EX (CALL "GGML_ASSERT" [LAND (CALL "ggml_is_contiguous" [V "a"]) (CALL "ggml_is_contiguous" [V "angles"])]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "a"; V "angles"; V "ptlf_graph_rope_op"; V "GGML_N_TASKS_MAX"; V "NULL"])
+      ];
+    FN p_ten "ptlf_graph_decode_f32" [(p_ctx, "ctx"); (p_ten, "logits_p16")]
+      [ DECL p_ten "shape"
+          (CALL "ggml_new_tensor_2d"
+                [V "ctx"; V "GGML_TYPE_F32"; IDX (ARR (V "logits_p16") "ne") (ZI 0); IDX (ARR (V "logits_p16") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "logits_p16"; V "ptlf_graph_decode_f32_op"; V "GGML_N_TASKS_MAX"; V "NULL"])
+      ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 5. Structs and m7 / Radix Helpers                                     *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_structs_ast : list cdecl :=
+  [ CD_Comment "Rotated m7 / mB structures (aligned to ptlf_graph_ffn.v, ptlf_graph_attn.v, ptlf_radix_kv.v)";
+    CD_TypedefStruct "ptlf_m7_vec_t"
+      [ FF CT_Size "n_blocks";
+        FF (P ty_blk) "blocks";
+        FA CT_U16 "corr_rot" 32%nat;
+        FF CT_Size "corr_len" ];
+    CD_TypedefStruct "ptlf_quant_tensor_t"
+      [ FF CT_Int "bpw";
+        FF CT_U16 "s_T";
+        FF CT_Size "n_rows";
+        FF CT_Size "n_cols";
+        FF CT_Size "n_blocks_per_row";
+        FF CT_Size "nb_pow2";
+        FF p_u16 "row_scales";
+        FF (P ty_blk) "blocks";
+        FF (P ty_blk4) "blocks4";
+        FF p_i8 "qs_i8";
+        FF p_u16 "scales";
+        FF p_i16 "qsums";
+        FF p_u16 "corr_modes";
+        FF p_i8 "corr_i8";
+        FF p_u16 "corr_scales";
+        FF p_i16 "corr_qsums";
+        FF CT_Int "corr_k";
+        FF p_u16 "corr_rots";
+        FF p_u16 "sum_rots";
+        FF p_i8 "amx_b" ];
+    FN CT_Void "ptlf_m7_vec_free" [(P ty_m7v, "v")]
+      [ IF1 (V "v")
+          [ EX (CALL "free" [ARR (V "v") "blocks"]);
+            SET (ARR (V "v") "blocks") (V "NULL");
+            SET (ARR (V "v") "n_blocks") (ZI 0) ] ];
+    FN CT_Void "ptlf_quant_tensor_free" [(P ty_qt, "t")]
+      [ IF1 (V "t")
+          [ EX (CALL "free" [ARR (V "t") "row_scales"]);  SET (ARR (V "t") "row_scales")  (V "NULL");
+            EX (CALL "free" [ARR (V "t") "blocks"]);      SET (ARR (V "t") "blocks")      (V "NULL");
+            EX (CALL "free" [ARR (V "t") "blocks4"]);     SET (ARR (V "t") "blocks4")     (V "NULL");
+            EX (CALL "free" [ARR (V "t") "qs_i8"]);       SET (ARR (V "t") "qs_i8")       (V "NULL");
+            EX (CALL "free" [ARR (V "t") "scales"]);      SET (ARR (V "t") "scales")      (V "NULL");
+            EX (CALL "free" [ARR (V "t") "qsums"]);       SET (ARR (V "t") "qsums")       (V "NULL");
+            EX (CALL "free" [ARR (V "t") "corr_modes"]);  SET (ARR (V "t") "corr_modes")  (V "NULL");
+            EX (CALL "free" [ARR (V "t") "corr_i8"]);     SET (ARR (V "t") "corr_i8")     (V "NULL");
+            EX (CALL "free" [ARR (V "t") "corr_scales"]); SET (ARR (V "t") "corr_scales") (V "NULL");
+            EX (CALL "free" [ARR (V "t") "corr_qsums"]);  SET (ARR (V "t") "corr_qsums")  (V "NULL");
+            EX (CALL "free" [ARR (V "t") "corr_rots"]);   SET (ARR (V "t") "corr_rots")   (V "NULL");
+            EX (CALL "free" [ARR (V "t") "sum_rots"]);    SET (ARR (V "t") "sum_rots")    (V "NULL");
+            EX (CALL "free" [ARR (V "t") "amx_b"]);       SET (ARR (V "t") "amx_b")       (V "NULL") ] ];
+    FN CT_Size "ptlf_nb_pow2" [(CT_Size, "nb"); (p_int, "out_k")]
+      [ DECL CT_Size "m" (ZI 1);
+        DECL CT_Int "k" (ZI 0);
+        CS_While (LT (V "m") (V "nb"))
+          [ SET_SHL (V "m") (ZI 1);
+            EX (INC (V "k")) ];
+        IF1 (V "out_k") [SET (DRF (V "out_k")) (V "k")];
+        RET (V "m")
+      ];
+    FN CT_Void "ptlf_m7_pack_hmodes"
+      [(p_u8, "hx_u8"); (p_u16, "hx_scales"); (cp_u16, "rot_all"); (CT_Size, "nb"); (CT_Size, "nb_pow2"); (CT_Int, "k_pow2")]
+      [ IF1 (LOR (NOT (V "hx_u8")) (LOR (NOT (V "hx_scales")) (EQ (V "nb") (ZI 0)))) [RETV];
+        DECL p_u16 "hbuf" (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nb_pow2") (ZI 32)) (SZ CT_U16)]));
+        DECL p_u16 "col"  (CAST p_u16 (CALL "malloc" [MUL (V "nb_pow2") (SZ CT_U16)]));
+        CDECL CT_U16 "inv_sq"
+          (TERN (GT (V "nb_pow2") (ZI 1))
+                (CALL "p16_rsqrt" [CALL "p16_of_pos_int" [CAST CT_I32 (V "nb_pow2")]])
+                (V "PTLF_ONE16"));
+        FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+          [ FOR_INC CT_Size "b" (ZI 0) (V "nb")
+              [ SET (IDX (V "col") (V "b")) (IDX (V "rot_all") (ADD (MUL (V "b") (ZI 32)) (V "i"))) ];
+            FOR_INC CT_Size "b" (V "nb") (V "nb_pow2")
+              [ SET (IDX (V "col") (V "b")) (ZI 0) ];
+            IF1 (GT (V "k_pow2") (ZI 0))
+              [ EX (CALL "p16_fwht" [V "k_pow2"; V "col"]);
+                FOR_INC CT_Size "m" (ZI 0) (V "nb_pow2")
+                  [ SET (IDX (V "col") (V "m")) (CALL "p16_mul" [IDX (V "col") (V "m"); V "inv_sq"]) ] ];
+            FOR_INC CT_Size "m" (ZI 0) (V "nb_pow2")
+              [ SET (IDX (V "hbuf") (ADD (MUL (V "m") (ZI 32)) (V "i"))) (IDX (V "col") (V "m")) ] ];
+        FOR_INC CT_Size "m" (ZI 0) (V "nb_pow2")
+          [ CDECL cp_u16 "hm" (ADD (V "hbuf") (MUL (V "m") (ZI 32)));
+            DECL CT_U16 "sc" (CALL "p16_max_r_vec" [V "hm"; ZI 32]);
+            SET (IDX (V "hx_scales") (V "m")) (V "sc");
+            DECL p_u8 "dst_u8" (ADD (V "hx_u8") (MUL (V "m") (ZI 32)));
+            FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+              [ DECL ty_elem "q" (CALL "m32_quant_elem" [ZI 7; V "sc"; IDX (V "hm") (V "i")]);
+                SET (IDX (V "dst_u8") (V "i"))
+                    (CAST CT_U8 (BXOR (CAST CT_U8 (CALL "ptlf_m32_elem_to_i8" [ZI 7; V "q"])) (ZU 128))) ] ];
+        EX (CALL "free" [V "col"]);
+        EX (CALL "free" [V "hbuf"])
+      ];
+    FN CT_Void "ptlf_m7_pack_vec_soa"
+      [(P ty_blk, "blocks"); (p_u8, "x_u8"); (p_u16, "x_scales"); (p_u8, "hx_u8"); (p_u16, "hx_scales");
+       (cp_u16, "v"); (CT_Size, "n"); (CT_Int, "do_rot")]
+      [ CDECL CT_Size "nb" (DIV (ADD (V "n") (ZI 31)) (ZI 32));
+        DECL CT_Int "k_pow2" (ZI 0);
+        CDECL CT_Size "nb_pow2" (CALL "ptlf_nb_pow2" [V "nb"; ADR (V "k_pow2")]);
+        DECL p_u16 "rot_all"
+          (TERN (LAND (V "hx_u8") (LAND (V "hx_scales") (GT (V "nb") (ZI 0))))
+                (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nb") (ZI 32)) (SZ CT_U16)]))
+                (V "NULL"));
+        FOR_INC CT_Size "b" (ZI 0) (V "nb")
+          [ DECL CT_Size "off" (MUL (V "b") (ZI 32));
+            DECL CT_Size "len" (TERN (LT (SUB (V "n") (V "off")) (ZI 32)) (SUB (V "n") (V "off")) (ZI 32));
+            DA CT_U16 "rot" [32%nat];
+            IF2 (V "do_rot")
+              [ EX (CALL "p16_pad_rot32" [V "rot"; ADD (V "v") (V "off"); V "len"]) ]
+              [ EX (CALL "memcpy" [V "rot"; ADD (V "v") (V "off"); MUL (V "len") (SZ CT_U16)]);
+                IF1 (LT (V "len") (ZI 32))
+                  [ EX (CALL "memset" [ADD (V "rot") (V "len"); ZI 0; MUL (SUB (ZI 32) (V "len")) (SZ CT_U16)]) ] ];
+            IF1 (V "rot_all")
+              [ EX (CALL "memcpy" [ADD (V "rot_all") (MUL (V "b") (ZI 32)); V "rot"; MUL (ZI 32) (SZ CT_U16)]) ];
+            DECL CT_U16 "sc" (CALL "p16_max_r_vec" [V "rot"; ZI 32]);
+            SET (FLD (IDX (V "blocks") (V "b")) "len") (ZI 32);
+            SET (FLD (IDX (V "blocks") (V "b")) "scale") (V "sc");
+            IF1 (V "x_scales") [SET (IDX (V "x_scales") (V "b")) (V "sc")];
+            DECL p_u8 "xu" (TERN (V "x_u8") (ADD (V "x_u8") (MUL (V "b") (ZI 32))) (V "NULL"));
+            FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+              [ DECL ty_elem "q" (CALL "m32_quant_elem" [ZI 7; V "sc"; IDX (V "rot") (V "i")]);
+                SET (IDX (FLD (IDX (V "blocks") (V "b")) "qs") (V "i")) (CALL "m32_pack_u8" [V "q"]);
+                IF1 (V "xu")
+                  [ SET (IDX (V "xu") (V "i"))
+                        (CAST CT_U8 (BXOR (CAST CT_U8 (CALL "ptlf_m32_elem_to_i8" [ZI 7; V "q"])) (ZU 128))) ] ] ];
+        IF1 (V "rot_all")
+          [ EX (CALL "ptlf_m7_pack_hmodes" [V "hx_u8"; V "hx_scales"; V "rot_all"; V "nb"; V "nb_pow2"; V "k_pow2"]);
+            EX (CALL "free" [V "rot_all"]) ]
+      ];
+    FN CT_Void "ptlf_m7_pack_vec_core"
+      [(P ty_blk, "blocks"); (p_u16, "corr_rot"); (p_u16, "sum_rot"); (cp_u16, "v"); (CT_Size, "n"); (CT_Int, "do_rot")]
+      [ VUSE "corr_rot"; VUSE "sum_rot";
+        EX (CALL "ptlf_m7_pack_vec_soa" [V "blocks"; V "NULL"; V "NULL"; V "NULL"; V "NULL"; V "v"; V "n"; V "do_rot"])
+      ];
+    FN CT_Void "ptlf_m7_pack_vec_into"
+      [(P ty_blk, "blocks"); (p_u16, "corr_rot"); (p_u16, "sum_rot"); (cp_u16, "v"); (CT_Size, "n")]
+      [ EX (CALL "ptlf_m7_pack_vec_core" [V "blocks"; V "corr_rot"; V "sum_rot"; V "v"; V "n"; ZI 1]) ];
+    FN CT_Void "ptlf_m7_pack_vec" [(P ty_m7v, "out"); (cp_u16, "v"); (CT_Size, "n")]
+      [ DECL CT_Size "nb" (DIV (ADD (V "n") (ZI 31)) (ZI 32));
+        SET (ARR (V "out") "n_blocks") (V "nb");
+        SET (ARR (V "out") "corr_len") (TERN (LT (V "n") (ZI 32)) (V "n") (ZI 32));
+        SET (ARR (V "out") "blocks") (CAST (P ty_blk) (CALL "calloc" [TERN (V "nb") (V "nb") (ZI 1); SZ ty_blk]));
+        EX (CALL "ptlf_m7_pack_vec_into" [ARR (V "out") "blocks"; ARR (V "out") "corr_rot"; V "NULL"; V "v"; V "n"])
+      ];
+    FN CT_U16 "ptlf_m7_dot_blocks"
+      [(CP ty_blk, "xb"); (cp_u16, "xc"); (CP ty_blk, "yb"); (cp_u16, "yc"); (CT_Size, "nb")]
+      [ VUSE "xc"; VUSE "yc";
+        DAI CT_U16 "acc_buf" [256%nat] [ZI 0];
+        DECL p_u16 "acc_ptr"
+          (TERN (LE (V "nb") (ZI 256)) (V "acc_buf") (CAST p_u16 (CALL "malloc" [MUL (V "nb") (SZ CT_U16)])));
+        FOR_INC CT_Size "b" (ZI 0) (V "nb")
+          [ DA CT_U16 "rel_buf" [32%nat];
+            DECL CT_Size "n" (FLD (IDX (V "xb") (V "b")) "len");
+            EX (CALL "ptlf_m32_mixed_rel_prod_vec"
+                  [V "rel_buf"; ZI 7; ZI 7; FLD (IDX (V "xb") (V "b")) "qs"; FLD (IDX (V "yb") (V "b")) "qs"; V "n"]);
+            DECL CT_U16 "rel"
+              (TERN (EQ (V "n") (ZI 32))
+                    (CALL "p16_mul" [CALL "had_trib_corr_c" [ZI 5]; CALL "ptlf_p16_sum32_vec" [V "rel_buf"]])
+                    (ZI 0));
+            IF1 (NE (V "n") (ZI 32))
+              [ DECL CT_Size "off" (ZI 0);
+                FOR_ (DECL CT_Int "k" (ZI 5)) (GE (V "k") (ZI 0)) (EX (DEC (V "k")))
+                  [ IF1 (BAND (SHR (V "n") (V "k")) (ZI 1))
+                      [ DECL CT_Size "len" (SHL (CAST CT_Size (ZI 1)) (V "k"));
+                        DECL CT_U16 "s" (CALL "ptlf_p16_sum_n_vec" [ADD (V "rel_buf") (V "off"); V "len"]);
+                        SET (V "rel") (CALL "p16_add" [V "rel"; CALL "p16_mul" [CALL "had_trib_corr_c" [V "k"]; V "s"]]);
+                        SET_ADD (V "off") (V "len") ] ] ];
+            SET (IDX (V "acc_ptr") (V "b"))
+                (CALL "p16_mul" [CALL "p16_mul" [FLD (IDX (V "xb") (V "b")) "scale"; FLD (IDX (V "yb") (V "b")) "scale"]; V "rel"]) ];
+        DECL CT_U16 "acc" (CALL "ptlf_p16_sum_n_vec" [V "acc_ptr"; V "nb"]);
+        IF1 (NE (V "acc_ptr") (V "acc_buf")) [EX (CALL "free" [V "acc_ptr"])];
+        RET (V "acc")
+      ];
+    FN CT_U16 "ptlf_m7_dot_vec" [(CP ty_m7v, "x"); (CP ty_m7v, "y")]
+      [ DECL CT_Size "nb" (TERN (LT (ARR (V "x") "n_blocks") (ARR (V "y") "n_blocks")) (ARR (V "x") "n_blocks") (ARR (V "y") "n_blocks"));
+        RET (CALL "ptlf_m7_dot_blocks" [ARR (V "x") "blocks"; ARR (V "x") "corr_rot"; ARR (V "y") "blocks"; ARR (V "y") "corr_rot"; V "nb"])
+      ];
+    FN CT_U16 "ptlf_m7_rms_scale_vec" [(CT_U16, "eps"); (CP ty_m7v, "x")]
+      [ DECL CT_Size "n" (ZI 0);
+        FOR_INC CT_Size "b" (ZI 0) (ARR (V "x") "n_blocks")
+          [ SET_ADD (V "n") (FLD (IDX (ARR (V "x") "blocks") (V "b")) "len") ];
+        IF1 (EQ (V "n") (ZI 0)) [RET (V "PTLF_ONE16")];
+        RET (CALL "p16_rsqrt" [CALL "p16_add" [CALL "p16_div" [CALL "ptlf_m7_dot_vec" [V "x"; V "x"]; CALL "p16_of_pos_int" [CAST CT_I32 (V "n")]]; V "eps"]])
+      ];
+    FN CT_Void "ptlf_scaled_mulmat_vec" [(p_u16, "dst"); (CT_U16, "s_rms"); (CP ty_qt, "W"); (CP ty_m7v, "x")]
+      [ FOR_INC CT_Size "r" (ZI 0) (ARR (V "W") "n_rows")
+          [ DECL CT_U16 "bd_sum" (ZI 0);
+            CDECL cp_u16 "wc" (ADD (ARR (V "W") "corr_rots") (MUL (V "r") (ZI 32)));
+            DECL CT_Size "nb"
+              (TERN (LT (ARR (V "W") "n_blocks_per_row") (ARR (V "x") "n_blocks"))
+                    (ARR (V "W") "n_blocks_per_row") (ARR (V "x") "n_blocks"));
+            IF2 (LE (ARR (V "W") "bpw") (ZI 3))
+              [ CDECL (CP ty_blk4) "w_blks" (ADD (ARR (V "W") "blocks4") (MUL (V "r") (ARR (V "W") "n_blocks_per_row")));
+                FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                  [ DECL CT_U16 "d"
+                      (CALL "m32_mixed_block4_dot_corr"
+                            [ARR (V "W") "bpw"; ZI 7; ADR (IDX (V "w_blks") (V "b")); ADR (IDX (ARR (V "x") "blocks") (V "b")); V "wc"; ARR (V "x") "corr_rot"]);
+                    SET (V "bd_sum") (CALL "p16_add" [V "bd_sum"; V "d"]) ] ]
+              [ CDECL (CP ty_blk) "w_blks" (ADD (ARR (V "W") "blocks") (MUL (V "r") (ARR (V "W") "n_blocks_per_row")));
+                FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                  [ DECL CT_U16 "d"
+                      (CALL "m32_mixed_block_dot_corr"
+                            [ARR (V "W") "bpw"; ZI 7; ADR (IDX (V "w_blks") (V "b")); ADR (IDX (ARR (V "x") "blocks") (V "b")); V "wc"; ARR (V "x") "corr_rot"]);
+                    SET (V "bd_sum") (CALL "p16_add" [V "bd_sum"; V "d"]) ] ];
+            DECL CT_U16 "s_row_total" (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "r")]);
+            SET (IDX (V "dst") (V "r")) (CALL "p16_mul" [V "s_rms"; CALL "p16_mul" [V "s_row_total"; V "bd_sum"]]) ]
+      ];
+    CD_Comment "Radix prefix KV cache over rotated m7 KV entries (ptlf_radix_kv.v)";
+    CD_TypedefStructTag "ptlf_radix_m7_node" "ptlf_radix_m7_node_t"
+      [ FF CT_I32 "tok";
+        FF CT_Int "has_val";
+        FF ty_m7v "k";
+        FF ty_m7v "v";
+        FF (P (CT_Struct "ptlf_radix_m7_node")) "children";
+        FF CT_Size "n_children";
+        FF CT_Size "cap_children" ];
+    CD_TypedefStruct "ptlf_radix_m7_head_t"
+      [ FF (P ty_rm7n) "root";
+        FF (P (P ty_rm7n)) "seq";
+        FF CT_Size "seq_len";
+        FF CT_Size "seq_cap";
+        FF p_sz "batch_start";
+        FF p_sz "batch_pos";
+        FF CT_Size "batch_cap" ];
+    FN (P ty_rm7n) "ptlf_radix_m7_new" []
+      [ RET (CAST (P ty_rm7n) (CALL "calloc" [ZI 1; SZ ty_rm7n])) ];
+    FN CT_Void "ptlf_radix_m7_free_node" [(P ty_rm7n, "node")]
+      [ IF1 (NOT (V "node")) [RETV];
+        FOR_INC CT_Size "i" (ZI 0) (ARR (V "node") "n_children")
+          [ EX (CALL "ptlf_radix_m7_free_node" [ADR (IDX (ARR (V "node") "children") (V "i"))]) ];
+        EX (CALL "ptlf_m7_vec_free" [ADR (ARR (V "node") "k")]);
+        EX (CALL "ptlf_m7_vec_free" [ADR (ARR (V "node") "v")]);
+        EX (CALL "free" [ARR (V "node") "children"]);
+        SET (ARR (V "node") "children") (V "NULL");
+        SET (ARR (V "node") "n_children") (ZI 0);
+        SET (ARR (V "node") "cap_children") (ZI 0)
+      ];
+    FN (P ty_rm7n) "ptlf_radix_m7_get_or_add" [(P ty_rm7n, "node"); (CT_I32, "tok")]
+      [ FOR_INC CT_Size "i" (ZI 0) (ARR (V "node") "n_children")
+          [ IF1 (EQ (FLD (IDX (ARR (V "node") "children") (V "i")) "tok") (V "tok"))
+              [ RET (ADR (IDX (ARR (V "node") "children") (V "i"))) ] ];
+        IF1 (EQ (ARR (V "node") "n_children") (ARR (V "node") "cap_children"))
+          [ DECL CT_Size "new_cap" (TERN (ARR (V "node") "cap_children") (MUL (ARR (V "node") "cap_children") (ZI 2)) (ZI 4));
+            DECL (P ty_rm7n) "grown"
+              (CAST (P ty_rm7n) (CALL "realloc" [ARR (V "node") "children"; MUL (V "new_cap") (SZ ty_rm7n)]));
+            IF1 (NOT (V "grown")) [RET (V "NULL")];
+            SET (ARR (V "node") "children") (V "grown");
+            SET (ARR (V "node") "cap_children") (V "new_cap") ];
+        DECL (P ty_rm7n) "c" (ADR (IDX (ARR (V "node") "children") (PINC (ARR (V "node") "n_children"))));
+        EX (CALL "memset" [V "c"; ZI 0; SZE (DRF (V "c"))]);
+        SET (ARR (V "c") "tok") (V "tok");
+        RET (V "c")
+      ];
+    CD_TypedefStruct "ptlf_rmsnorm_args_t"
+      [ FF CT_Size "n_cols"; FF CT_U16 "eps"; FF cp_u16 "gamma" ];
+    CD_TypedefStruct "ptlf_rope_args_t"
+      [ FF CT_Int "head_dim"; FF CT_Int "n_rot"; FF CT_Int "rope_type"; FF cp_u32 "rope_step"; FF cp_u16 "sin_qtr" ];
+    CD_TypedefStruct "ptlf_native_tensor_t"
+      [ FF cp_u16 "data"; FF CT_Size "n_rows"; FF CT_Size "n_cols" ];
+    CD_Comment "Native PTLF16 radix prefix KV cache";
+    CD_TypedefStructTag "ptlf_radix_p16_node" "ptlf_radix_p16_node_t"
+      [ FF CT_I32 "tok";
+        FF CT_Int "has_val";
+        FF p_u16 "k";
+        FF p_u16 "v";
+        FF (P (CT_Struct "ptlf_radix_p16_node")) "children";
+        FF CT_Size "n_children";
+        FF CT_Size "cap_children" ];
+    CD_TypedefStruct "ptlf_radix_p16_head_t"
+      [ FF (P ty_rp16n) "root";
+        FF (P (P ty_rp16n)) "seq";
+        FF CT_Size "seq_len";
+        FF CT_Size "seq_cap";
+        FF p_sz "batch_start";
+        FF p_sz "batch_pos";
+        FF CT_Size "batch_cap" ];
+    FN (P ty_rp16n) "ptlf_radix_p16_new" []
+      [ RET (CAST (P ty_rp16n) (CALL "calloc" [ZI 1; SZ ty_rp16n])) ];
+    FN (P ty_rp16n) "ptlf_radix_p16_get_or_add" [(P ty_rp16n, "node"); (CT_I32, "tok")]
+      [ FOR_INC CT_Size "i" (ZI 0) (ARR (V "node") "n_children")
+          [ IF1 (EQ (FLD (IDX (ARR (V "node") "children") (V "i")) "tok") (V "tok"))
+              [ RET (ADR (IDX (ARR (V "node") "children") (V "i"))) ] ];
+        IF1 (EQ (ARR (V "node") "n_children") (ARR (V "node") "cap_children"))
+          [ DECL CT_Size "new_cap" (TERN (ARR (V "node") "cap_children") (MUL (ARR (V "node") "cap_children") (ZI 2)) (ZI 4));
+            DECL (P ty_rp16n) "grown"
+              (CAST (P ty_rp16n) (CALL "realloc" [ARR (V "node") "children"; MUL (V "new_cap") (SZ ty_rp16n)]));
+            IF1 (NOT (V "grown")) [RET (V "NULL")];
+            SET (ARR (V "node") "children") (V "grown");
+            SET (ARR (V "node") "cap_children") (V "new_cap") ];
+        DECL (P ty_rp16n) "c" (ADR (IDX (ARR (V "node") "children") (PINC (ARR (V "node") "n_children"))));
+        EX (CALL "memset" [V "c"; ZI 0; SZE (DRF (V "c"))]);
+        SET (ARR (V "c") "tok") (V "tok");
+        RET (V "c")
+      ];
+    CD_Comment "Flat 3D MoE expert stack [n_cols, n_rows, n_experts] per ptlf_moe.v: row(e, r) = e * n_rows + r";
+    CD_TypedefStruct "ptlf_moe_native_tensor_t"
+      [ FF cp_u16 "data"; FF CT_Size "n_rows"; FF CT_Size "n_cols"; FF CT_Size "n_experts" ];
+    CD_TypedefStruct "ptlf_moe_quant_tensor_t"
+      [ FF ty_qt "flat"; FF CT_Size "n_rows"; FF CT_Size "n_experts" ];
+    CD_TypedefStruct "ptlf_moe_route_args_t"
+      [ FF CT_Int "n_expert_used"; FF CT_Int "norm_weights" ];
+    CD_Comment "Model and layer descriptors for PTLF LLaMA/Qwen2/Qwen3/MoE graph";
+    CD_TypedefStruct "ptlf_packed_layer_t"
+      [ FF cp_u16 "attn_norm";
+        FF cp_u16 "ffn_norm";
+        FF cp_u16 "attn_post_norm";
+        FF cp_u16 "ffn_post_norm";
+        FF cp_u16 "attn_q_norm";
+        FF cp_u16 "attn_k_norm";
+        FF CT_Int "use_geglu";
+        FF CT_Int "has_q_gate";
+        FF CT_Int "is_recr";
+        FF CT_Int "dn_d_conv";
+        FF CT_Int "dn_head_k_dim";
+        FF CT_Int "dn_head_v_dim";
+        FF CT_Int "dn_n_k_heads";
+        FF CT_Int "dn_n_v_heads";
+        FF CT_U16 "dn_eps";
+        FF cp_u16 "ssm_conv1d";
+        FF cp_u16 "ssm_dt";
+        FF cp_u16 "ssm_a";
+        FF cp_u16 "ssm_norm";
+        FF ty_qt "wqkv";
+        FF ty_qt "wqkv_gate";
+        FF ty_qt "wqkv_z";
+        FF ty_qt "ssm_beta";
+        FF ty_qt "ssm_alpha";
+        FF ty_qt "ssm_ba";
+        FF ty_qt "ssm_out";
+        FF ty_nt "wqkv_raw";
+        FF ty_nt "wqkv_gate_raw";
+        FF ty_nt "wqkv_z_raw";
+        FF ty_nt "ssm_beta_raw";
+        FF ty_nt "ssm_alpha_raw";
+        FF ty_nt "ssm_ba_raw";
+        FF ty_nt "ssm_out_raw";
+        FF p_u16 "dn_conv_state";
+        FF p_u16 "dn_rec_state";
+        FF cp_u16 "bq";
+        FF cp_u16 "bk";
+        FF cp_u16 "bv";
+        FF cp_u16 "bo";
+        FF cp_u16 "attn_sinks";
+        FF cp_u16 "ffn_gate_inp_b";
+        FF cp_u16 "w_gate_exps_b";
+        FF cp_u16 "w_up_exps_b";
+        FF cp_u16 "w_down_exps_b";
+        FF CT_U16 "swiglu_alpha";
+        FF CT_U16 "swiglu_limit";
+        FF ty_qt "wq";
+        FF ty_qt "wk";
+        FF ty_qt "wv";
+        FF ty_qt "wo";
+        FF ty_qt "w_gate";
+        FF ty_qt "w_up";
+        FF ty_qt "w_down";
+        FF ty_nt "wq_raw";
+        FF ty_nt "wk_raw";
+        FF ty_nt "wv_raw";
+        FF ty_nt "wo_raw";
+        FF ty_nt "w_gate_raw";
+        FF ty_nt "w_up_raw";
+        FF ty_nt "w_down_raw";
+        FF CT_Int "n_expert";
+        FF CT_Int "n_expert_used";
+        FF CT_Int "moe_norm_weights";
+        FF ty_qt "ffn_gate_inp";
+        FF ty_nt "ffn_gate_inp_raw";
+        FF ty_mqt "w_gate_exps";
+        FF ty_mqt "w_up_exps";
+        FF ty_mqt "w_down_exps";
+        FF ty_mnt "w_gate_exps_raw";
+        FF ty_mnt "w_up_exps_raw";
+        FF ty_mnt "w_down_exps_raw";
+        FF ty_qt "w_gate_shexp";
+        FF ty_qt "w_up_shexp";
+        FF ty_qt "w_down_shexp";
+        FF ty_nt "w_gate_shexp_raw";
+        FF ty_nt "w_up_shexp_raw";
+        FF ty_nt "w_down_shexp_raw";
+        FF (P ty_rm7h) "kv_heads";
+        FF (P ty_rp16h) "kv_heads_p16";
+        FF CT_Int "n_head";
+        FF CT_Int "n_head_kv";
+        FF CT_Int "head_dim";
+        FF CT_U16 "attn_scale";
+        FF p_ten "t_pos_cur";
+        FF ty_rmsn "attn_norm_args";
+        FF ty_rmsn "ffn_norm_args";
+        FF ty_rmsn "attn_post_norm_args";
+        FF ty_rmsn "ffn_post_norm_args";
+        FF ty_rmsn "q_norm_args";
+        FF ty_rmsn "k_norm_args";
+        FF ty_moer "moe_route_args";
+        FF cp_u16 "ffn_pre_norm_2";
+        FF cp_u16 "ffn_post_norm_1";
+        FF cp_u16 "ffn_post_norm_2";
+        FF cp_u16 "ffn_gate_inp_s";
+        FF cp_u16 "out_scale";
+        FF ty_rmsn "ffn_pre_norm_2_args";
+        FF ty_rmsn "ffn_post_norm_1_args";
+        FF ty_rmsn "ffn_post_norm_2_args";
+        FF ty_rmsn "moe_router_norm_args";
+        FF CT_Int "kv_src_layer";
+        FF ty_nt "laurel_l_raw";
+        FF ty_nt "laurel_r_raw";
+        FF cp_u16 "laurel_post_norm";
+        FF ty_rmsn "laurel_post_norm_args";
+        FF ty_nt "per_layer_inp_gate_raw";
+        FF ty_nt "per_layer_proj_raw";
+        FF cp_u16 "per_layer_post_norm";
+        FF ty_rmsn "per_layer_post_norm_args";
+        FF ty_nt "altup_correct_coef_raw";
+        FF cp_u16 "altup_correct_scale";
+        FF ty_nt "altup_predict_coef_raw";
+        FF ty_nt "altup_router_raw";
+        FF cp_u16 "altup_router_norm";
+        FF ty_rmsn "altup_router_norm_args" ];
+    CD_TypedefStruct "ptlf_packed_model_t"
+      [ FF CT_Int "bpw_user";
+        FF CT_Int "n_layer";
+        FF CT_Int "n_embd";
+        FF CT_Int "n_ff";
+        FF CT_Int "n_head";
+        FF CT_Int "n_head_kv";
+        FF CT_Int "head_dim";
+        FF CT_Int "n_rot";
+        FF CT_Int "rope_type";
+        FF CT_Int "n_vocab";
+        FF CT_U16 "freq_base_p16";
+        FF p_u32 "rope_step";
+        FF p_u16 "sin_qtr";
+        FF CT_U16 "eps_p16";
+        FF CT_U16 "attn_scale";
+        FF CT_U16 "embd_scale_p16";
+        FF CT_U16 "final_softcap_p16";
+        FF cp_u16 "tok_embd";
+        FF cp_u16 "output_norm";
+        FF ty_qt "output_w";
+        FF ty_nt "output_w_raw";
+        FF (P ty_layer) "layers";
+        FF ty_rmsn "out_norm_args";
+        FF ty_rope "rope_args";
+        FF CT_Int "n_embd_per_layer";
+        FF cp_u16 "per_layer_tok_embd";
+        FF ty_nt "per_layer_model_proj_raw";
+        FF cp_u16 "per_layer_proj_norm";
+        FF CT_Int "n_altup";
+        FF CT_Int "i_altup_act";
+        FF ty_mnt "altup_proj_raw";
+        FF ty_mnt "altup_unembd_proj_raw" ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 6. Packed m7 Layout Helpers and Graph Ops 1-3                         *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_m7_ops_ast : list cdecl :=
+  [ CD_Comment "Packed m7 token buffer layout in GGML_TYPE_I8: nb blocks + nb*32 x_u8 + nb x_scales + nb_pow2*32 hx_u8 + nb_pow2 hx_scales";
+    FN CT_Size "ptlf_m7_packed_stride" [(CT_Size, "n_cols")]
+      [ DECL CT_Size "nb" (DIV (ADD (V "n_cols") (ZI 31)) (ZI 32));
+        DECL CT_Size "nb_pow2" (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]);
+        DECL CT_Size "off_u8" (BAND (ADD (MUL (V "nb") (SZ ty_blk)) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))));
+        DECL CT_Size "off_sc" (ADD (V "off_u8") (MUL (V "nb") (ZU 32)));
+        DECL CT_Size "off_hxu8" (BAND (ADD (ADD (V "off_sc") (MUL (V "nb") (SZ CT_U16))) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))));
+        DECL CT_Size "off_hxsc" (ADD (V "off_hxu8") (MUL (V "nb_pow2") (ZU 32)));
+        RET (BAND (ADD (ADD (V "off_hxsc") (MUL (V "nb_pow2") (SZ CT_U16))) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))))
+      ];
+    FN p_u8 "ptlf_m7_tok_u8" [(p_u8, "base"); (CT_Size, "nb")]
+      [ DECL CT_Size "off_u8" (BAND (ADD (MUL (V "nb") (SZ ty_blk)) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))));
+        RET (ADD (V "base") (V "off_u8"))
+      ];
+    FN p_u16 "ptlf_m7_tok_scales" [(p_u8, "base"); (CT_Size, "nb")]
+      [ DECL CT_Size "off_u8" (BAND (ADD (MUL (V "nb") (SZ ty_blk)) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))));
+        RET (CAST p_u16 (ADD (ADD (V "base") (V "off_u8")) (MUL (V "nb") (ZU 32))))
+      ];
+    FN p_u8 "ptlf_m7_tok_hxu8" [(p_u8, "base"); (CT_Size, "nb")]
+      [ DECL CT_Size "off_u8" (BAND (ADD (MUL (V "nb") (SZ ty_blk)) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))));
+        DECL CT_Size "off_sc" (ADD (V "off_u8") (MUL (V "nb") (ZU 32)));
+        DECL CT_Size "off_hxu8" (BAND (ADD (ADD (V "off_sc") (MUL (V "nb") (SZ CT_U16))) (ZU 31)) (BNOT (CAST CT_Size (ZU 31))));
+        RET (ADD (V "base") (V "off_hxu8"))
+      ];
+    FN p_u16 "ptlf_m7_tok_hxscales" [(p_u8, "base"); (CT_Size, "nb"); (CT_Size, "nb_pow2")]
+      [ RET (CAST p_u16 (ADD (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]) (MUL (V "nb_pow2") (ZU 32)))) ];
+    CD_Comment "Graph Op 1: Token embedding lookup directly into rotated m7 + SoA u8 + Hadamard modes";
+    FN CT_Void "ptlf_graph_embed_m7_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "t_tokens"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL cp_i32 "toks" (CAST cp_i32 (ARR (V "t_tokens") "data"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "t_tokens") "ne") (ZI 0));
+        CDECL CT_Size "n_cols" (CAST CT_Size (ARR (V "pm") "n_embd"));
+        CDECL CT_Size "nb" (DIV (ADD (V "n_cols") (ZI 31)) (ZI 32));
+        CDECL CT_Size "nb_pow2" (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]);
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [V "n_cols"]);
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        DECL p_u16 "scaled"
+          (TERN (LAND (NE (ARR (V "pm") "embd_scale_p16") (ZI 0)) (LT (V "t0") (V "t1")))
+                (CAST p_u16 (CALL "malloc" [MUL (V "n_cols") (SZ CT_U16)]))
+                (V "NULL"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+            DECL cp_u16 "src_row" (ADD (ARR (V "pm") "tok_embd") (MUL (CAST CT_Size (IDX (V "toks") (V "t"))) (V "n_cols")));
+            IF1 (V "scaled")
+              [ FOR_INC CT_Size "c" (ZI 0) (V "n_cols")
+                  [ SET (IDX (V "scaled") (V "c")) (CALL "p16_mul" [IDX (V "src_row") (V "c"); ARR (V "pm") "embd_scale_p16"]) ];
+                SET (V "src_row") (V "scaled") ];
+            EX (CALL "ptlf_m7_pack_vec_soa"
+                  [ CAST (P ty_blk) (V "base");
+                    CALL "ptlf_m7_tok_u8" [V "base"; V "nb"];
+                    CALL "ptlf_m7_tok_scales" [V "base"; V "nb"];
+                    CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"];
+                    CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"];
+                    V "src_row"; V "n_cols"; ZI 1 ]) ];
+        EX (CALL "free" [V "scaled"])
+      ];
+    FN p_ten "ptlf_graph_embed_m7" [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (CT_I64, "n_tokens")]
+      [ DECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [CAST CT_Size (ARR (V "pm") "n_embd")]);
+        DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_I8"; CAST CT_I64 (V "stride"); V "n_tokens"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "t_tokens"; V "ptlf_graph_embed_m7_op"; V "GGML_N_TASKS_MAX"; V "pm"])
+      ];
+    CD_Comment "Graph Op 2: RMS scale directly on rotated m7 via Parseval dot";
+    FN CT_Void "ptlf_graph_rms_scale_m7_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x_m7"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_rmsn) "args" (CAST (CP ty_rmsn) (V "userdata"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "x_m7") "ne") (ZI 1));
+        CDECL CT_Size "n_cols" (ARR (V "args") "n_cols");
+        CDECL CT_Size "nb" (DIV (ADD (V "n_cols") (ZI 31)) (ZI 32));
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [V "n_cols"]);
+        CDECL CT_U16 "n_p16" (CALL "p16_of_pos_int" [CAST CT_I32 (V "n_cols")]);
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ CDECL cp_u8 "base" (ADD (CAST cp_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+            CDECL (CP ty_blk) "blks" (CAST (CP ty_blk) (V "base"));
+            CDECL cp_u16 "corr" (CAST cp_u16 (ADD (V "base") (MUL (V "nb") (SZ ty_blk))));
+            DECL CT_U16 "norm2" (CALL "ptlf_m7_dot_blocks" [V "blks"; V "corr"; V "blks"; V "corr"; V "nb"]);
+            SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (V "t"))
+                (CALL "p16_rsqrt" [CALL "p16_add" [CALL "p16_div" [V "norm2"; V "n_p16"]; ARR (V "args") "eps"]]) ]
+      ];
+    FN p_ten "ptlf_graph_rms_scale_m7" [(p_ctx, "ctx"); (p_ten, "x_m7"); (P ty_rmsn, "args")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; ZI 1; IDX (ARR (V "x_m7") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "x_m7"; V "ptlf_graph_rms_scale_m7_op"; V "GGML_N_TASKS_MAX"; V "args"])
+      ];
+    CD_Comment "Graph Op 3: Pack 2D PTLF16 activations into rotated m7 + sum_rot";
+    FN CT_Void "ptlf_graph_pack_m7_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL CT_Int "do_rot" (CAST CT_Int (CAST ty_intptr (V "userdata")));
+        CDECL CT_I64 "n_cols" (IDX (ARR (V "x") "ne") (ZI 0));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "x") "ne") (ZI 1));
+        CDECL CT_Size "nb" (DIV (CAST CT_Size (ADD (V "n_cols") (ZI 31))) (ZI 32));
+        CDECL CT_Size "nb_pow2" (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]);
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [CAST CT_Size (V "n_cols")]);
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+            EX (CALL "ptlf_m7_pack_vec_soa"
+                  [ CAST (P ty_blk) (V "base");
+                    CALL "ptlf_m7_tok_u8" [V "base"; V "nb"];
+                    CALL "ptlf_m7_tok_scales" [V "base"; V "nb"];
+                    CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"];
+                    CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"];
+                    ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (CAST CT_Size (V "t")) (V "n_cols"));
+                    CAST CT_Size (V "n_cols"); V "do_rot" ]) ]
+      ];
+    FN p_ten "ptlf_graph_pack_m7" [(p_ctx, "ctx"); (p_ten, "x")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        DECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 0))]);
+        DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_I8"; CAST CT_I64 (V "stride"); IDX (ARR (V "x") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "x"; V "ptlf_graph_pack_m7_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (ZI 1))])
+      ];
+    FN p_ten "ptlf_graph_of_rot_m7" [(p_ctx, "ctx"); (p_ten, "x_rot")]
+      [ EX (CALL "ptlf_graph_check" [V "x_rot"]);
+        DECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [CAST CT_Size (IDX (ARR (V "x_rot") "ne") (ZI 0))]);
+        DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_I8"; CAST CT_I64 (V "stride"); IDX (ARR (V "x_rot") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "x_rot"; V "ptlf_graph_pack_m7_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (ZI 0))])
+      ];
+    FN CT_Void "ptlf_unpack_u4_block_i8" [(p_i8, "dst32"); (CT_Int, "B"); (cp_u8, "qs16")]
+      [ FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+          [ SET (IDX (V "dst32") (V "i")) (CALL "ptlf_m32_elem_to_i8" [V "B"; CALL "m32_get_u4" [V "qs16"; V "i"]]) ] ];
+    FN CT_Void "ptlf_acc_add_corr_row"
+      [(P ty_acc, "acc"); (CP ty_qt, "W"); (CT_Size, "rr"); (cp_u8, "hxu8"); (cp_u16, "hxsc"); (cp_i32, "mant")]
+      [ IF1 (NOT (ARR (V "W") "corr_i8")) [RETV];
+        CDECL CT_Int "ck" (TERN (GT (ARR (V "W") "corr_k") (ZI 0)) (ARR (V "W") "corr_k") (ZI 1));
+        FOR_INC CT_Int "cj" (ZI 0) (V "ck")
+          [ CDECL CT_Size "slot" (ADD (MUL (V "rr") (CAST CT_Size (V "ck"))) (CAST CT_Size (V "cj")));
+            CDECL CT_U16 "cs_w" (IDX (ARR (V "W") "corr_scales") (V "slot"));
+            IF1 (EQ (V "cs_w") (ZI 0)) [CS_Continue];
+            CDECL CT_Size "cm" (CAST CT_Size (IDX (ARR (V "W") "corr_modes") (V "slot")));
+            DECL CT_I32 "dot"
+              (CALL "ptlf_dot32_u8_i8_vec"
+                    [ ADD (V "hxu8") (MUL (V "cm") (ZI 32));
+                      ADD (ARR (V "W") "corr_i8") (MUL (V "slot") (ZI 32));
+                      IDX (ARR (V "W") "corr_qsums") (V "slot") ]);
+            IF1 (NE (V "dot") (ZI 0))
+              [ DECL CT_U16 "rs" (CALL "p16_code_r" [CALL "p16_mul" [V "cs_w"; IDX (V "hxsc") (V "cm")]]);
+                IF1 (NE (V "rs") (ZI 0))
+                  [ DECL CT_I32 "cq" (SUB (CAST CT_I32 (SHR (V "rs") (ZI 8))) (DIV (V "PTLF_BIAS16") (V "PTLF_RUNGS16")));
+                    DECL CT_I32 "cs" (SHR (MUL (V "dot") (IDX (V "mant") (BAND (V "rs") (ZI 255)))) (ZI 13));
+                    EX (CALL "ptlf_acc_merge" [V "acc"; V "cs"; V "cq"]) ] ] ]
+      ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 7. Graph Ops 4, 4b, 5, 6 (GEMM/GEMV, Residual Add, Bias, RoPE)        *)
+(* --------------------------------------------------------------------- *)
+
+(* Shared helper for merging a non-zero dot product into an accumulator. *)
+Local Definition stmt_dot_merge (dot_e wsc_e xsc_e acc_ptr_e : cexpr) : list cstmt :=
+  [ DECL CT_I32 "dot" dot_e;
+    IF1 (NE (V "dot") (ZI 0))
+      [ DECL CT_U16 "rs" (CALL "p16_code_r" [CALL "p16_mul" [wsc_e; xsc_e]]);
+        IF1 (NE (V "rs") (ZI 0))
+          [ DECL CT_I32 "cq" (SUB (CAST CT_I32 (SHR (V "rs") (ZI 8))) (DIV (V "PTLF_BIAS16") (V "PTLF_RUNGS16")));
+            DECL CT_I32 "cs" (SHR (MUL (V "dot") (IDX (V "mant") (BAND (V "rs") (ZI 255)))) (ZI 13));
+            EX (CALL "ptlf_acc_merge" [acc_ptr_e; V "cs"; V "cq"]) ] ]
+  ].
+
+Definition ptlf_graph_gemm_ast : list cdecl :=
+  [ CD_Comment "Graph Op 4: Multi-threaded 4x4 BLAS-tiled maddubs/dpbusd GEMM/GEMV (zero float)";
+    FN CT_Void "ptlf_graph_gemm_core"
+      [(p_ten, "dst"); (CP ty_qt, "W"); (cp_ten, "x_m7"); (cp_u16, "s_rms"); (CT_Int, "ith"); (CT_Int, "nth")]
+      [ CDECL CT_I64 "n_rows" (CAST CT_I64 (ARR (V "W") "n_rows"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "x_m7") "ne") (ZI 1));
+        CDECL CT_Size "nb" (ARR (V "W") "n_blocks_per_row");
+        CDECL CT_Size "nb_pow2" (TERN (ARR (V "W") "nb_pow2") (ARR (V "W") "nb_pow2") (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]));
+        CDECL CT_Int "is_u4" (LAND (EQ (ARR (V "W") "qs_i8") (V "NULL")) (NE (ARR (V "W") "blocks4") (V "NULL")));
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [ARR (V "W") "n_cols"]);
+        CDECL CT_U16 "p128" (CALL "p16_of_pos_int" [ZI 128]);
+        CDECL CT_U16 "p127" (CALL "p16_of_pos_int" [ZI 127]);
+        CDECL CT_U16 "had5_scale"
+          (CALL "p16_mul"
+                [ CALL "had_trib_corr_c" [ZI 5];
+                  CALL "p16_div" [CALL "p16_mul" [V "p128"; V "p128"]; CALL "p16_mul" [V "p127"; V "p127"]] ]);
+        CS_IfDef "defined(PTLF_HAVE_CUDA)"
+          [ IF1 (LAND (NOT (V "is_u4"))
+                     (LAND (NE (ARR (V "W") "qs_i8") (V "NULL"))
+                           (LAND (EQ (V "s_rms") (V "NULL")) (CALL "ptlf_cuda_enabled" []))))
+              [ IF1 (GT (V "ith") (ZI 0)) [RETV];
+                CDECL CT_Size "nt_sz" (CAST CT_Size (V "n_tokens"));
+                DECL p_i8 "x_i8_cu" (CAST p_i8 (CALL "malloc" [MUL (MUL (V "nt_sz") (V "nb")) (ZI 32)]));
+                DECL p_u16 "x_sc_cu" (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nt_sz") (V "nb")) (SZ CT_U16)]));
+                IF1 (LAND (NE (V "x_i8_cu") (V "NULL")) (NE (V "x_sc_cu") (V "NULL")))
+                  [ FOR_INC CT_Size "tc" (ZI 0) (V "nt_sz")
+                      [ DECL p_u8 "base_c" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (V "tc") (V "stride")));
+                        CDECL cp_u8  "xu8_c" (CALL "ptlf_m7_tok_u8" [V "base_c"; V "nb"]);
+                        CDECL cp_u16 "xsc_c" (CALL "ptlf_m7_tok_scales" [V "base_c"; V "nb"]);
+                        DECL p_i8 "dst_xi" (ADD (V "x_i8_cu") (MUL (MUL (V "tc") (V "nb")) (ZI 32)));
+                        FOR_INC CT_Size "ic" (ZI 0) (MUL (V "nb") (ZI 32))
+                          [ SET (IDX (V "dst_xi") (V "ic")) (CAST CT_I8 (BXOR (IDX (V "xu8_c") (V "ic")) (ZU 128))) ];
+                        EX (CALL "memcpy" [ADD (V "x_sc_cu") (MUL (V "tc") (V "nb")); V "xsc_c"; MUL (V "nb") (SZ CT_U16)]) ];
+                    DECL CT_Int "cu_ok"
+                      (CALL "ptlf_cuda_m_gemm_run"
+                        [ CAST p_u16 (ARR (V "dst") "data"); ARR (V "W") "qs_i8"; ARR (V "W") "scales";
+                          ARR (V "W") "row_scales"; V "x_i8_cu"; V "x_sc_cu"; ARR (V "W") "s_T";
+                          V "had5_scale"; CAST CT_U32 (V "n_rows"); CAST CT_U32 (V "n_tokens"); CAST CT_U32 (V "nb") ]);
+                    EX (CALL "free" [V "x_i8_cu"]);
+                    EX (CALL "free" [V "x_sc_cu"]);
+                    IF1 (V "cu_ok") [RETV] ];
+                EX (CALL "free" [V "x_i8_cu"]);
+                EX (CALL "free" [V "x_sc_cu"]) ] ] [];
+        CDECL cp_i32 "mant" (CALL "p16_mant_table" []);
+        CDECL CT_I64 "r0" (DIV (MUL (V "n_rows") (V "ith")) (V "nth"));
+        CDECL CT_I64 "r1" (DIV (MUL (V "n_rows") (ADD (V "ith") (ZI 1))) (V "nth"));
+        DECL CT_I64 "r" (V "r0");
+        CS_IfDef "defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)"
+          [ CDECL CT_I64 "r_amx_start" (BAND (ADD (V "r0") (ZI 15)) (BNOT (CAST CT_I64 (ZI 15))));
+            CDECL CT_I64 "r_amx_end"   (BAND (V "r1") (BNOT (CAST CT_I64 (ZI 15))));
+            CDECL CT_I64 "n_tok_amx"   (BAND (V "n_tokens") (BNOT (CAST CT_I64 (ZI 15))));
+            IF1 (LAND (NOT (V "is_u4"))
+                 (LAND (ARR (V "W") "amx_b")
+                 (LAND (GE (V "n_tokens") (ZI 16))
+                 (LAND (GT (V "r_amx_end") (V "r_amx_start"))
+                       (CALL "ptlf_amx_enable_once" [])))))
+              [ CS_Comment "Row prefix [r0, r_amx_start)";
+                FOR_INC CT_I64 "rp" (V "r0") (V "r_amx_start")
+                  [ CDECL cp_i8 "wi8" (ADD (ARR (V "W") "qs_i8") (MUL (MUL (CAST CT_Size (V "rp")) (V "nb")) (ZI 32)));
+                    CDECL cp_u16 "wsc" (ADD (ARR (V "W") "scales") (MUL (CAST CT_Size (V "rp")) (V "nb")));
+                    CDECL cp_i16 "wqs" (ADD (ARR (V "W") "qsums") (MUL (CAST CT_Size (V "rp")) (V "nb")));
+                    CDECL CT_U16 "srt" (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "rp")]);
+                    FOR_INC CT_I64 "t" (ZI 0) (V "n_tokens")
+                      [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+                        CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                        CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                        CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                        CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                        DECL ty_acc "acc" (IL [ZI 0; ZI 0]);
+                        FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                          (stmt_dot_merge
+                             (CALL "ptlf_dot32_u8_i8_vec" [ADD (V "xu8") (MUL (V "b") (ZI 32)); ADD (V "wi8") (MUL (V "b") (ZI 32)); IDX (V "wqs") (V "b")])
+                             (IDX (V "wsc") (V "b")) (IDX (V "xsc") (V "b")) (ADR (V "acc")));
+                        EX (CALL "ptlf_acc_add_corr_row" [ADR (V "acc"); V "W"; CAST CT_Size (V "rp"); V "hxu8"; V "hxsc"; V "mant"]);
+                        DECL CT_U16 "val" (CALL "p16_mul" [V "srt"; CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [V "acc"]]]);
+                        SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (CAST CT_Size (V "rp"))))
+                            (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "val"]) (V "val")) ] ];
+                CS_Comment "16x16 AMX-INT8 _tile_dpbusd over [r_amx_start, r_amx_end) x [0, n_tok_amx)";
+                EX (CALL "ptlf_amx_load_cfg_16x16_k32" []);
+                FOR_ (DECL CT_I64 "ra" (V "r_amx_start")) (LT (V "ra") (V "r_amx_end")) (SET_ADD (V "ra") (ZI 16))
+                  [ CDECL CT_Size "panel" (DIV (CAST CT_Size (V "ra")) (ZI 16));
+                    DA cp_u16 "wsc" [16%nat];
+                    DA cp_i16 "wqs" [16%nat];
+                    DA CT_U16 "srt" [16%nat];
+                    FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                      [ DECL CT_Size "rr" (CAST CT_Size (ADD (V "ra") (V "ri")));
+                        SET (IDX (V "wsc") (V "ri")) (ADD (ARR (V "W") "scales") (MUL (V "rr") (V "nb")));
+                        SET (IDX (V "wqs") (V "ri")) (ADD (ARR (V "W") "qsums")  (MUL (V "rr") (V "nb")));
+                        SET (IDX (V "srt") (V "ri")) (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "rr")]) ];
+                    FOR_ (DECL CT_I64 "ta" (ZI 0)) (LT (V "ta") (V "n_tok_amx")) (SET_ADD (V "ta") (ZI 16))
+                      [ DA cp_u16 "xsc"  [16%nat];
+                        DA cp_u8  "hxu8" [16%nat];
+                        DA cp_u16 "hxsc" [16%nat];
+                        DA ty_acc "acc"  [16%nat; 16%nat];
+                        FOR_INC CT_Int "ti" (ZI 0) (ZI 16)
+                          [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (ADD (V "ta") (V "ti"))) (V "stride")));
+                            SET (IDX (V "xsc")  (V "ti")) (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                            SET (IDX (V "hxu8") (V "ti")) (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                            SET (IDX (V "hxsc") (V "ti")) (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                            FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                              [ SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "sum") (ZI 0);
+                                SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "q")   (ZI 0) ] ];
+                        DECL p_u8 "x_t0_base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "ta")) (V "stride")));
+                        CDECL cp_u8 "x_u8_t0" (CALL "ptlf_m7_tok_u8" [V "x_t0_base"; V "nb"]);
+                        CS_IfDef "defined(__AVX512F__) && defined(__AVX512DQ__)"
+                          [ DA CT_I32 "acc_sum" [16%nat; 16%nat];
+                            DA CT_I32 "acc_q"   [16%nat; 16%nat];
+                            EX (CALL "memset" [V "acc_sum"; ZI 0; SZE (V "acc_sum")]);
+                            EX (CALL "memset" [V "acc_q";   ZI 0; SZE (V "acc_q")]);
+                            FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                              [ DA CT_I32 "dots" [256%nat];
+                                DA CT_U16 "wsc16" [16%nat];
+                                DA CT_I32 "wqs16_sh7" [16%nat];
+                                DA CT_U16 "xsc16" [16%nat];
+                                FOR_INC CT_Int "i" (ZI 0) (ZI 16)
+                                  [ SET (IDX (V "wsc16") (V "i")) (IDX (IDX (V "wsc") (V "i")) (V "b"));
+                                    SET (IDX (V "wqs16_sh7") (V "i")) (SHL (CAST CT_I32 (IDX (IDX (V "wqs") (V "i")) (V "b"))) (ZI 7));
+                                    SET (IDX (V "xsc16") (V "i")) (IDX (IDX (V "xsc") (V "i")) (V "b")) ];
+                                EX (CALL "ptlf_amx_dpbusd_16x16_k32"
+                                      [ V "dots"; ADD (V "x_u8_t0") (MUL (V "b") (ZI 32)); V "stride";
+                                        ADD (ARR (V "W") "amx_b") (MUL (ADD (MUL (V "panel") (V "nb")) (V "b")) (ZI 512)) ]);
+                                EX (CALL "ptlf_amx_merge_16x16_k32"
+                                      [V "acc_sum"; V "acc_q"; V "dots"; V "wsc16"; V "wqs16_sh7"; V "xsc16"]) ];
+                            FOR_INC CT_Int "ti" (ZI 0) (ZI 16)
+                              [ FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                                  [ SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "sum") (IDX (IDX (V "acc_sum") (V "ti")) (V "ri"));
+                                    SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "q")   (IDX (IDX (V "acc_q")   (V "ti")) (V "ri")) ] ] ]
+                          [ FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                              [ DA CT_I32 "dots" [256%nat];
+                                EX (CALL "ptlf_amx_dpbusd_16x16_k32"
+                                      [ V "dots"; ADD (V "x_u8_t0") (MUL (V "b") (ZI 32)); V "stride";
+                                        ADD (ARR (V "W") "amx_b") (MUL (ADD (MUL (V "panel") (V "nb")) (V "b")) (ZI 512)) ]);
+                                FOR_INC CT_Int "ti" (ZI 0) (ZI 16)
+                                  [ CDECL CT_U16 "xs" (IDX (IDX (V "xsc") (V "ti")) (V "b"));
+                                    CDECL cp_i32 "drow" (ADD (V "dots") (MUL (V "ti") (ZI 16)));
+                                    FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                                      (stmt_dot_merge
+                                         (SUB (IDX (V "drow") (V "ri")) (SHL (CAST CT_I32 (IDX (IDX (V "wqs") (V "ri")) (V "b"))) (ZI 7)))
+                                         (IDX (IDX (V "wsc") (V "ri")) (V "b")) (V "xs")
+                                         (ADR (IDX (IDX (V "acc") (V "ri")) (V "ti")))) ] ] ];
+                        IF1 (ARR (V "W") "corr_i8")
+                          [ FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                              [ CDECL CT_Size "rr" (CAST CT_Size (ADD (V "ra") (V "ri")));
+                                FOR_INC CT_Int "ti" (ZI 0) (ZI 16)
+                                  [ EX (CALL "ptlf_acc_add_corr_row"
+                                          [ADR (IDX (IDX (V "acc") (V "ri")) (V "ti")); V "W"; V "rr";
+                                           IDX (V "hxu8") (V "ti"); IDX (V "hxsc") (V "ti"); V "mant"]) ] ] ];
+                        FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                          [ FOR_INC CT_Int "ti" (ZI 0) (ZI 16)
+                              [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "srt") (V "ri"); CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [IDX (IDX (V "acc") (V "ri")) (V "ti")]]]);
+                                SET (IDX (CAST p_u16 (ARR (V "dst") "data"))
+                                         (ADD (MUL (CAST CT_Size (ADD (V "ta") (V "ti"))) (V "n_rows")) (CAST CT_Size (ADD (V "ra") (V "ri")))))
+                                    (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (ADD (V "ta") (V "ti")); V "val"]) (V "val")) ] ] ];
+                    CS_Comment "Token tail [n_tok_amx, n_tokens) for rows [ra, ra + 16)";
+                    FOR_INC CT_I64 "t" (V "n_tok_amx") (V "n_tokens")
+                      [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+                        CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                        CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                        CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                        CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                        FOR_INC CT_Int "ri" (ZI 0) (ZI 16)
+                          [ CDECL CT_Size "rr" (CAST CT_Size (ADD (V "ra") (V "ri")));
+                            CDECL cp_i8 "wi8" (ADD (ARR (V "W") "qs_i8") (MUL (MUL (V "rr") (V "nb")) (ZI 32)));
+                            DECL ty_acc "acc" (IL [ZI 0; ZI 0]);
+                            FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                              (stmt_dot_merge
+                                 (CALL "ptlf_dot32_u8_i8_vec" [ADD (V "xu8") (MUL (V "b") (ZI 32)); ADD (V "wi8") (MUL (V "b") (ZI 32)); IDX (IDX (V "wqs") (V "ri")) (V "b")])
+                                 (IDX (IDX (V "wsc") (V "ri")) (V "b")) (IDX (V "xsc") (V "b")) (ADR (V "acc")));
+                            EX (CALL "ptlf_acc_add_corr_row" [ADR (V "acc"); V "W"; V "rr"; V "hxu8"; V "hxsc"; V "mant"]);
+                            DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "srt") (V "ri"); CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [V "acc"]]]);
+                            SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (V "rr")))
+                                (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "val"]) (V "val")) ] ] ];
+                EX (CALL "_tile_release" []);
+                SET (V "r") (V "r_amx_end") ] ]
+          [];
+        FOR_ CS_Skip (LE (ADD (V "r") (ZI 4)) (V "r1")) (SET_ADD (V "r") (ZI 4))
+          [ DA cp_i8 "wi8" [4%nat];
+            DA (CP ty_blk4) "wb4" [4%nat];
+            DA cp_u16 "wsc" [4%nat];
+            DA cp_i16 "wqs" [4%nat];
+            DA CT_U16 "s_row_total" [4%nat];
+            FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+              [ DECL CT_Size "rr" (CAST CT_Size (ADD (V "r") (V "ri")));
+                SET (IDX (V "wi8") (V "ri")) (TERN (V "is_u4") (V "NULL") (ADD (ARR (V "W") "qs_i8") (MUL (MUL (V "rr") (V "nb")) (ZI 32))));
+                SET (IDX (V "wb4") (V "ri")) (TERN (V "is_u4") (ADD (ARR (V "W") "blocks4") (MUL (V "rr") (V "nb"))) (V "NULL"));
+                SET (IDX (V "wsc") (V "ri")) (ADD (ARR (V "W") "scales") (MUL (V "rr") (V "nb")));
+                SET (IDX (V "wqs") (V "ri")) (ADD (ARR (V "W") "qsums")  (MUL (V "rr") (V "nb")));
+                SET (IDX (V "s_row_total") (V "ri")) (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "rr")]) ];
+            DECL CT_I64 "t" (ZI 0);
+            FOR_ CS_Skip (LE (ADD (V "t") (ZI 4)) (V "n_tokens")) (SET_ADD (V "t") (ZI 4))
+              [ DA cp_u8  "xu8"  [4%nat];
+                DA cp_u16 "xsc"  [4%nat];
+                DA cp_u8  "hxu8" [4%nat];
+                DA cp_u16 "hxsc" [4%nat];
+                DA ty_acc "acc"  [4%nat; 4%nat];
+                FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
+                  [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (ADD (V "t") (V "ti"))) (V "stride")));
+                    SET (IDX (V "xu8")  (V "ti")) (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                    SET (IDX (V "xsc")  (V "ti")) (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                    SET (IDX (V "hxu8") (V "ti")) (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                    SET (IDX (V "hxsc") (V "ti")) (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                    FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                      [ SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "sum") (ZI 0);
+                        SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "q")   (ZI 0) ] ];
+                FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                  [ DA CT_I8 "wtmp" [4%nat; 32%nat];
+                    DA cp_i8 "wp" [4%nat];
+                    IF2 (V "is_u4")
+                      [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                          [ EX (CALL "ptlf_unpack_u4_block_i8" [IDX (V "wtmp") (V "ri"); ARR (V "W") "bpw"; FLD (IDX (IDX (V "wb4") (V "ri")) (V "b")) "qs"]);
+                            SET (IDX (V "wp") (V "ri")) (IDX (V "wtmp") (V "ri")) ] ]
+                      [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                          [ SET (IDX (V "wp") (V "ri")) (ADD (IDX (V "wi8") (V "ri")) (MUL (V "b") (ZI 32))) ] ];
+                    DAI cp_u8 "xp" [4%nat]
+                      [ ADD (IDX (V "xu8") (ZI 0)) (MUL (V "b") (ZI 32));
+                        ADD (IDX (V "xu8") (ZI 1)) (MUL (V "b") (ZI 32));
+                        ADD (IDX (V "xu8") (ZI 2)) (MUL (V "b") (ZI 32));
+                        ADD (IDX (V "xu8") (ZI 3)) (MUL (V "b") (ZI 32)) ];
+                    CDAI CT_U16 "xs" [4%nat]
+                      [ IDX (IDX (V "xsc") (ZI 0)) (V "b");
+                        IDX (IDX (V "xsc") (ZI 1)) (V "b");
+                        IDX (IDX (V "xsc") (ZI 2)) (V "b");
+                        IDX (IDX (V "xsc") (ZI 3)) (V "b") ];
+                    FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                      [ CDECL CT_U16 "ws" (IDX (IDX (V "wsc") (V "ri")) (V "b"));
+                        CDECL CT_I16 "wq" (IDX (IDX (V "wqs") (V "ri")) (V "b"));
+                        FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
+                          (stmt_dot_merge
+                             (CALL "ptlf_dot32_u8_i8_vec" [IDX (V "xp") (V "ti"); IDX (V "wp") (V "ri"); V "wq"])
+                             (V "ws") (IDX (V "xs") (V "ti")) (ADR (IDX (IDX (V "acc") (V "ri")) (V "ti")))) ] ];
+                IF1 (ARR (V "W") "corr_i8")
+                  [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                      [ CDECL CT_Size "rr" (CAST CT_Size (ADD (V "r") (V "ri")));
+                        FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
+                          [ EX (CALL "ptlf_acc_add_corr_row"
+                                  [ADR (IDX (IDX (V "acc") (V "ri")) (V "ti")); V "W"; V "rr";
+                                   IDX (V "hxu8") (V "ti"); IDX (V "hxsc") (V "ti"); V "mant"]) ] ] ];
+                FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                  [ FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
+                      [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "s_row_total") (V "ri"); CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [IDX (IDX (V "acc") (V "ri")) (V "ti")]]]);
+                        SET (IDX (CAST p_u16 (ARR (V "dst") "data"))
+                                 (ADD (MUL (CAST CT_Size (ADD (V "t") (V "ti"))) (V "n_rows")) (CAST CT_Size (ADD (V "r") (V "ri")))))
+                            (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (ADD (V "t") (V "ti")); V "val"]) (V "val")) ] ] ];
+            FOR_ CS_Skip (LT (V "t") (V "n_tokens")) (EX (INC (V "t")))
+              [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+                CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                DAI ty_acc "acc" [4%nat] [IL [ZI 0; ZI 0]; IL [ZI 0; ZI 0]; IL [ZI 0; ZI 0]; IL [ZI 0; ZI 0]];
+                FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                  [ CDECL cp_u8 "xp" (ADD (V "xu8") (MUL (V "b") (ZI 32)));
+                    CDECL CT_U16 "xs" (IDX (V "xsc") (V "b"));
+                    FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                      ([ DA CT_I8 "wtmp" [32%nat];
+                         DECL cp_i8 "wp" (V "NULL");
+                         IF2 (V "is_u4")
+                           [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp"; ARR (V "W") "bpw"; FLD (IDX (IDX (V "wb4") (V "ri")) (V "b")) "qs"]);
+                             SET (V "wp") (V "wtmp") ]
+                           [ SET (V "wp") (ADD (IDX (V "wi8") (V "ri")) (MUL (V "b") (ZI 32))) ] ]
+                       ++ stmt_dot_merge
+                            (CALL "ptlf_dot32_u8_i8_vec" [V "xp"; V "wp"; IDX (IDX (V "wqs") (V "ri")) (V "b")])
+                            (IDX (IDX (V "wsc") (V "ri")) (V "b")) (V "xs") (ADR (IDX (V "acc") (V "ri")))) ];
+                IF1 (ARR (V "W") "corr_i8")
+                  [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                      [ EX (CALL "ptlf_acc_add_corr_row" [ADR (IDX (V "acc") (V "ri")); V "W"; CAST CT_Size (ADD (V "r") (V "ri")); V "hxu8"; V "hxsc"; V "mant"]) ] ];
+                FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                  [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "s_row_total") (V "ri"); CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [IDX (V "acc") (V "ri")]]]);
+                    SET (IDX (CAST p_u16 (ARR (V "dst") "data"))
+                             (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (CAST CT_Size (ADD (V "r") (V "ri")))))
+                        (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "val"]) (V "val")) ] ] ];
+        FOR_ CS_Skip (LT (V "r") (V "r1")) (EX (INC (V "r")))
+          [ CDECL cp_i8 "wi8" (TERN (V "is_u4") (V "NULL") (ADD (ARR (V "W") "qs_i8") (MUL (MUL (CAST CT_Size (V "r")) (V "nb")) (ZI 32))));
+            CDECL (CP ty_blk4) "wb4" (TERN (V "is_u4") (ADD (ARR (V "W") "blocks4") (MUL (CAST CT_Size (V "r")) (V "nb"))) (V "NULL"));
+            CDECL cp_u16 "wsc" (ADD (ARR (V "W") "scales") (MUL (CAST CT_Size (V "r")) (V "nb")));
+            CDECL cp_i16 "wqs" (ADD (ARR (V "W") "qsums")  (MUL (CAST CT_Size (V "r")) (V "nb")));
+            CDECL CT_U16 "s_row_total" (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "r")]);
+            FOR_INC CT_I64 "t" (ZI 0) (V "n_tokens")
+              [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+                CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                DECL ty_acc "acc" (IL [ZI 0; ZI 0]);
+                FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                  ([ DA CT_I8 "wtmp" [32%nat];
+                     DECL cp_i8 "wp" (V "NULL");
+                     IF2 (V "is_u4")
+                       [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp"; ARR (V "W") "bpw"; FLD (IDX (V "wb4") (V "b")) "qs"]);
+                         SET (V "wp") (V "wtmp") ]
+                       [ SET (V "wp") (ADD (V "wi8") (MUL (V "b") (ZI 32))) ] ]
+                   ++ stmt_dot_merge
+                        (CALL "ptlf_dot32_u8_i8_vec" [ADD (V "xu8") (MUL (V "b") (ZI 32)); V "wp"; IDX (V "wqs") (V "b")])
+                        (IDX (V "wsc") (V "b")) (IDX (V "xsc") (V "b")) (ADR (V "acc")));
+                EX (CALL "ptlf_acc_add_corr_row" [ADR (V "acc"); V "W"; CAST CT_Size (V "r"); V "hxu8"; V "hxsc"; V "mant"]);
+                DECL CT_U16 "val" (CALL "p16_mul" [V "s_row_total"; CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [V "acc"]]]);
+                SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (CAST CT_Size (V "r"))))
+                    (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "val"]) (V "val")) ] ]
+      ];
+    FN CT_Void "ptlf_graph_gemm_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x_m7"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        EX (CALL "ptlf_graph_gemm_core" [V "dst"; CAST (CP ty_qt) (V "userdata"); V "x_m7"; V "NULL"; V "ith"; V "nth"]) ];
+    FN CT_Void "ptlf_graph_gemm_scaled_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x_m7"); (cp_ten, "s_rms"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        EX (CALL "ptlf_graph_gemm_core" [V "dst"; CAST (CP ty_qt) (V "userdata"); V "x_m7"; CAST cp_u16 (ARR (V "s_rms") "data"); V "ith"; V "nth"]) ];
+    FN p_ten "ptlf_graph_gemm" [(p_ctx, "ctx"); (P ty_qt, "W"); (p_ten, "x_m7")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; CAST CT_I64 (ARR (V "W") "n_rows"); IDX (ARR (V "x_m7") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "x_m7"; V "ptlf_graph_gemm_op"; V "GGML_N_TASKS_MAX"; V "W"]) ];
+    FN p_ten "ptlf_graph_gemm_scaled" [(p_ctx, "ctx"); (P ty_qt, "W"); (p_ten, "x_m7"); (p_ten, "s_rms")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; CAST CT_I64 (ARR (V "W") "n_rows"); IDX (ARR (V "x_m7") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "x_m7"; V "s_rms"; V "ptlf_graph_gemm_scaled_op"; V "GGML_N_TASKS_MAX"; V "W"]) ];
+    CD_Comment "Graph Op 4b: Rotated-domain residual add (x_m7 + delta_p16 -> x_next_m7)";
+    FN CT_Void "ptlf_graph_res_add_m7_op"
+      [(p_ten, "dst"); (cp_ten, "x_m7"); (cp_ten, "delta_p16"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_I64 "n_cols" (IDX (ARR (V "delta_p16") "ne") (ZI 0));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "delta_p16") "ne") (ZI 1));
+        CDECL CT_Size "nb" (DIV (CAST CT_Size (ADD (V "n_cols") (ZI 31))) (ZI 32));
+        DECL CT_Int "k_pow2" (ZI 0);
+        CDECL CT_Size "nb_pow2" (CALL "ptlf_nb_pow2" [V "nb"; ADR (V "k_pow2")]);
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [CAST CT_Size (V "n_cols")]);
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        DECL p_u16 "rot_all"
+          (TERN (GT (V "nb") (ZI 0)) (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nb") (ZI 32)) (SZ CT_U16)])) (V "NULL"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "delta_t" (ADD (CAST cp_u16 (ARR (V "delta_p16") "data")) (MUL (CAST CT_Size (V "t")) (V "n_cols")));
+            CDECL (CP ty_blk) "x_blks" (CAST (CP ty_blk) (ADD (CAST cp_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride"))));
+            DECL p_u8 "o_base" (ADD (CAST p_u8 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+            DECL (P ty_blk) "o_blks" (CAST (P ty_blk) (V "o_base"));
+            DECL p_u8  "o_u8" (CALL "ptlf_m7_tok_u8" [V "o_base"; V "nb"]);
+            DECL p_u16 "o_sc" (CALL "ptlf_m7_tok_scales" [V "o_base"; V "nb"]);
+            FOR_INC CT_Size "b" (ZI 0) (V "nb")
+              [ DECL CT_Size "off" (MUL (V "b") (ZI 32));
+                DECL CT_Size "len"
+                  (TERN (LT (SUB (CAST CT_Size (V "n_cols")) (V "off")) (ZI 32))
+                        (SUB (CAST CT_Size (V "n_cols")) (V "off")) (ZI 32));
+                DA CT_U16 "rd" [32%nat];
+                DA CT_U16 "rs" [32%nat];
+                EX (CALL "p16_pad_rot32" [V "rd"; ADD (V "delta_t") (V "off"); V "len"]);
+                FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+                  [ DECL CT_U16 "rx" (CALL "m32_dequant_elem" [ZI 7; FLD (IDX (V "x_blks") (V "b")) "scale"; CALL "m32_unpack_u8" [IDX (FLD (IDX (V "x_blks") (V "b")) "qs") (V "i")]]);
+                    SET (IDX (V "rs") (V "i")) (CALL "p16_add" [V "rx"; IDX (V "rd") (V "i")]) ];
+                IF1 (V "rot_all") [EX (CALL "memcpy" [ADD (V "rot_all") (MUL (V "b") (ZI 32)); V "rs"; MUL (ZI 32) (SZ CT_U16)])];
+                DECL CT_U16 "sc" (CALL "p16_max_r_vec" [V "rs"; ZI 32]);
+                SET (FLD (IDX (V "o_blks") (V "b")) "len") (ZI 32);
+                SET (FLD (IDX (V "o_blks") (V "b")) "scale") (V "sc");
+                SET (IDX (V "o_sc") (V "b")) (V "sc");
+                DECL p_u8 "ou" (ADD (V "o_u8") (MUL (V "b") (ZI 32)));
+                FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+                  [ DECL ty_elem "q" (CALL "m32_quant_elem" [ZI 7; V "sc"; IDX (V "rs") (V "i")]);
+                    SET (IDX (FLD (IDX (V "o_blks") (V "b")) "qs") (V "i")) (CALL "m32_pack_u8" [V "q"]);
+                    SET (IDX (V "ou") (V "i"))
+                        (CAST CT_U8 (BXOR (CAST CT_U8 (CALL "ptlf_m32_elem_to_i8" [ZI 7; V "q"])) (ZU 128))) ] ];
+            IF1 (V "rot_all")
+              [ EX (CALL "ptlf_m7_pack_hmodes"
+                      [ CALL "ptlf_m7_tok_hxu8" [V "o_base"; V "nb"];
+                        CALL "ptlf_m7_tok_hxscales" [V "o_base"; V "nb"; V "nb_pow2"];
+                        V "rot_all"; V "nb"; V "nb_pow2"; V "k_pow2" ]) ] ];
+        EX (CALL "free" [V "rot_all"])
+      ];
+    FN p_ten "ptlf_graph_res_add_m7" [(p_ctx, "ctx"); (p_ten, "x_m7"); (p_ten, "delta_p16")]
+      [ RET (CALL "ggml_map_custom2" [V "ctx"; V "x_m7"; V "delta_p16"; V "ptlf_graph_res_add_m7_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    CD_Comment "Graph Op 5: Broadcast 1D bias add over 2D PTLF16 tensor";
+    FN CT_Void "ptlf_graph_bias_add_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL cp_u16 "bias" (CAST cp_u16 (V "userdata"));
+        CDECL CT_I64 "ne0" (IDX (ARR (V "x") "ne") (ZI 0));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "x") "ne") (ZI 1));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "px" (ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (CAST CT_Size (V "t")) (V "ne0")));
+            DECL p_u16   "pd" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "ne0")));
+            EX (CALL "ptlf_p16_add_vec" [V "pd"; V "px"; V "bias"; CAST CT_Size (V "ne0")]) ]
+      ];
+    FN p_ten "ptlf_graph_bias_add" [(p_ctx, "ctx"); (p_ten, "x"); (cp_u16, "bias")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        IF1 (NOT (V "bias")) [RET (V "x")];
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_bias_add_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (V "bias"))])
+      ];
+    CD_Comment "Graph Op 6: RoPE per-token per-head using vk_rope";
+    FN CT_Void "ptlf_bam_sincos_p16" [(CT_U32, "ang"); (cp_u16, "sin_qtr"); (p_u16, "out_c"); (p_u16, "out_s")]
+      [ DECL CT_U32 "quad" (SHR (V "ang") (ZI 30));
+        DECL CT_U32 "idx"  (BAND (SHR (V "ang") (ZI 20)) (ZU 1023));
+        DECL CT_U16 "s0"   (IDX (V "sin_qtr") (V "idx"));
+        DECL CT_U16 "c0"   (IDX (V "sin_qtr") (SUB (ZU 1024) (V "idx")));
+        IF2 (EQ (V "quad") (ZU 0))
+          [ SET (DRF (V "out_c")) (V "c0"); SET (DRF (V "out_s")) (V "s0") ]
+          [ IF2 (EQ (V "quad") (ZU 1))
+              [ SET (DRF (V "out_c")) (CALL "p16_neg" [V "s0"]); SET (DRF (V "out_s")) (V "c0") ]
+              [ IF2 (EQ (V "quad") (ZU 2))
+                  [ SET (DRF (V "out_c")) (CALL "p16_neg" [V "c0"]); SET (DRF (V "out_s")) (CALL "p16_neg" [V "s0"]) ]
+                  [ SET (DRF (V "out_c")) (V "s0"); SET (DRF (V "out_s")) (CALL "p16_neg" [V "c0"]) ] ] ]
+      ];
+    FN CT_Void "ptlf_graph_rope_pos_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (cp_ten, "t_pos"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_rope) "args" (CAST (CP ty_rope) (V "userdata"));
+        CDECL CT_Int "hd" (ARR (V "args") "head_dim");
+        CDECL CT_Int "n_rot" (TERN (LAND (GT (ARR (V "args") "n_rot") (ZI 0)) (LE (ARR (V "args") "n_rot") (V "hd"))) (ARR (V "args") "n_rot") (V "hd"));
+        CDECL CT_Int "half" (DIV (V "n_rot") (ZI 2));
+        CDECL CT_Int "is_split" (LOR (EQ (ARR (V "args") "rope_type") (ZI 2)) (LOR (EQ (ARR (V "args") "rope_type") (ZI 8)) (EQ (ARR (V "args") "rope_type") (ZI 40))));
+        CDECL CT_Size "ne0" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 0)));
+        CDECL CT_Int "n_heads" (CAST CT_Int (DIV (V "ne0") (CAST CT_Size (V "hd"))));
+        CDECL CT_Size "n_tokens" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 1)));
+        CDECL cp_i32 "poss" (CAST cp_i32 (ARR (V "t_pos") "data"));
+        CDECL CT_Size "t0" (DIV (MUL (V "n_tokens") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "t1" (DIV (MUL (V "n_tokens") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        DECL p_u16 "angles" (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "n_rot")) (SZ CT_U16)]));
+        FOR_INC CT_Size "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "px" (ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (V "t") (V "ne0")));
+            DECL p_u16   "pd" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "t") (V "ne0")));
+            CDECL CT_U32 "pos_u" (CAST CT_U32 (IDX (V "poss") (V "t")));
+            FOR_INC CT_Int "j" (ZI 0) (V "half")
+              [ DECL CT_U32 "ang" (MUL (V "pos_u") (IDX (ARR (V "args") "rope_step") (V "j")));
+                EX (CALL "ptlf_bam_sincos_p16" [V "ang"; ARR (V "args") "sin_qtr"; ADR (IDX (V "angles") (MUL (ZI 2) (V "j"))); ADR (IDX (V "angles") (ADD (MUL (ZI 2) (V "j")) (ZI 1)))]) ];
+            IF2 (V "is_split")
+              [ FOR_INC CT_Int "h" (ZI 0) (V "n_heads")
+                  [ CDECL cp_u16 "phx" (ADD (V "px") (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "hd"))));
+                    DECL p_u16   "phd" (ADD (V "pd") (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "hd"))));
+                    FOR_INC CT_Int "j" (ZI 0) (V "half")
+                      [ DECL CT_U16 "c" (IDX (V "angles") (MUL (ZI 2) (V "j")));
+                        DECL CT_U16 "s" (IDX (V "angles") (ADD (MUL (ZI 2) (V "j")) (ZI 1)));
+                        DECL CT_U16 "x0" (IDX (V "phx") (V "j"));
+                        DECL CT_U16 "x1" (IDX (V "phx") (ADD (V "j") (V "half")));
+                        SET (IDX (V "phd") (V "j")) (CALL "p16_sub" [CALL "p16_mul" [V "x0"; V "c"]; CALL "p16_mul" [V "x1"; V "s"]]);
+                        SET (IDX (V "phd") (ADD (V "j") (V "half"))) (CALL "p16_add" [CALL "p16_mul" [V "x0"; V "s"]; CALL "p16_mul" [V "x1"; V "c"]]) ];
+                    IF1 (LT (V "n_rot") (V "hd"))
+                      [ EX (CALL "memcpy" [ADD (V "phd") (V "n_rot"); ADD (V "phx") (V "n_rot"); MUL (CAST CT_Size (SUB (V "hd") (V "n_rot"))) (SZ CT_U16)]) ] ] ]
+              [ FOR_INC CT_Int "h" (ZI 0) (V "n_heads")
+                  [ CDECL cp_u16 "phx" (ADD (V "px") (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "hd"))));
+                    DECL p_u16   "phd" (ADD (V "pd") (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "hd"))));
+                    EX (CALL "vk_rope" [V "phd"; V "angles"; V "phx"; CAST CT_Size (V "n_rot")]);
+                    IF1 (LT (V "n_rot") (V "hd"))
+                      [ EX (CALL "memcpy" [ADD (V "phd") (V "n_rot"); ADD (V "phx") (V "n_rot"); MUL (CAST CT_Size (SUB (V "hd") (V "n_rot"))) (SZ CT_U16)]) ] ] ] ];
+        EX (CALL "free" [V "angles"])
+      ];
+    FN p_ten "ptlf_graph_rope_pos" [(p_ctx, "ctx"); (p_ten, "x"); (p_ten, "t_pos"); (CP ty_rope, "args")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "x"; V "t_pos"; V "ptlf_graph_rope_pos_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (V "args"))]) ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 8. Radix Attention (Graph Ops 7-8) and Per-Head RMSNorm               *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_radix_ast : list cdecl :=
+  [ CD_Comment "Pure-integer signed PTLF16 comparison: returns 1 if a > b";
+    FN CT_Int "ptlf_p16_gt" [(CT_U16, "a"); (CT_U16, "b")]
+      [ DECL CT_U16 "ra" (CALL "p16_code_r" [V "a"]);
+        DECL CT_U16 "rb" (CALL "p16_code_r" [V "b"]);
+        DECL CT_Int "sa" (TERN (EQ (V "ra") (ZI 0)) (ZI 0) (TERN (CALL "p16_code_neg" [V "a"]) (NEG (ZI 1)) (ZI 1)));
+        DECL CT_Int "sb" (TERN (EQ (V "rb") (ZI 0)) (ZI 0) (TERN (CALL "p16_code_neg" [V "b"]) (NEG (ZI 1)) (ZI 1)));
+        IF1 (NE (V "sa") (V "sb")) [RET (GT (V "sa") (V "sb"))];
+        IF1 (GT (V "sa") (ZI 0)) [RET (GT (V "ra") (V "rb"))];
+        IF1 (LT (V "sa") (ZI 0)) [RET (LT (V "ra") (V "rb"))];
+        RET (ZI 0)
+      ];
+    FN CT_Void "ptlf_softmax_with_sink" [(p_u16, "probs"); (cp_u16, "scores"); (CT_Size, "n"); (CT_U16, "sink_logit")]
+      [ DECL CT_U16 "m" (V "sink_logit");
+        FOR_INC CT_Size "i" (ZI 0) (V "n")
+          [ IF1 (CALL "ptlf_p16_gt" [IDX (V "scores") (V "i"); V "m"]) [SET (V "m") (IDX (V "scores") (V "i"))] ];
+        DECL p_u16 "ex" (CAST p_u16 (CALL "malloc" [MUL (V "n") (SZ CT_U16)]));
+        FOR_INC CT_Size "i" (ZI 0) (V "n")
+          [ SET (IDX (V "ex") (V "i")) (CALL "p16_exp" [CALL "p16_sub" [IDX (V "scores") (V "i"); V "m"]]) ];
+        DECL CT_U16 "e_sink" (CALL "p16_exp" [CALL "p16_sub" [V "sink_logit"; V "m"]]);
+        DECL CT_U16 "denom"  (CALL "p16_add" [CALL "p16_sum_n" [V "ex"; V "n"]; V "e_sink"]);
+        FOR_INC CT_Size "i" (ZI 0) (V "n")
+          [ SET (IDX (V "probs") (V "i")) (CALL "p16_div" [IDX (V "ex") (V "i"); V "denom"]) ];
+        EX (CALL "free" [V "ex"])
+      ];
+    CD_Comment "Graph Op 7: Radix prefix KV cache push (parallel over KV heads)";
+    FN CT_Void "ptlf_graph_radix_kv_push_op"
+      [(p_ten, "dst"); (cp_ten, "k_rope"); (cp_ten, "v"); (cp_ten, "t_tokens"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ DECL (P ty_layer) "ly" (CAST (P ty_layer) (V "userdata"));
+        CDECL cp_i32 "toks" (CAST cp_i32 (ARR (V "t_tokens") "data"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "t_tokens") "ne") (ZI 0));
+        CDECL CT_I64 "kv_dim" (IDX (ARR (V "k_rope") "ne") (ZI 0));
+        CDECL CT_Int "hd" (ARR (V "ly") "head_dim");
+        CDECL CT_Int "n_kv" (ARR (V "ly") "n_head_kv");
+        CDECL cp_i32 "poss"
+          (TERN (LAND (ARR (V "ly") "t_pos_cur") (ARR (ARR (V "ly") "t_pos_cur") "data"))
+                (CAST cp_i32 (ARR (ARR (V "ly") "t_pos_cur") "data"))
+                (V "NULL"));
+        CDECL CT_Int "reset_seq" (LAND (V "poss") (LAND (GT (V "n_tokens") (ZI 0)) (EQ (IDX (V "poss") (ZI 0)) (ZI 0))));
+        CDECL CT_Int "h0" (CAST CT_Int (DIV (MUL (V "n_kv") (V "ith")) (V "nth")));
+        CDECL CT_Int "h1" (CAST CT_Int (DIV (MUL (V "n_kv") (ADD (V "ith") (ZI 1))) (V "nth")));
+        FOR_INC CT_Int "h" (V "h0") (V "h1")
+          [ DECL (P ty_rm7h) "kh" (ADR (IDX (ARR (V "ly") "kv_heads") (V "h")));
+            IF1 (NOT (ARR (V "kh") "root")) [SET (ARR (V "kh") "root") (CALL "ptlf_radix_m7_new" [])];
+            IF1 (V "reset_seq") [SET (ARR (V "kh") "seq_len") (ZI 0)];
+            DECL CT_Size "need" (ADD (ARR (V "kh") "seq_len") (CAST CT_Size (V "n_tokens")));
+            IF1 (GT (V "need") (ARR (V "kh") "seq_cap"))
+              [ DECL CT_Size "nc" (MUL (V "need") (ZI 2));
+                SET (ARR (V "kh") "seq") (CAST (P (P ty_rm7n)) (CALL "realloc" [ARR (V "kh") "seq"; MUL (V "nc") (SZ (P ty_rm7n))]));
+                SET (ARR (V "kh") "seq_cap") (V "nc") ];
+            IF1 (GT (CAST CT_Size (V "n_tokens")) (ARR (V "kh") "batch_cap"))
+              [ SET (ARR (V "kh") "batch_start") (CAST p_sz (CALL "realloc" [ARR (V "kh") "batch_start"; MUL (CAST CT_Size (V "n_tokens")) (SZ CT_Size)]));
+                SET (ARR (V "kh") "batch_pos")   (CAST p_sz (CALL "realloc" [ARR (V "kh") "batch_pos";   MUL (CAST CT_Size (V "n_tokens")) (SZ CT_Size)]));
+                SET (ARR (V "kh") "batch_cap")   (CAST CT_Size (V "n_tokens")) ];
+            DECL CT_Size "seq_base" (ZI 0);
+            DECL (P ty_rm7n) "cur" (TERN (EQ (ARR (V "kh") "seq_len") (ZI 0)) (ARR (V "kh") "root") (IDX (ARR (V "kh") "seq") (SUB (ARR (V "kh") "seq_len") (ZI 1))));
+            FOR_INC CT_I64 "t" (ZI 0) (V "n_tokens")
+              [ IF1 (LAND (V "poss") (EQ (IDX (V "poss") (V "t")) (ZI 0)))
+                  [ SET (V "seq_base") (ARR (V "kh") "seq_len");
+                    SET (V "cur") (ARR (V "kh") "root") ];
+                SET (V "cur") (CALL "ptlf_radix_m7_get_or_add" [V "cur"; IDX (V "toks") (V "t")]);
+                IF1 (NOT (ARR (V "cur") "has_val"))
+                  [ EX (CALL "ptlf_m7_pack_vec" [ADR (ARR (V "cur") "k"); ADD (ADD (CAST cp_u16 (ARR (V "k_rope") "data")) (MUL (CAST CT_Size (V "t")) (V "kv_dim"))) (MUL (V "h") (V "hd")); CAST CT_Size (V "hd")]);
+                    EX (CALL "ptlf_m7_pack_vec" [ADR (ARR (V "cur") "v"); ADD (ADD (CAST cp_u16 (ARR (V "v") "data"))      (MUL (CAST CT_Size (V "t")) (V "kv_dim"))) (MUL (V "h") (V "hd")); CAST CT_Size (V "hd")]);
+                    SET (ARR (V "cur") "has_val") (ZI 1) ];
+                SET (IDX (ARR (V "kh") "batch_start") (V "t")) (V "seq_base");
+                SET (IDX (ARR (V "kh") "batch_pos")   (V "t")) (ARR (V "kh") "seq_len");
+                SET (IDX (ARR (V "kh") "seq") (PINC (ARR (V "kh") "seq_len"))) (V "cur") ] ];
+        IF1 (LAND (EQ (V "ith") (ZI 0)) (LAND (GT (V "n_tokens") (ZI 0)) (ARR (V "dst") "data")))
+          [ SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ZI 0)) (ZI 0) ]
+      ];
+    CD_Comment "Graph Op 8: Multi-head causal attention over radix KV cache";
+    FN CT_Void "ptlf_graph_radix_attn_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "q_rope"); (cp_ten, "kv_sync"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape"; VUSE "kv_sync";
+        CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL CT_Int "n_head" (ARR (V "ly") "n_head");
+        CDECL CT_Int "kv_group" (DIV (V "n_head") (ARR (V "ly") "n_head_kv"));
+        CDECL CT_Int "hd" (ARR (V "ly") "head_dim");
+        CDECL CT_I64 "q_dim" (IDX (ARR (V "q_rope") "ne") (ZI 0));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "q_rope") "ne") (ZI 1));
+        CDECL CT_I64 "total" (MUL (V "n_tokens") (V "n_head"));
+        CDECL CT_I64 "j0" (DIV (MUL (V "total") (V "ith")) (V "nth"));
+        CDECL CT_I64 "j1" (DIV (MUL (V "total") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "j" (V "j0") (V "j1")
+          [ CDECL CT_I64 "t" (DIV (V "j") (V "n_head"));
+            CDECL CT_Int "h" (CAST CT_Int (MOD (V "j") (V "n_head")));
+            CDECL CT_Int "kh_idx" (DIV (V "h") (V "kv_group"));
+            CDECL (CP ty_rm7h) "kh" (ADR (IDX (ARR (V "ly") "kv_heads") (V "kh_idx")));
+            CDECL CT_Size "c_start" (IDX (ARR (V "kh") "batch_start") (V "t"));
+            CDECL CT_Size "c_end"   (IDX (ARR (V "kh") "batch_pos") (V "t"));
+            CDECL CT_Size "n_ctx"   (TERN (GE (V "c_end") (V "c_start")) (ADD (SUB (V "c_end") (V "c_start")) (ZI 1)) (ZI 1));
+            DECL ty_m7v "q_m7" (IL []);
+            EX (CALL "ptlf_m7_pack_vec" [ADR (V "q_m7"); ADD (ADD (CAST cp_u16 (ARR (V "q_rope") "data")) (MUL (CAST CT_Size (V "t")) (V "q_dim"))) (MUL (V "h") (V "hd")); CAST CT_Size (V "hd")]);
+            DECL p_u16 "scores" (CAST p_u16 (CALL "malloc" [MUL (V "n_ctx") (SZ CT_U16)]));
+            DECL p_u16 "probs"  (CAST p_u16 (CALL "malloc" [MUL (V "n_ctx") (SZ CT_U16)]));
+            FOR_INC CT_Size "c" (ZI 0) (V "n_ctx")
+              [ SET (IDX (V "scores") (V "c"))
+                    (CALL "p16_mul" [ARR (V "ly") "attn_scale"; CALL "ptlf_m7_dot_vec" [ADR (V "q_m7"); ADR (ARR (IDX (ARR (V "kh") "seq") (ADD (V "c_start") (V "c"))) "k")]]) ];
+            IF2 (ARR (V "ly") "attn_sinks")
+              [ EX (CALL "ptlf_softmax_with_sink" [V "probs"; V "scores"; V "n_ctx"; IDX (ARR (V "ly") "attn_sinks") (V "h")]) ]
+              [ EX (CALL "vk_softmax" [V "probs"; V "scores"; V "n_ctx"]) ];
+            DECL p_u16 "out_h" (ADD (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "q_dim"))) (MUL (V "h") (V "hd")));
+            DECL p_u16 "tmp_c" (CAST p_u16 (CALL "malloc" [MUL (V "n_ctx") (SZ CT_U16)]));
+            FOR_INC CT_Int "i" (ZI 0) (V "hd")
+              [ DECL CT_Size "b"  (DIV (CAST CT_Size (V "i")) (ZI 32));
+                DECL CT_Size "bi" (MOD (CAST CT_Size (V "i")) (ZI 32));
+                FOR_INC CT_Size "c" (ZI 0) (V "n_ctx")
+                  [ CDECL (CP ty_m7v) "vv" (ADR (ARR (IDX (ARR (V "kh") "seq") (ADD (V "c_start") (V "c"))) "v"));
+                    DECL CT_U16 "rc" (CALL "m32_dequant_elem" [ZI 7; FLD (IDX (ARR (V "vv") "blocks") (V "b")) "scale"; CALL "m32_unpack_u8" [IDX (FLD (IDX (ARR (V "vv") "blocks") (V "b")) "qs") (V "bi")]]);
+                    SET (IDX (V "tmp_c") (V "c")) (CALL "p16_mul" [IDX (V "probs") (V "c"); V "rc"]) ];
+                SET (IDX (V "out_h") (V "i")) (CALL "p16_sum_n" [V "tmp_c"; V "n_ctx"]) ];
+            EX (CALL "free" [V "tmp_c"]);
+            EX (CALL "free" [V "scores"]);
+            EX (CALL "free" [V "probs"]);
+            EX (CALL "ptlf_m7_vec_free" [ADR (V "q_m7")]) ]
+      ];
+    FN p_ten "ptlf_graph_radix_attn_with_sync"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "q_rope"); (p_ten, "k_rope"); (p_ten, "v"); (p_ten, "t_tokens"); (P p_ten, "out_kv_sync")]
+      [ DECL p_ten "kv_sync" (CALL "ggml_map_custom3" [V "ctx"; V "k_rope"; V "v"; V "t_tokens"; V "ptlf_graph_radix_kv_push_op"; V "GGML_N_TASKS_MAX"; V "ly"]);
+        IF1 (V "out_kv_sync") [SET (DRF (V "out_kv_sync")) (V "kv_sync")];
+        DECL p_ten "out_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; IDX (ARR (V "q_rope") "ne") (ZI 0); IDX (ARR (V "q_rope") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "out_shape"; V "q_rope"; V "kv_sync"; V "ptlf_graph_radix_attn_op"; V "GGML_N_TASKS_MAX"; V "ly"])
+      ];
+    FN p_ten "ptlf_graph_radix_attn"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "q_rope"); (p_ten, "k_rope"); (p_ten, "v"); (p_ten, "t_tokens")]
+      [ RET (CALL "ptlf_graph_radix_attn_with_sync" [V "ctx"; V "ly"; V "q_rope"; V "k_rope"; V "v"; V "t_tokens"; V "NULL"]) ];
+    FN p_ten "ptlf_graph_radix_attn_shared"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "q_rope"); (p_ten, "kv_sync")]
+      [ DECL p_ten "out_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; IDX (ARR (V "q_rope") "ne") (ZI 0); IDX (ARR (V "q_rope") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "out_shape"; V "q_rope"; V "kv_sync"; V "ptlf_graph_radix_attn_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ];
+    CD_Comment "Per-head RMSNorm in pure PTLF16 (for QK-norm in Qwen3 / MoE)";
+    FN CT_Void "ptlf_graph_rmsnorm_head_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_rmsn) "args" (CAST (CP ty_rmsn) (V "userdata"));
+        CDECL CT_Size "hd" (ARR (V "args") "n_cols");
+        CDECL CT_Size "n_heads" (DIV (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 0))) (V "hd"));
+        CDECL CT_Size "n_tokens" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 1)));
+        CDECL CT_Size "total" (MUL (V "n_tokens") (V "n_heads"));
+        CDECL CT_U16 "n_p16" (CALL "p16_of_pos_int" [CAST CT_I32 (V "hd")]);
+        CDECL CT_Size "h0" (DIV (MUL (V "total") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "h1" (DIV (MUL (V "total") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        DECL p_u16 "sq" (CAST p_u16 (CALL "malloc" [MUL (V "hd") (SZ CT_U16)]));
+        FOR_INC CT_Size "idx" (V "h0") (V "h1")
+          [ CDECL cp_u16 "px" (ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (V "idx") (V "hd")));
+            DECL p_u16   "pd" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "idx") (V "hd")));
+            EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "px"; V "px"; V "hd"]);
+            DECL CT_U16 "mean_sq" (CALL "p16_div" [CALL "p16_sum_n" [V "sq"; V "hd"]; V "n_p16"]);
+            DECL CT_U16 "irms" (CALL "p16_rsqrt" [CALL "p16_add" [V "mean_sq"; ARR (V "args") "eps"]]);
+            FOR_INC CT_Size "i" (ZI 0) (V "hd")
+              [ SET (IDX (V "pd") (V "i")) (CALL "p16_mul" [IDX (V "px") (V "i"); V "irms"]) ];
+            IF1 (ARR (V "args") "gamma") [EX (CALL "ptlf_p16_mul_vec" [V "pd"; V "pd"; ARR (V "args") "gamma"; V "hd"])] ];
+        EX (CALL "free" [V "sq"])
+      ];
+    FN p_ten "ptlf_graph_rmsnorm_head_p16" [(p_ctx, "ctx"); (p_ten, "x"); (P ty_rmsn, "args")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_rmsnorm_head_p16_op"; V "GGML_N_TASKS_MAX"; V "args"]) ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 9. Pure-PTLF16 MoE Routing, MUL_MAT_ID, Bias, SwiGLU-Clamped, Combine *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_moe_ast : list cdecl :=
+  [ CD_Comment "Pure-PTLF16 MoE top-k router (ptlf_moe.v): softmax + top-k expert ids";
+    FN CT_Void "ptlf_graph_moe_route_ids_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "logits"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_moer) "args" (CAST (CP ty_moer) (V "userdata"));
+        CDECL CT_Size "E"  (CAST CT_Size (IDX (ARR (V "logits") "ne") (ZI 0)));
+        CDECL CT_Size "nt" (CAST CT_Size (IDX (ARR (V "logits") "ne") (ZI 1)));
+        CDECL CT_Size "nk" (CAST CT_Size (ARR (V "args") "n_expert_used"));
+        CDECL CT_Size "t0" (DIV (MUL (V "nt") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "t1" (DIV (MUL (V "nt") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        IF1 (LOR (GE (V "t0") (V "t1")) (EQ (V "E") (ZI 0))) [RETV];
+        DECL p_u8 "used" (CAST p_u8 (CALL "malloc" [V "E"]));
+        FOR_INC CT_Size "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "lt" (ADD (CAST cp_u16 (ARR (V "logits") "data")) (MUL (V "t") (V "E")));
+            DECL p_i32 "out_ids" (ADD (CAST p_i32 (ARR (V "dst") "data")) (MUL (V "t") (V "nk")));
+            EX (CALL "memset" [V "used"; ZI 0; V "E"]);
+            FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ DECL CT_Size "best_e" (ZI 0);
+                DECL CT_Int "have" (ZI 0);
+                FOR_INC CT_Size "e" (ZI 0) (V "E")
+                  [ IF1 (IDX (V "used") (V "e")) [CS_Continue];
+                    IF1 (LOR (NOT (V "have")) (CALL "ptlf_p16_gt" [IDX (V "lt") (V "e"); IDX (V "lt") (V "best_e")]))
+                      [ SET (V "best_e") (V "e"); SET (V "have") (ZI 1) ] ];
+                IF2 (V "have")
+                  [ SET (IDX (V "used") (V "best_e")) (ZI 1);
+                    SET (IDX (V "out_ids") (V "k")) (CAST CT_I32 (V "best_e")) ]
+                  [ SET (IDX (V "out_ids") (V "k")) (ZI 0) ] ] ];
+        EX (CALL "free" [V "used"])
+      ];
+    FN CT_Void "ptlf_graph_moe_route_w_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "logits"); (cp_ten, "ids"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_moer) "args" (CAST (CP ty_moer) (V "userdata"));
+        CDECL CT_Size "E"  (CAST CT_Size (IDX (ARR (V "logits") "ne") (ZI 0)));
+        CDECL CT_Size "nt" (CAST CT_Size (IDX (ARR (V "logits") "ne") (ZI 1)));
+        CDECL CT_Size "nk" (CAST CT_Size (ARR (V "args") "n_expert_used"));
+        CDECL CT_Size "t0" (DIV (MUL (V "nt") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "t1" (DIV (MUL (V "nt") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        IF1 (LOR (GE (V "t0") (V "t1")) (EQ (V "E") (ZI 0))) [RETV];
+        DECL p_u16 "probs" (CAST p_u16 (CALL "malloc" [MUL (V "E") (SZ CT_U16)]));
+        FOR_INC CT_Size "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "lt" (ADD (CAST cp_u16 (ARR (V "logits") "data")) (MUL (V "t") (V "E")));
+            CDECL cp_i32 "it" (ADD (CAST cp_i32 (ARR (V "ids") "data")) (MUL (V "t") (V "nk")));
+            DECL p_u16   "wt" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "t") (V "nk")));
+            EX (CALL "vk_softmax" [V "probs"; V "lt"; V "E"]);
+            FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ DECL CT_I32 "e" (IDX (V "it") (V "k"));
+                SET (IDX (V "wt") (V "k")) (TERN (LAND (GE (V "e") (ZI 0)) (LT (CAST CT_Size (V "e")) (V "E"))) (IDX (V "probs") (V "e")) (ZI 0)) ];
+            IF1 (ARR (V "args") "norm_weights")
+              [ DECL CT_U16 "s" (CALL "p16_sum_n" [V "wt"; V "nk"]);
+                IF1 (NE (CALL "p16_code_r" [V "s"]) (ZI 0))
+                  [ FOR_INC CT_Size "k" (ZI 0) (V "nk")
+                      [ SET (IDX (V "wt") (V "k")) (CALL "p16_div" [IDX (V "wt") (V "k"); V "s"]) ] ] ] ];
+        EX (CALL "free" [V "probs"])
+      ];
+    FN p_ten "ptlf_graph_moe_route_p16"
+      [(p_ctx, "ctx"); (p_ten, "logits"); (P ty_moer, "args"); (P p_ten, "out_weights")]
+      [ EX (CALL "ptlf_graph_check" [V "logits"]);
+        DECL p_ten "ids_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_I32";    ARR (V "args") "n_expert_used"; IDX (ARR (V "logits") "ne") (ZI 1)]);
+        DECL p_ten "w_shape"   (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; ARR (V "args") "n_expert_used"; IDX (ARR (V "logits") "ne") (ZI 1)]);
+        DECL p_ten "ids" (CALL "ggml_map_custom2" [V "ctx"; V "ids_shape"; V "logits"; V "ptlf_graph_moe_route_ids_op"; V "GGML_N_TASKS_MAX"; V "args"]);
+        SET (DRF (V "out_weights")) (CALL "ggml_map_custom3" [V "ctx"; V "w_shape"; V "logits"; V "ids"; V "ptlf_graph_moe_route_w_op"; V "GGML_N_TASKS_MAX"; V "args"]);
+        RET (V "ids")
+      ];
+    CD_Comment "Pure-PTLF16 MUL_MAT_ID (ptlf_moe.v): flat row map e*n+r";
+    FN CT_Void "ptlf_graph_moe_mmid_native_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x"); (cp_ten, "ids"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_mnt) "W" (CAST (CP ty_mnt) (V "userdata"));
+        CDECL CT_Size "n" (ARR (V "W") "n_rows");
+        CDECL CT_Size "ne0" (ARR (V "W") "n_cols");
+        CDECL CT_Size "E" (ARR (V "W") "n_experts");
+        CDECL CT_Size "nk" (CAST CT_Size (IDX (ARR (V "ids") "ne") (ZI 0)));
+        CDECL CT_Size "nt" (CAST CT_Size (IDX (ARR (V "ids") "ne") (ZI 1)));
+        IF1 (LOR (EQ (V "nt") (ZI 0)) (LOR (EQ (V "nk") (ZI 0)) (EQ (V "E") (ZI 0)))) [RETV];
+        CDECL CT_Size "k_in" (DIV (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 1))) (V "nt"));
+        CDECL CT_Size "r0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "r1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        IF1 (GE (V "r0") (V "r1")) [RETV];
+        CDECL cp_i32 "id_ptr" (CAST cp_i32 (ARR (V "ids") "data"));
+        DECL p_sz "counts" (CAST p_sz (CALL "calloc" [V "E"; SZ CT_Size]));
+        DECL p_sz "offs"   (CAST p_sz (CALL "calloc" [ADD (V "E") (ZI 1); SZ CT_Size]));
+        DECL p_sz "cursor" (CAST p_sz (CALL "calloc" [V "E"; SZ CT_Size]));
+        DECL p_sz "pairs"  (CAST p_sz (CALL "malloc" [MUL (MUL (V "nk") (V "nt")) (SZ CT_Size)]));
+        FOR_INC CT_Size "t" (ZI 0) (V "nt")
+          [ FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ DECL CT_I32 "e" (IDX (V "id_ptr") (ADD (MUL (V "t") (V "nk")) (V "k")));
+                IF1 (LAND (GE (V "e") (ZI 0)) (LT (CAST CT_Size (V "e")) (V "E")))
+                  [ EX (PINC (IDX (V "counts") (V "e"))) ] ] ];
+        FOR_INC CT_Size "e" (ZI 0) (V "E")
+          [ SET (IDX (V "offs") (ADD (V "e") (ZI 1))) (ADD (IDX (V "offs") (V "e")) (IDX (V "counts") (V "e")));
+            SET (IDX (V "cursor") (V "e")) (IDX (V "offs") (V "e")) ];
+        FOR_INC CT_Size "t" (ZI 0) (V "nt")
+          [ FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ DECL CT_I32 "e" (IDX (V "id_ptr") (ADD (MUL (V "t") (V "nk")) (V "k")));
+                IF1 (LAND (GE (V "e") (ZI 0)) (LT (CAST CT_Size (V "e")) (V "E")))
+                  [ SET (IDX (V "pairs") (PINC (IDX (V "cursor") (V "e")))) (ADD (MUL (V "t") (V "nk")) (V "k")) ] ] ];
+        CDECL cp_u16 "x_data" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "dst_data" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "e" (ZI 0) (V "E")
+          [ IF1 (EQ (IDX (V "counts") (V "e")) (ZI 0)) [CS_Continue];
+            CDECL cp_u16 "W_e" (ADD (ARR (V "W") "data") (MUL (MUL (V "e") (V "n")) (V "ne0")));
+            FOR_INC CT_Size "p" (IDX (V "offs") (V "e")) (IDX (V "offs") (ADD (V "e") (ZI 1)))
+              [ CDECL CT_Size "slot" (IDX (V "pairs") (V "p"));
+                CDECL CT_Size "t" (DIV (V "slot") (V "nk"));
+                CDECL CT_Size "k" (MOD (V "slot") (V "nk"));
+                CDECL CT_Size "x_row" (TERN (EQ (V "k_in") (ZI 1)) (V "t") (ADD (MUL (V "t") (V "k_in")) (V "k")));
+                EX (CALL "ptlf_p16_gemv" [ADD (V "dst_data") (MUL (V "slot") (V "n")); V "W_e"; ADD (V "x_data") (MUL (V "x_row") (V "ne0")); V "n"; V "ne0"; V "r0"; V "r1"]) ] ];
+        EX (CALL "free" [V "pairs"]);
+        EX (CALL "free" [V "cursor"]);
+        EX (CALL "free" [V "offs"]);
+        EX (CALL "free" [V "counts"])
+      ];
+    FN p_ten "ptlf_graph_moe_mmid_native" [(p_ctx, "ctx"); (P ty_mnt, "W"); (p_ten, "x"); (p_ten, "ids")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; CAST CT_I64 (ARR (V "W") "n_rows"); MUL (IDX (ARR (V "ids") "ne") (ZI 0)) (IDX (ARR (V "ids") "ne") (ZI 1))]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "x"; V "ids"; V "ptlf_graph_moe_mmid_native_op"; V "GGML_N_TASKS_MAX"; V "W"]) ];
+    CD_Comment "Packed m-format MUL_MAT_ID (ptlf_moe.v): flat packed rows [e*n, (e+1)*n)";
+    FN CT_Void "ptlf_graph_moe_mmid_m32_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x_m7"); (cp_ten, "ids"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_mqt) "Wm" (CAST (CP ty_mqt) (V "userdata"));
+        CDECL (CP ty_qt)  "W"  (ADR (ARR (V "Wm") "flat"));
+        CDECL CT_Size "n" (ARR (V "Wm") "n_rows");
+        CDECL CT_Size "E" (ARR (V "Wm") "n_experts");
+        CDECL CT_Size "nb" (ARR (V "W") "n_blocks_per_row");
+        CDECL CT_Size "nb_pow2" (TERN (ARR (V "W") "nb_pow2") (ARR (V "W") "nb_pow2") (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]));
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [ARR (V "W") "n_cols"]);
+        CDECL CT_U16 "p128" (CALL "p16_of_pos_int" [ZI 128]);
+        CDECL CT_U16 "p127" (CALL "p16_of_pos_int" [ZI 127]);
+        CDECL CT_U16 "had5_scale"
+          (CALL "p16_mul"
+                [ CALL "had_trib_corr_c" [ZI 5];
+                  CALL "p16_div" [CALL "p16_mul" [V "p128"; V "p128"]; CALL "p16_mul" [V "p127"; V "p127"]] ]);
+        CDECL CT_Int "is_u4" (LAND (EQ (ARR (V "W") "qs_i8") (V "NULL")) (NE (ARR (V "W") "blocks4") (V "NULL")));
+        CDECL cp_i32 "mant" (CALL "p16_mant_table" []);
+        CDECL CT_Size "nk" (CAST CT_Size (IDX (ARR (V "ids") "ne") (ZI 0)));
+        CDECL CT_Size "nt" (CAST CT_Size (IDX (ARR (V "ids") "ne") (ZI 1)));
+        IF1 (LOR (EQ (V "nt") (ZI 0)) (LOR (EQ (V "nk") (ZI 0)) (EQ (V "E") (ZI 0)))) [RETV];
+        CDECL CT_Size "k_in" (DIV (CAST CT_Size (IDX (ARR (V "x_m7") "ne") (ZI 1))) (V "nt"));
+        CDECL CT_Size "r0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "r1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        IF1 (GE (V "r0") (V "r1")) [RETV];
+        CDECL cp_i32 "id_ptr" (CAST cp_i32 (ARR (V "ids") "data"));
+        DECL p_sz "counts" (CAST p_sz (CALL "calloc" [V "E"; SZ CT_Size]));
+        DECL p_sz "offs"   (CAST p_sz (CALL "calloc" [ADD (V "E") (ZI 1); SZ CT_Size]));
+        DECL p_sz "cursor" (CAST p_sz (CALL "calloc" [V "E"; SZ CT_Size]));
+        DECL p_sz "pairs"  (CAST p_sz (CALL "malloc" [MUL (MUL (V "nk") (V "nt")) (SZ CT_Size)]));
+        FOR_INC CT_Size "t" (ZI 0) (V "nt")
+          [ FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ DECL CT_I32 "e" (IDX (V "id_ptr") (ADD (MUL (V "t") (V "nk")) (V "k")));
+                IF1 (LAND (GE (V "e") (ZI 0)) (LT (CAST CT_Size (V "e")) (V "E")))
+                  [ EX (PINC (IDX (V "counts") (V "e"))) ] ] ];
+        FOR_INC CT_Size "e" (ZI 0) (V "E")
+          [ SET (IDX (V "offs") (ADD (V "e") (ZI 1))) (ADD (IDX (V "offs") (V "e")) (IDX (V "counts") (V "e")));
+            SET (IDX (V "cursor") (V "e")) (IDX (V "offs") (V "e")) ];
+        FOR_INC CT_Size "t" (ZI 0) (V "nt")
+          [ FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ DECL CT_I32 "e" (IDX (V "id_ptr") (ADD (MUL (V "t") (V "nk")) (V "k")));
+                IF1 (LAND (GE (V "e") (ZI 0)) (LT (CAST CT_Size (V "e")) (V "E")))
+                  [ SET (IDX (V "pairs") (PINC (IDX (V "cursor") (V "e")))) (ADD (MUL (V "t") (V "nk")) (V "k")) ] ] ];
+        DECL p_u16 "dst_data" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "e" (ZI 0) (V "E")
+          [ IF1 (EQ (IDX (V "counts") (V "e")) (ZI 0)) [CS_Continue];
+            CDECL CT_Size "base_r" (MUL (V "e") (V "n"));
+            FOR_INC CT_Size "r" (V "r0") (V "r1")
+              [ CDECL CT_Size "fr" (ADD (V "base_r") (V "r"));
+                CDECL cp_i8 "wi8" (TERN (V "is_u4") (V "NULL") (ADD (ARR (V "W") "qs_i8") (MUL (MUL (V "fr") (V "nb")) (ZI 32))));
+                CDECL (CP ty_blk4) "wb4" (TERN (V "is_u4") (ADD (ARR (V "W") "blocks4") (MUL (V "fr") (V "nb"))) (V "NULL"));
+                CDECL cp_u16 "wsc" (ADD (ARR (V "W") "scales") (MUL (V "fr") (V "nb")));
+                CDECL cp_i16 "wqs" (ADD (ARR (V "W") "qsums")  (MUL (V "fr") (V "nb")));
+                CDECL CT_U16 "s_row_total" (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "fr")]);
+                FOR_INC CT_Size "p" (IDX (V "offs") (V "e")) (IDX (V "offs") (ADD (V "e") (ZI 1)))
+                  [ CDECL CT_Size "slot" (IDX (V "pairs") (V "p"));
+                    CDECL CT_Size "t" (DIV (V "slot") (V "nk"));
+                    CDECL CT_Size "k" (MOD (V "slot") (V "nk"));
+                    CDECL CT_Size "x_row" (TERN (EQ (V "k_in") (ZI 1)) (V "t") (ADD (MUL (V "t") (V "k_in")) (V "k")));
+                    DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (V "x_row") (V "stride")));
+                    CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                    CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                    CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                    CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                    DECL ty_acc "row_acc" (IL [ZI 0; ZI 0]);
+                    FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                      ([ DA CT_I8 "wtmp" [32%nat];
+                         DECL cp_i8 "wp" (V "NULL");
+                         IF2 (V "is_u4")
+                           [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp"; ARR (V "W") "bpw"; FLD (IDX (V "wb4") (V "b")) "qs"]);
+                             SET (V "wp") (V "wtmp") ]
+                           [ SET (V "wp") (ADD (V "wi8") (MUL (V "b") (ZI 32))) ] ]
+                       ++ stmt_dot_merge
+                            (CALL "ptlf_dot32_u8_i8_vec" [ADD (V "xu8") (MUL (V "b") (ZI 32)); V "wp"; IDX (V "wqs") (V "b")])
+                            (IDX (V "wsc") (V "b")) (IDX (V "xsc") (V "b")) (ADR (V "row_acc")));
+                    EX (CALL "ptlf_acc_add_corr_row" [ADR (V "row_acc"); V "W"; V "fr"; V "hxu8"; V "hxsc"; V "mant"]);
+                    SET (IDX (V "dst_data") (ADD (MUL (V "slot") (V "n")) (V "r")))
+                        (CALL "p16_mul" [V "s_row_total"; CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [V "row_acc"]]]) ] ] ];
+        EX (CALL "free" [V "pairs"]);
+        EX (CALL "free" [V "cursor"]);
+        EX (CALL "free" [V "offs"]);
+        EX (CALL "free" [V "counts"])
+      ];
+    FN p_ten "ptlf_graph_moe_mmid_m32" [(p_ctx, "ctx"); (P ty_mqt, "Wm"); (p_ten, "x_m7"); (p_ten, "ids")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; CAST CT_I64 (ARR (V "Wm") "n_rows"); MUL (IDX (ARR (V "ids") "ne") (ZI 0)) (IDX (ARR (V "ids") "ne") (ZI 1))]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "x_m7"; V "ids"; V "ptlf_graph_moe_mmid_m32_op"; V "GGML_N_TASKS_MAX"; V "Wm"]) ];
+    FN CT_Void "ptlf_graph_moe_scale_tok_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (cp_ten, "s_rms"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_Size "n" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 0)));
+        CDECL CT_Size "n_slots" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 1)));
+        CDECL CT_Size "nt" (CAST CT_Size (IDX (ARR (V "s_rms") "ne") (ZI 1)));
+        IF1 (LOR (EQ (V "nt") (ZI 0)) (LT (V "n_slots") (V "nt"))) [RETV];
+        CDECL CT_Size "nk" (DIV (V "n_slots") (V "nt"));
+        CDECL CT_Size "s0" (DIV (MUL (V "n_slots") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "s1" (DIV (MUL (V "n_slots") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "sr" (CAST cp_u16 (ARR (V "s_rms") "data"));
+        FOR_INC CT_Size "slot" (V "s0") (V "s1")
+          [ CDECL CT_U16 "sc" (IDX (V "sr") (DIV (V "slot") (V "nk")));
+            CDECL cp_u16 "px" (ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (V "slot") (V "n")));
+            DECL p_u16   "pd" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "slot") (V "n")));
+            FOR_INC CT_Size "i" (ZI 0) (V "n")
+              [ SET (IDX (V "pd") (V "i")) (CALL "p16_mul" [IDX (V "px") (V "i"); V "sc"]) ] ]
+      ];
+    FN p_ten "ptlf_graph_moe_scale_tok" [(p_ctx, "ctx"); (p_ten, "x"); (p_ten, "s_rms")]
+      [ RET (CALL "ggml_map_custom2" [V "ctx"; V "x"; V "s_rms"; V "ptlf_graph_moe_scale_tok_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_moe_bias_add_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (cp_ten, "ids"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL cp_u16 "bias" (CAST cp_u16 (V "userdata"));
+        CDECL CT_Size "n" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 0)));
+        CDECL CT_Size "n_slots" (CAST CT_Size (DIV (CALL "ggml_nelements" [V "x"]) (IDX (ARR (V "x") "ne") (ZI 0))));
+        CDECL cp_i32 "id_ptr" (CAST cp_i32 (ARR (V "ids") "data"));
+        CDECL cp_u16 "px" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        CDECL CT_Size "s0" (DIV (MUL (V "n_slots") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "s1" (DIV (MUL (V "n_slots") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        FOR_INC CT_Size "s" (V "s0") (V "s1")
+          [ CDECL CT_I32 "e" (IDX (V "id_ptr") (V "s"));
+            CDECL cp_u16 "bx" (ADD (V "bias") (MUL (CAST CT_Size (V "e")) (V "n")));
+            CDECL cp_u16 "sx" (ADD (V "px") (MUL (V "s") (V "n")));
+            DECL p_u16   "dx" (ADD (V "pd") (MUL (V "s") (V "n")));
+            FOR_INC CT_Size "i" (ZI 0) (V "n")
+              [ SET (IDX (V "dx") (V "i")) (CALL "p16_add" [IDX (V "sx") (V "i"); IDX (V "bx") (V "i")]) ] ]
+      ];
+    FN p_ten "ptlf_graph_moe_bias_add" [(p_ctx, "ctx"); (p_ten, "x"); (p_ten, "ids"); (cp_u16, "bias")]
+      [ IF1 (NOT (V "bias")) [RET (V "x")];
+        EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "x"; V "ids"; V "ptlf_graph_moe_bias_add_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST CT_UIntPtr (V "bias"))]) ];
+    FN CT_Void "ptlf_graph_swiglu_clamped_op"
+      [(p_ten, "dst"); (cp_ten, "gate"); (cp_ten, "up"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL CT_U16 "alpha" (ARR (V "ly") "swiglu_alpha");
+        CDECL CT_U16 "limit" (ARR (V "ly") "swiglu_limit");
+        CDECL CT_U16 "neg_lim" (CALL "p16_neg" [V "limit"]);
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "gate"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "pg" (CAST cp_u16 (ARR (V "gate") "data"));
+        CDECL cp_u16 "pu" (CAST cp_u16 (ARR (V "up") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ DECL CT_U16 "gx" (TERN (CALL "ptlf_p16_gt" [IDX (V "pg") (V "i"); V "limit"]) (V "limit") (IDX (V "pg") (V "i")));
+            DECL CT_U16 "uy"
+              (TERN (CALL "ptlf_p16_gt" [IDX (V "pu") (V "i"); V "limit"]) (V "limit")
+                    (TERN (CALL "ptlf_p16_gt" [V "neg_lim"; IDX (V "pu") (V "i")]) (V "neg_lim") (IDX (V "pu") (V "i"))));
+            DECL CT_U16 "glu" (CALL "p16_mul" [V "gx"; CALL "p16_sigmoid" [CALL "p16_mul" [V "alpha"; V "gx"]]]);
+            SET (IDX (V "pd") (V "i")) (CALL "p16_mul" [V "glu"; CALL "p16_add" [V "uy"; V "PTLF_ONE16"]]) ]
+      ];
+    FN p_ten "ptlf_graph_swiglu_clamped" [(p_ctx, "ctx"); (p_ten, "gate"); (p_ten, "up"); (P ty_layer, "ly")]
+      [ EX (CALL "ptlf_graph_check" [V "gate"]);
+        EX (CALL "ptlf_graph_check" [V "up"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "gate"; V "up"; V "ptlf_graph_swiglu_clamped_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ];
+    FN CT_Void "ptlf_graph_moe_combine_p16_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "exp_out"); (cp_ten, "weights"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape"; VUSE "userdata";
+        CDECL CT_Size "n"  (CAST CT_Size (IDX (ARR (V "exp_out") "ne") (ZI 0)));
+        CDECL CT_Size "nk" (CAST CT_Size (IDX (ARR (V "weights") "ne") (ZI 0)));
+        CDECL CT_Size "nt" (CAST CT_Size (IDX (ARR (V "weights") "ne") (ZI 1)));
+        CDECL CT_Size "total" (MUL (V "nt") (V "n"));
+        CDECL CT_Size "i0" (DIV (MUL (V "total") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "total") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "eo" (CAST cp_u16 (ARR (V "exp_out") "data"));
+        CDECL cp_u16 "wt" (CAST cp_u16 (ARR (V "weights") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "idx" (V "i0") (V "i1")
+          [ CDECL CT_Size "t" (DIV (V "idx") (V "n"));
+            CDECL CT_Size "c" (MOD (V "idx") (V "n"));
+            DECL CT_U16 "acc" (ZI 0);
+            FOR_INC CT_Size "k" (ZI 0) (V "nk")
+              [ SET (V "acc") (CALL "p16_add" [V "acc"; CALL "p16_mul" [IDX (V "wt") (ADD (MUL (V "t") (V "nk")) (V "k")); IDX (V "eo") (ADD (MUL (ADD (MUL (V "t") (V "nk")) (V "k")) (V "n")) (V "c"))]]) ];
+            SET (IDX (V "out") (V "idx")) (V "acc") ]
+      ];
+    FN p_ten "ptlf_graph_moe_combine_p16" [(p_ctx, "ctx"); (p_ten, "exp_out"); (p_ten, "weights")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; IDX (ARR (V "exp_out") "ne") (ZI 0); IDX (ARR (V "weights") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "exp_out"; V "weights"; V "ptlf_graph_moe_combine_p16_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 10. Gemma 4, Qwen3.5 Q-Gate, and Gated DeltaNet Ops                   *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_gemma4_dn_ast : list cdecl :=
+  [ CD_Comment "Pure log-domain PTLF16 Gemma 4 ops (ptlf_gemma4.v): tanh, gelu_tanh, GeGLU, softcap";
+    FN CT_U16 "p16_tanh" [(CT_U16, "x")]
+      [ RET (CALL "p16_sub" [CALL "p16_mul" [ZI 16675; CALL "p16_sigmoid" [CALL "p16_mul" [ZI 16675; V "x"]]]; V "PTLF_ONE16"]) ];
+    FN CT_U16 "p16_gelu_tanh" [(CT_U16, "x")]
+      [ DECL CT_U16 "x3" (CALL "p16_mul" [V "x"; CALL "p16_mul" [V "x"; V "x"]]);
+        DECL CT_U16 "inner" (CALL "p16_mul" [ZI 16271; CALL "p16_add" [V "x"; CALL "p16_mul" [ZI 15071; V "x3"]]]);
+        RET (CALL "p16_mul" [ZI 16083; CALL "p16_mul" [V "x"; CALL "p16_add" [V "PTLF_ONE16"; CALL "p16_tanh" [V "inner"]]]])
+      ];
+    FN CT_U16 "p16_geglu" [(CT_U16, "gate"); (CT_U16, "up")]
+      [ RET (CALL "p16_mul" [CALL "p16_gelu_tanh" [V "gate"]; V "up"]) ];
+    FN CT_U16 "p16_softcap" [(CT_U16, "x"); (CT_U16, "cap")]
+      [ RET (CALL "p16_mul" [V "cap"; CALL "p16_tanh" [CALL "p16_div" [V "x"; V "cap"]]]) ];
+    FN CT_Void "ptlf_graph_geglu_op"
+      [(p_ten, "dst"); (cp_ten, "gate"); (cp_ten, "up"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "gate"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "pg" (CAST cp_u16 (ARR (V "gate") "data"));
+        CDECL cp_u16 "pu" (CAST cp_u16 (ARR (V "up") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "pd") (V "i")) (CALL "p16_geglu" [IDX (V "pg") (V "i"); IDX (V "pu") (V "i")]) ]
+      ];
+    FN p_ten "ptlf_graph_geglu" [(p_ctx, "ctx"); (p_ten, "gate"); (p_ten, "up")]
+      [ EX (CALL "ptlf_graph_check" [V "gate"]);
+        EX (CALL "ptlf_graph_check" [V "up"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "gate"; V "up"; V "ptlf_graph_geglu_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_softcap_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL CT_U16 "cap" (DRF (CAST cp_u16 (V "userdata")));
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "x"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "px" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "pd") (V "i")) (CALL "p16_softcap" [IDX (V "px") (V "i"); V "cap"]) ]
+      ];
+    FN p_ten "ptlf_graph_softcap" [(p_ctx, "ctx"); (p_ten, "x"); (p_u16, "cap_ptr")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_softcap_op"; V "GGML_N_TASKS_MAX"; V "cap_ptr"]) ];
+    CD_Comment "Qwen3.5 full-attention Q-gate split + sigmoid gate (pure log-domain PTLF16)";
+    FN CT_Void "ptlf_graph_qgate_extract_q_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "q_full"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "q_full") "ne") (ZI 1));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tok") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tok") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL CT_Size "nh" (CAST CT_Size (ARR (V "ly") "n_head"));
+        CDECL CT_Size "hd" (CAST CT_Size (ARR (V "ly") "head_dim"));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "q_full") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ FOR_INC CT_Size "h" (ZI 0) (V "nh")
+              [ EX (CALL "memcpy"
+                      [ ADD (V "pd") (MUL (ADD (MUL (CAST CT_Size (V "t")) (V "nh")) (V "h")) (V "hd"));
+                        ADD (V "src") (MUL (ADD (MUL (MUL (CAST CT_Size (V "t")) (ZI 2)) (V "nh")) (MUL (ZI 2) (V "h"))) (V "hd"));
+                        MUL (V "hd") (SZ CT_U16) ]) ] ]
+      ];
+    FN CT_Void "ptlf_graph_qgate_extract_g_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "q_full"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "q_full") "ne") (ZI 1));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tok") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tok") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL CT_Size "nh" (CAST CT_Size (ARR (V "ly") "n_head"));
+        CDECL CT_Size "hd" (CAST CT_Size (ARR (V "ly") "head_dim"));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "q_full") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ FOR_INC CT_Size "h" (ZI 0) (V "nh")
+              [ EX (CALL "memcpy"
+                      [ ADD (V "pd") (MUL (ADD (MUL (CAST CT_Size (V "t")) (V "nh")) (V "h")) (V "hd"));
+                        ADD (V "src") (MUL (ADD (ADD (MUL (MUL (CAST CT_Size (V "t")) (ZI 2)) (V "nh")) (MUL (ZI 2) (V "h"))) (ZI 1)) (V "hd"));
+                        MUL (V "hd") (SZ CT_U16) ]) ] ]
+      ];
+    FN CT_Void "ptlf_graph_mul_sigmoid_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (cp_ten, "b"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "dst"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "pa" (CAST cp_u16 (ARR (V "a") "data"));
+        CDECL cp_u16 "pb" (CAST cp_u16 (ARR (V "b") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "pd") (V "i")) (CALL "p16_mul" [IDX (V "pa") (V "i"); CALL "p16_sigmoid" [IDX (V "pb") (V "i")]]) ]
+      ];
+    FN p_ten "ptlf_graph_mul_sigmoid" [(p_ctx, "ctx"); (p_ten, "a"); (p_ten, "b")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "ptlf_graph_check" [V "b"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "a"; V "b"; V "ptlf_graph_mul_sigmoid_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_unrot_mul_sigmoid_op"
+      [(p_ten, "dst"); (cp_ten, "a_rot"); (cp_ten, "gate"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "a_rot") "ne") (ZI 1));
+        CDECL CT_Size "n_cols" (CAST CT_Size (IDX (ARR (V "a_rot") "ne") (ZI 0)));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tok") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tok") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL CT_U16 "corr5" (CALL "had_trib_corr_c" [ZI 5]);
+        CDECL cp_u16 "pa" (CAST cp_u16 (ARR (V "a_rot") "data"));
+        CDECL cp_u16 "pg" (CAST cp_u16 (ARR (V "gate") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "ar" (ADD (V "pa") (MUL (CAST CT_Size (V "t")) (V "n_cols")));
+            CDECL cp_u16 "gr" (ADD (V "pg") (MUL (CAST CT_Size (V "t")) (V "n_cols")));
+            DECL p_u16   "dr" (ADD (V "pd") (MUL (CAST CT_Size (V "t")) (V "n_cols")));
+            FOR_ (DECL CT_Size "off" (ZI 0)) (LT (V "off") (V "n_cols")) (SET_ADD (V "off") (ZI 32))
+              [ DECL CT_Size "len" (TERN (LT (SUB (V "n_cols") (V "off")) (ZI 32)) (SUB (V "n_cols") (V "off")) (ZI 32));
+                IF2 (EQ (V "len") (ZI 32))
+                  [ DA CT_U16 "tmp" [32%nat];
+                    FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+                      [ SET (IDX (V "tmp") (V "i")) (IDX (V "ar") (ADD (V "off") (V "i"))) ];
+                    EX (CALL "p16_fwht" [ZI 5; V "tmp"]);
+                    FOR_INC CT_Size "i" (ZI 0) (ZI 32)
+                      [ DECL CT_U16 "v" (CALL "p16_mul" [V "corr5"; CALL "p16_shift_rung" [NEG (ZI 3); IDX (V "tmp") (V "i")]]);
+                        IF1 (BAND (SHR (V "PTLF_HAD32_SIGN_MASK") (V "i")) (ZU 1)) [SET (V "v") (CALL "p16_neg" [V "v"])];
+                        SET (IDX (V "dr") (ADD (V "off") (V "i"))) (CALL "p16_mul" [V "v"; CALL "p16_sigmoid" [IDX (V "gr") (ADD (V "off") (V "i"))]]) ] ]
+                  [ FOR_INC CT_Size "i" (ZI 0) (V "len")
+                      [ SET (IDX (V "dr") (ADD (V "off") (V "i"))) (CALL "p16_mul" [IDX (V "ar") (ADD (V "off") (V "i")); CALL "p16_sigmoid" [IDX (V "gr") (ADD (V "off") (V "i"))]]) ] ] ] ]
+      ];
+    FN p_ten "ptlf_graph_unrot_mul_sigmoid" [(p_ctx, "ctx"); (p_ten, "a_rot"); (p_ten, "gate")]
+      [ EX (CALL "ptlf_graph_check" [V "a_rot"]);
+        EX (CALL "ptlf_graph_check" [V "gate"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "a_rot"; V "gate"; V "ptlf_graph_unrot_mul_sigmoid_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    CD_Comment "Gated DeltaNet / Qwen3.5 recurrent ops (ptlf_deltanet.v, pure log-domain PTLF16)";
+    FN CT_Void "ptlf_graph_dn_extract_z_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "qkvz"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "qkvz") "ne") (ZI 1));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tok") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tok") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL CT_Size "n_z" (MUL (CAST CT_Size (ARR (V "ly") "dn_head_v_dim")) (CAST CT_Size (ARR (V "ly") "dn_n_v_heads")));
+        CDECL CT_Size "src_cols" (CAST CT_Size (IDX (ARR (V "qkvz") "ne") (ZI 0)));
+        CDECL CT_Size "off" (SUB (V "src_cols") (V "n_z"));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "qkvz") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ EX (CALL "memcpy"
+                  [ ADD (V "pd") (MUL (CAST CT_Size (V "t")) (V "n_z"));
+                    ADD (ADD (V "src") (MUL (CAST CT_Size (V "t")) (V "src_cols"))) (V "off");
+                    MUL (V "n_z") (SZ CT_U16) ]) ]
+      ];
+    FN CT_Void "ptlf_graph_dn_concat_ba_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "beta"); (cp_ten, "alpha"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape"; VUSE "userdata";
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "beta") "ne") (ZI 1));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tok") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tok") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL CT_Size "nh" (CAST CT_Size (IDX (ARR (V "beta") "ne") (ZI 0)));
+        CDECL cp_u16 "pb" (CAST cp_u16 (ARR (V "beta") "data"));
+        CDECL cp_u16 "pa" (CAST cp_u16 (ARR (V "alpha") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ EX (CALL "memcpy" [ADD (V "pd") (MUL (MUL (CAST CT_Size (V "t")) (ZI 2)) (V "nh")); ADD (V "pb") (MUL (CAST CT_Size (V "t")) (V "nh")); MUL (V "nh") (SZ CT_U16)]);
+            EX (CALL "memcpy" [ADD (ADD (V "pd") (MUL (MUL (CAST CT_Size (V "t")) (ZI 2)) (V "nh"))) (V "nh"); ADD (V "pa") (MUL (CAST CT_Size (V "t")) (V "nh")); MUL (V "nh") (SZ CT_U16)]) ]
+      ];
+    FN CT_Void "ptlf_graph_dn_conv_silu_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "qkv"); (cp_ten, "t_pos"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        DECL (P ty_layer) "ly" (CAST (P ty_layer) (V "userdata"));
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "qkv") "ne") (ZI 1));
+        CDECL CT_Size "conv_ch" (CAST CT_Size (IDX (ARR (V "dst") "ne") (ZI 0)));
+        CDECL CT_Size "src_cols" (CAST CT_Size (IDX (ARR (V "qkv") "ne") (ZI 0)));
+        CDECL CT_Int "d_conv" (ARR (V "ly") "dn_d_conv");
+        CDECL CT_Int "hist_len" (TERN (GT (V "d_conv") (ZI 1)) (SUB (V "d_conv") (ZI 1)) (ZI 0));
+        CDECL CT_Size "c0" (DIV (MUL (V "conv_ch") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "c1" (DIV (MUL (V "conv_ch") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL CT_I32 "pos0" (TERN (LAND (V "t_pos") (LAND (ARR (V "t_pos") "data") (GT (V "n_tok") (ZI 0)))) (IDX (CAST cp_i32 (ARR (V "t_pos") "data")) (ZI 0)) (NEG (ZI 1)));
+        IF1 (LAND (EQ (V "pos0") (ZI 0)) (LAND (GT (V "hist_len") (ZI 0)) (ARR (V "ly") "dn_conv_state")))
+          [ EX (CALL "memset" [ADD (ARR (V "ly") "dn_conv_state") (MUL (V "c0") (CAST CT_Size (V "hist_len"))); ZI 0; MUL (MUL (SUB (V "c1") (V "c0")) (CAST CT_Size (V "hist_len"))) (SZ CT_U16)]) ];
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "qkv") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "c" (V "c0") (V "c1")
+          [ DECL p_u16 "st" (TERN (ARR (V "ly") "dn_conv_state") (ADD (ARR (V "ly") "dn_conv_state") (MUL (V "c") (CAST CT_Size (V "hist_len")))) (V "NULL"));
+            CDECL cp_u16 "kw" (ADD (ARR (V "ly") "ssm_conv1d") (MUL (V "c") (CAST CT_Size (V "d_conv"))));
+            FOR_INC CT_I64 "t" (ZI 0) (V "n_tok")
+              [ DECL CT_U16 "x_cur" (IDX (V "src") (ADD (MUL (CAST CT_Size (V "t")) (V "src_cols")) (V "c")));
+                DECL CT_U16 "acc" (ZI 0);
+                FOR_INC CT_Int "j" (ZI 0) (V "hist_len")
+                  [ SET (V "acc") (CALL "p16_add" [V "acc"; CALL "p16_mul" [IDX (V "st") (V "j"); IDX (V "kw") (V "j")]]) ];
+                SET (V "acc") (CALL "p16_add" [V "acc"; CALL "p16_mul" [V "x_cur"; IDX (V "kw") (V "hist_len")]]);
+                SET (IDX (V "pd") (ADD (MUL (CAST CT_Size (V "t")) (V "conv_ch")) (V "c"))) (CALL "p16_silu" [V "acc"]);
+                IF1 (LAND (GT (V "hist_len") (ZI 0)) (V "st"))
+                  [ FOR_ (DECL CT_Int "j" (ZI 0)) (LT (ADD (V "j") (ZI 1)) (V "hist_len")) (EX (INC (V "j")))
+                      [ SET (IDX (V "st") (V "j")) (IDX (V "st") (ADD (V "j") (ZI 1))) ];
+                    SET (IDX (V "st") (SUB (V "hist_len") (ZI 1))) (V "x_cur") ] ] ]
+      ];
+    FN CT_Void "ptlf_graph_dn_rec_op"
+      [(p_ten, "dst"); (cp_ten, "z"); (cp_ten, "conv_qkv"); (cp_ten, "ba"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ DECL (P ty_layer) "ly" (CAST (P ty_layer) (V "userdata"));
+        CDECL CT_I64 "n_tok" (IDX (ARR (V "z") "ne") (ZI 1));
+        CDECL CT_Int "dk" (ARR (V "ly") "dn_head_k_dim");
+        CDECL CT_Int "dv" (ARR (V "ly") "dn_head_v_dim");
+        CDECL CT_Int "n_kh" (ARR (V "ly") "dn_n_k_heads");
+        CDECL CT_Int "n_vh" (ARR (V "ly") "dn_n_v_heads");
+        CDECL CT_Size "key_dim" (MUL (CAST CT_Size (V "dk")) (CAST CT_Size (V "n_kh")));
+        CDECL CT_Size "val_dim" (MUL (CAST CT_Size (V "dv")) (CAST CT_Size (V "n_vh")));
+        CDECL CT_Size "conv_ch" (CAST CT_Size (IDX (ARR (V "conv_qkv") "ne") (ZI 0)));
+        CDECL CT_Int "h0" (DIV (MUL (V "n_vh") (V "ith")) (V "nth"));
+        CDECL CT_Int "h1" (DIV (MUL (V "n_vh") (ADD (V "ith") (ZI 1))) (V "nth"));
+        CDECL CT_I32 "pos0" (TERN (LAND (ARR (V "ly") "t_pos_cur") (LAND (ARR (ARR (V "ly") "t_pos_cur") "data") (GT (V "n_tok") (ZI 0)))) (IDX (CAST cp_i32 (ARR (ARR (V "ly") "t_pos_cur") "data")) (ZI 0)) (NEG (ZI 1)));
+        CDECL CT_U16 "inv_sqrt_dk" (CALL "p16_inv_sqrt_dim" [V "dk"]);
+        CDECL CT_U16 "inv_dv" (CALL "p16_div" [V "PTLF_ONE16"; CALL "p16_of_pos_int" [V "dv"]]);
+        CDECL CT_Int "max_d" (TERN (GT (V "dk") (V "dv")) (V "dk") (V "dv"));
+        DA CT_U16 "q_stk" [256%nat];
+        DA CT_U16 "k_stk" [256%nat];
+        DA CT_U16 "y_stk" [256%nat];
+        DA CT_U16 "p_stk" [256%nat];
+        DECL p_u16 "q_buf" (TERN (LE (V "dk") (ZI 256)) (V "q_stk") (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "dk")) (SZ CT_U16)])));
+        DECL p_u16 "k_buf" (TERN (LE (V "dk") (ZI 256)) (V "k_stk") (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "dk")) (SZ CT_U16)])));
+        DECL p_u16 "y_buf" (TERN (LE (V "dv") (ZI 256)) (V "y_stk") (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "dv")) (SZ CT_U16)])));
+        DECL p_u16 "p_buf" (TERN (LE (V "max_d") (ZI 256)) (V "p_stk") (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "max_d")) (SZ CT_U16)])));
+        CDECL cp_u16 "p_conv" (CAST cp_u16 (ARR (V "conv_qkv") "data"));
+        CDECL cp_u16 "p_z"    (CAST cp_u16 (ARR (V "z") "data"));
+        CDECL cp_u16 "p_ba"   (CAST cp_u16 (ARR (V "ba") "data"));
+        DECL p_u16 "p_dst"    (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Int "h" (V "h0") (V "h1")
+          [ CDECL CT_Int "hk" (MOD (V "h") (V "n_kh"));
+            DECL p_u16 "S_h" (ADD (ARR (V "ly") "dn_rec_state") (MUL (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "dk"))) (CAST CT_Size (V "dv"))));
+            IF1 (EQ (V "pos0") (ZI 0))
+              [ EX (CALL "memset" [V "S_h"; ZI 0; MUL (MUL (CAST CT_Size (V "dk")) (CAST CT_Size (V "dv"))) (SZ CT_U16)]) ];
+            FOR_INC CT_I64 "t" (ZI 0) (V "n_tok")
+              [ CDECL cp_u16 "crow" (ADD (V "p_conv") (MUL (CAST CT_Size (V "t")) (V "conv_ch")));
+                CDECL cp_u16 "q_in" (ADD (V "crow") (MUL (CAST CT_Size (V "hk")) (CAST CT_Size (V "dk"))));
+                CDECL cp_u16 "k_in" (ADD (ADD (V "crow") (V "key_dim")) (MUL (CAST CT_Size (V "hk")) (CAST CT_Size (V "dk"))));
+                CDECL cp_u16 "v_in" (ADD (ADD (V "crow") (MUL (ZI 2) (V "key_dim"))) (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "dv"))));
+                CDECL cp_u16 "z_in" (ADD (ADD (V "p_z") (MUL (CAST CT_Size (V "t")) (V "val_dim"))) (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "dv"))));
+                CDECL cp_u16 "bar"  (ADD (V "p_ba") (MUL (CAST CT_Size (V "t")) (CAST CT_Size (MUL (ZI 2) (V "n_vh")))));
+                DECL CT_U16 "beta" (CALL "p16_sigmoid" [IDX (V "bar") (V "h")]);
+                DECL CT_U16 "alpha_b" (TERN (ARR (V "ly") "ssm_dt") (CALL "p16_add" [IDX (V "bar") (ADD (V "n_vh") (V "h")); IDX (ARR (V "ly") "ssm_dt") (V "h")]) (IDX (V "bar") (ADD (V "n_vh") (V "h"))));
+                DECL CT_U16 "g" (CALL "p16_mul" [IDX (ARR (V "ly") "ssm_a") (V "h"); CALL "p16_softplus" [V "alpha_b"]]);
+                DECL CT_U16 "decay" (CALL "p16_exp" [V "g"]);
+                FOR_INC CT_Int "i" (ZI 0) (V "dk") [SET (IDX (V "p_buf") (V "i")) (CALL "p16_mul" [IDX (V "q_in") (V "i"); IDX (V "q_in") (V "i")])];
+                DECL CT_U16 "q_sc" (CALL "p16_mul" [CALL "p16_rsqrt" [CALL "p16_add" [CALL "ptlf_p16_sum_n_vec" [V "p_buf"; CAST CT_Size (V "dk")]; ARR (V "ly") "dn_eps"]]; V "inv_sqrt_dk"]);
+                FOR_INC CT_Int "i" (ZI 0) (V "dk") [SET (IDX (V "q_buf") (V "i")) (CALL "p16_mul" [IDX (V "q_in") (V "i"); V "q_sc"])];
+                FOR_INC CT_Int "i" (ZI 0) (V "dk") [SET (IDX (V "p_buf") (V "i")) (CALL "p16_mul" [IDX (V "k_in") (V "i"); IDX (V "k_in") (V "i")])];
+                DECL CT_U16 "k_inv" (CALL "p16_rsqrt" [CALL "p16_add" [CALL "ptlf_p16_sum_n_vec" [V "p_buf"; CAST CT_Size (V "dk")]; ARR (V "ly") "dn_eps"]]);
+                FOR_INC CT_Int "i" (ZI 0) (V "dk") [SET (IDX (V "k_buf") (V "i")) (CALL "p16_mul" [IDX (V "k_in") (V "i"); V "k_inv"])];
+                FOR_INC CT_Int "j" (ZI 0) (V "dv")
+                  [ DECL p_u16 "row" (ADD (V "S_h") (MUL (CAST CT_Size (V "j")) (CAST CT_Size (V "dk"))));
+                    FOR_INC CT_Int "i" (ZI 0) (V "dk")
+                      [ SET (IDX (V "row") (V "i")) (CALL "p16_mul" [IDX (V "row") (V "i"); V "decay"]);
+                        SET (IDX (V "p_buf") (V "i")) (CALL "p16_mul" [IDX (V "row") (V "i"); IDX (V "k_buf") (V "i")]) ];
+                    DECL CT_U16 "v_pred" (CALL "ptlf_p16_sum_n_vec" [V "p_buf"; CAST CT_Size (V "dk")]);
+                    DECL CT_U16 "delta_j" (CALL "p16_mul" [V "beta"; CALL "p16_sub" [IDX (V "v_in") (V "j"); V "v_pred"]]);
+                    FOR_INC CT_Int "i" (ZI 0) (V "dk")
+                      [ SET (IDX (V "row") (V "i")) (CALL "p16_add" [IDX (V "row") (V "i"); CALL "p16_mul" [IDX (V "k_buf") (V "i"); V "delta_j"]]);
+                        SET (IDX (V "p_buf") (V "i")) (CALL "p16_mul" [IDX (V "row") (V "i"); IDX (V "q_buf") (V "i")]) ];
+                    SET (IDX (V "y_buf") (V "j")) (CALL "ptlf_p16_sum_n_vec" [V "p_buf"; CAST CT_Size (V "dk")]) ];
+                FOR_INC CT_Int "j" (ZI 0) (V "dv") [SET (IDX (V "p_buf") (V "j")) (CALL "p16_mul" [IDX (V "y_buf") (V "j"); IDX (V "y_buf") (V "j")])];
+                DECL CT_U16 "y_irms" (CALL "p16_rsqrt" [CALL "p16_add" [CALL "p16_mul" [CALL "ptlf_p16_sum_n_vec" [V "p_buf"; CAST CT_Size (V "dv")]; V "inv_dv"]; ARR (V "ly") "dn_eps"]]);
+                DECL p_u16 "drow" (ADD (ADD (V "p_dst") (MUL (CAST CT_Size (V "t")) (V "val_dim"))) (MUL (CAST CT_Size (V "h")) (CAST CT_Size (V "dv"))));
+                FOR_INC CT_Int "j" (ZI 0) (V "dv")
+                  [ DECL CT_U16 "yn" (CALL "p16_mul" [IDX (V "y_buf") (V "j"); V "y_irms"]);
+                    IF1 (ARR (V "ly") "ssm_norm") [SET (V "yn") (CALL "p16_mul" [V "yn"; IDX (ARR (V "ly") "ssm_norm") (V "j")])];
+                    SET (IDX (V "drow") (V "j")) (CALL "p16_mul" [V "yn"; CALL "p16_silu" [IDX (V "z_in") (V "j")]]) ] ] ];
+        IF1 (NE (V "q_buf") (V "q_stk")) [EX (CALL "free" [V "q_buf"])];
+        IF1 (NE (V "k_buf") (V "k_stk")) [EX (CALL "free" [V "k_buf"])];
+        IF1 (NE (V "y_buf") (V "y_stk")) [EX (CALL "free" [V "y_buf"])];
+        IF1 (NE (V "p_buf") (V "p_stk")) [EX (CALL "free" [V "p_buf"])]
+      ];
+    FN p_ten "ptlf_graph_deltanet"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "qkv_in"); (p_ten, "z"); (p_ten, "ba"); (p_ten, "t_pos")]
+      [ EX (CALL "ptlf_graph_check" [V "qkv_in"]);
+        EX (CALL "ptlf_graph_check" [V "z"]);
+        EX (CALL "ptlf_graph_check" [V "ba"]);
+        CDECL CT_I64 "conv_ch"
+          (ADD (MUL (MUL (CAST CT_I64 (ARR (V "ly") "dn_head_k_dim")) (CAST CT_I64 (ARR (V "ly") "dn_n_k_heads"))) (ZI 2))
+               (MUL (CAST CT_I64 (ARR (V "ly") "dn_head_v_dim")) (CAST CT_I64 (ARR (V "ly") "dn_n_v_heads"))));
+        DECL p_ten "conv_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; V "conv_ch"; IDX (ARR (V "qkv_in") "ne") (ZI 1)]);
+        DECL p_ten "conv_qkv"   (CALL "ggml_map_custom3" [V "ctx"; V "conv_shape"; V "qkv_in"; V "t_pos"; V "ptlf_graph_dn_conv_silu_op"; V "GGML_N_TASKS_MAX"; V "ly"]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "z"; V "conv_qkv"; V "ba"; V "ptlf_graph_dn_rec_op"; V "GGML_N_TASKS_MAX"; V "ly"])
+      ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 11. Native PTLF16 Graph Ops (no m-format quantization/rotation)       *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_native_ast : list cdecl :=
+  [ CD_Comment "Native PTLF16 graph ops (no m-format quantization/rotation)";
+    FN CT_Void "ptlf_graph_embed_p16_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "t_tokens"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL cp_i32 "toks" (CAST cp_i32 (ARR (V "t_tokens") "data"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "t_tokens") "ne") (ZI 0));
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ DECL p_u16 "dst_row" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (ARR (V "pm") "n_embd")));
+            CDECL cp_u16 "src_row" (ADD (ARR (V "pm") "tok_embd") (MUL (CAST CT_Size (IDX (V "toks") (V "t"))) (ARR (V "pm") "n_embd")));
+            IF2 (NE (ARR (V "pm") "embd_scale_p16") (ZI 0))
+              [ FOR_INC CT_Int "c" (ZI 0) (ARR (V "pm") "n_embd")
+                  [ SET (IDX (V "dst_row") (V "c")) (CALL "p16_mul" [IDX (V "src_row") (V "c"); ARR (V "pm") "embd_scale_p16"]) ] ]
+              [ EX (CALL "memcpy" [V "dst_row"; V "src_row"; MUL (CAST CT_Size (ARR (V "pm") "n_embd")) (SZ CT_U16)]) ] ]
+      ];
+    FN p_ten "ptlf_graph_embed_p16" [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (CT_I64, "n_tokens")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; ARR (V "pm") "n_embd"; V "n_tokens"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "t_tokens"; V "ptlf_graph_embed_p16_op"; V "GGML_N_TASKS_MAX"; V "pm"]) ];
+    FN CT_Void "ptlf_graph_rmsnorm_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_rmsn) "args" (CAST (CP ty_rmsn) (V "userdata"));
+        CDECL CT_I64 "ne0" (IDX (ARR (V "x") "ne") (ZI 0));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "x") "ne") (ZI 1));
+        CDECL CT_U16 "n_p16" (CALL "p16_of_pos_int" [CAST CT_I32 (V "ne0")]);
+        CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
+        CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        DECL p_u16 "sq" (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "ne0")) (SZ CT_U16)]));
+        FOR_INC CT_I64 "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "px" (ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (CAST CT_Size (V "t")) (V "ne0")));
+            DECL p_u16   "pd" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "ne0")));
+            EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "px"; V "px"; CAST CT_Size (V "ne0")]);
+            DECL CT_U16 "mean_sq" (CALL "p16_div" [CALL "p16_sum_n" [V "sq"; CAST CT_Size (V "ne0")]; V "n_p16"]);
+            DECL CT_U16 "irms" (CALL "p16_rsqrt" [CALL "p16_add" [V "mean_sq"; ARR (V "args") "eps"]]);
+            FOR_INC CT_I64 "i" (ZI 0) (V "ne0")
+              [ SET (IDX (V "pd") (V "i")) (CALL "p16_mul" [IDX (V "px") (V "i"); V "irms"]) ];
+            IF1 (ARR (V "args") "gamma") [EX (CALL "ptlf_p16_mul_vec" [V "pd"; V "pd"; ARR (V "args") "gamma"; CAST CT_Size (V "ne0")])] ];
+        EX (CALL "free" [V "sq"])
+      ];
+    FN p_ten "ptlf_graph_rmsnorm_p16" [(p_ctx, "ctx"); (p_ten, "x"); (P ty_rmsn, "args")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_rmsnorm_p16_op"; V "GGML_N_TASKS_MAX"; V "args"]) ];
+    FN CT_Void "ptlf_graph_native_gemm_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_nt) "W" (CAST (CP ty_nt) (V "userdata"));
+        CDECL CT_Size "n_rows" (ARR (V "W") "n_rows");
+        CDECL CT_Size "n_cols" (ARR (V "W") "n_cols");
+        CDECL CT_Size "n_tokens" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 1)));
+        CDECL CT_Size "r0" (DIV (MUL (V "n_rows") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "r1" (DIV (MUL (V "n_rows") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        IF2 (EQ (V "n_tokens") (ZI 1))
+          [ EX (CALL "ptlf_p16_gemv" [CAST p_u16 (ARR (V "dst") "data"); ARR (V "W") "data"; CAST cp_u16 (ARR (V "x") "data"); V "n_rows"; V "n_cols"; V "r0"; V "r1"]) ]
+          [ EX (CALL "ptlf_p16_gemm" [CAST p_u16 (ARR (V "dst") "data"); ARR (V "W") "data"; CAST cp_u16 (ARR (V "x") "data"); V "n_rows"; V "n_cols"; V "n_tokens"; V "r0"; V "r1"]) ]
+      ];
+    FN p_ten "ptlf_graph_native_gemm" [(p_ctx, "ctx"); (P ty_nt, "W"); (p_ten, "x")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; CAST CT_I64 (ARR (V "W") "n_rows"); IDX (ARR (V "x") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "x"; V "ptlf_graph_native_gemm_op"; V "GGML_N_TASKS_MAX"; V "W"]) ];
+    FN CT_Void "ptlf_graph_native_kv_push_op"
+      [(p_ten, "dst"); (cp_ten, "k_rope"); (cp_ten, "v"); (cp_ten, "t_tokens"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ DECL (P ty_layer) "ly" (CAST (P ty_layer) (V "userdata"));
+        CDECL cp_i32 "toks" (CAST cp_i32 (ARR (V "t_tokens") "data"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "t_tokens") "ne") (ZI 0));
+        CDECL CT_I64 "kv_dim" (IDX (ARR (V "k_rope") "ne") (ZI 0));
+        CDECL CT_Int "hd" (ARR (V "ly") "head_dim");
+        CDECL CT_Int "n_kv" (ARR (V "ly") "n_head_kv");
+        CDECL cp_i32 "poss"
+          (TERN (LAND (ARR (V "ly") "t_pos_cur") (ARR (ARR (V "ly") "t_pos_cur") "data"))
+                (CAST cp_i32 (ARR (ARR (V "ly") "t_pos_cur") "data"))
+                (V "NULL"));
+        CDECL CT_Int "reset_seq" (LAND (V "poss") (LAND (GT (V "n_tokens") (ZI 0)) (EQ (IDX (V "poss") (ZI 0)) (ZI 0))));
+        CDECL CT_Int "h0" (CAST CT_Int (DIV (MUL (V "n_kv") (V "ith")) (V "nth")));
+        CDECL CT_Int "h1" (CAST CT_Int (DIV (MUL (V "n_kv") (ADD (V "ith") (ZI 1))) (V "nth")));
+        FOR_INC CT_Int "h" (V "h0") (V "h1")
+          [ DECL (P ty_rp16h) "kh" (ADR (IDX (ARR (V "ly") "kv_heads_p16") (V "h")));
+            IF1 (NOT (ARR (V "kh") "root")) [SET (ARR (V "kh") "root") (CALL "ptlf_radix_p16_new" [])];
+            IF1 (V "reset_seq") [SET (ARR (V "kh") "seq_len") (ZI 0)];
+            DECL CT_Size "need" (ADD (ARR (V "kh") "seq_len") (CAST CT_Size (V "n_tokens")));
+            IF1 (GT (V "need") (ARR (V "kh") "seq_cap"))
+              [ DECL CT_Size "nc" (MUL (V "need") (ZI 2));
+                SET (ARR (V "kh") "seq") (CAST (P (P ty_rp16n)) (CALL "realloc" [ARR (V "kh") "seq"; MUL (V "nc") (SZ (P ty_rp16n))]));
+                SET (ARR (V "kh") "seq_cap") (V "nc") ];
+            IF1 (GT (CAST CT_Size (V "n_tokens")) (ARR (V "kh") "batch_cap"))
+              [ SET (ARR (V "kh") "batch_start") (CAST p_sz (CALL "realloc" [ARR (V "kh") "batch_start"; MUL (CAST CT_Size (V "n_tokens")) (SZ CT_Size)]));
+                SET (ARR (V "kh") "batch_pos")   (CAST p_sz (CALL "realloc" [ARR (V "kh") "batch_pos";   MUL (CAST CT_Size (V "n_tokens")) (SZ CT_Size)]));
+                SET (ARR (V "kh") "batch_cap")   (CAST CT_Size (V "n_tokens")) ];
+            DECL CT_Size "seq_base" (ZI 0);
+            DECL (P ty_rp16n) "cur" (TERN (EQ (ARR (V "kh") "seq_len") (ZI 0)) (ARR (V "kh") "root") (IDX (ARR (V "kh") "seq") (SUB (ARR (V "kh") "seq_len") (ZI 1))));
+            FOR_INC CT_I64 "t" (ZI 0) (V "n_tokens")
+              [ IF1 (LAND (V "poss") (EQ (IDX (V "poss") (V "t")) (ZI 0)))
+                  [ SET (V "seq_base") (ARR (V "kh") "seq_len");
+                    SET (V "cur") (ARR (V "kh") "root") ];
+                SET (V "cur") (CALL "ptlf_radix_p16_get_or_add" [V "cur"; IDX (V "toks") (V "t")]);
+                IF1 (NOT (ARR (V "cur") "has_val"))
+                  [ SET (ARR (V "cur") "k") (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "hd")) (SZ CT_U16)]));
+                    SET (ARR (V "cur") "v") (CAST p_u16 (CALL "malloc" [MUL (CAST CT_Size (V "hd")) (SZ CT_U16)]));
+                    EX (CALL "memcpy" [ARR (V "cur") "k"; ADD (ADD (CAST cp_u16 (ARR (V "k_rope") "data")) (MUL (CAST CT_Size (V "t")) (V "kv_dim"))) (MUL (V "h") (V "hd")); MUL (CAST CT_Size (V "hd")) (SZ CT_U16)]);
+                    EX (CALL "memcpy" [ARR (V "cur") "v"; ADD (ADD (CAST cp_u16 (ARR (V "v") "data"))      (MUL (CAST CT_Size (V "t")) (V "kv_dim"))) (MUL (V "h") (V "hd")); MUL (CAST CT_Size (V "hd")) (SZ CT_U16)]);
+                    SET (ARR (V "cur") "has_val") (ZI 1) ];
+                SET (IDX (ARR (V "kh") "batch_start") (V "t")) (V "seq_base");
+                SET (IDX (ARR (V "kh") "batch_pos")   (V "t")) (ARR (V "kh") "seq_len");
+                SET (IDX (ARR (V "kh") "seq") (PINC (ARR (V "kh") "seq_len"))) (V "cur") ] ];
+        IF1 (LAND (EQ (V "ith") (ZI 0)) (LAND (GT (V "n_tokens") (ZI 0)) (ARR (V "dst") "data")))
+          [ SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ZI 0)) (ZI 0) ]
+      ];
+    FN CT_Void "ptlf_graph_native_radix_attn_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "q_rope"); (cp_ten, "kv_sync"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape"; VUSE "kv_sync";
+        CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL CT_Int "n_head" (ARR (V "ly") "n_head");
+        CDECL CT_Int "kv_group" (DIV (V "n_head") (ARR (V "ly") "n_head_kv"));
+        CDECL CT_Int "hd" (ARR (V "ly") "head_dim");
+        CDECL CT_I64 "q_dim" (IDX (ARR (V "q_rope") "ne") (ZI 0));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "q_rope") "ne") (ZI 1));
+        CDECL CT_I64 "total" (MUL (V "n_tokens") (V "n_head"));
+        CDECL CT_I64 "j0" (DIV (MUL (V "total") (V "ith")) (V "nth"));
+        CDECL CT_I64 "j1" (DIV (MUL (V "total") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "j" (V "j0") (V "j1")
+          [ CDECL CT_I64 "t" (DIV (V "j") (V "n_head"));
+            CDECL CT_Int "h" (CAST CT_Int (MOD (V "j") (V "n_head")));
+            CDECL CT_Int "kh_idx" (DIV (V "h") (V "kv_group"));
+            CDECL (CP ty_rp16h) "kh" (ADR (IDX (ARR (V "ly") "kv_heads_p16") (V "kh_idx")));
+            CDECL CT_Size "c_start" (IDX (ARR (V "kh") "batch_start") (V "t"));
+            CDECL CT_Size "c_end"   (IDX (ARR (V "kh") "batch_pos") (V "t"));
+            CDECL CT_Size "n_ctx"   (TERN (GE (V "c_end") (V "c_start")) (ADD (SUB (V "c_end") (V "c_start")) (ZI 1)) (ZI 1));
+            CDECL cp_u16 "qt_h" (ADD (ADD (CAST cp_u16 (ARR (V "q_rope") "data")) (MUL (CAST CT_Size (V "t")) (V "q_dim"))) (MUL (V "h") (V "hd")));
+            DECL p_u16 "scores" (CAST p_u16 (CALL "malloc" [MUL (V "n_ctx") (SZ CT_U16)]));
+            DECL p_u16 "probs"  (CAST p_u16 (CALL "malloc" [MUL (V "n_ctx") (SZ CT_U16)]));
+            FOR_INC CT_Size "c" (ZI 0) (V "n_ctx")
+              [ SET (IDX (V "scores") (V "c"))
+                    (CALL "p16_mul" [ARR (V "ly") "attn_scale"; CALL "ptlf_p16_dot_vec" [V "qt_h"; ARR (IDX (ARR (V "kh") "seq") (ADD (V "c_start") (V "c"))) "k"; CAST CT_Size (V "hd")]]) ];
+            IF2 (ARR (V "ly") "attn_sinks")
+              [ EX (CALL "ptlf_softmax_with_sink" [V "probs"; V "scores"; V "n_ctx"; IDX (ARR (V "ly") "attn_sinks") (V "h")]) ]
+              [ EX (CALL "vk_softmax" [V "probs"; V "scores"; V "n_ctx"]) ];
+            DECL p_u16 "out_h" (ADD (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "t")) (V "q_dim"))) (MUL (V "h") (V "hd")));
+            DECL p_u16 "tmp_c" (CAST p_u16 (CALL "malloc" [MUL (V "n_ctx") (SZ CT_U16)]));
+            FOR_INC CT_Int "i" (ZI 0) (V "hd")
+              [ FOR_INC CT_Size "c" (ZI 0) (V "n_ctx")
+                  [ SET (IDX (V "tmp_c") (V "c")) (CALL "p16_mul" [IDX (V "probs") (V "c"); IDX (ARR (IDX (ARR (V "kh") "seq") (ADD (V "c_start") (V "c"))) "v") (V "i")]) ];
+                SET (IDX (V "out_h") (V "i")) (CALL "p16_sum_n" [V "tmp_c"; V "n_ctx"]) ];
+            EX (CALL "free" [V "tmp_c"]);
+            EX (CALL "free" [V "scores"]);
+            EX (CALL "free" [V "probs"]) ]
+      ];
+    FN p_ten "ptlf_graph_native_radix_attn_with_sync"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "q_rope"); (p_ten, "k_rope"); (p_ten, "v"); (p_ten, "t_tokens"); (P p_ten, "out_kv_sync")]
+      [ DECL p_ten "kv_sync" (CALL "ggml_map_custom3" [V "ctx"; V "k_rope"; V "v"; V "t_tokens"; V "ptlf_graph_native_kv_push_op"; V "GGML_N_TASKS_MAX"; V "ly"]);
+        IF1 (V "out_kv_sync") [SET (DRF (V "out_kv_sync")) (V "kv_sync")];
+        DECL p_ten "out_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; IDX (ARR (V "q_rope") "ne") (ZI 0); IDX (ARR (V "q_rope") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "out_shape"; V "q_rope"; V "kv_sync"; V "ptlf_graph_native_radix_attn_op"; V "GGML_N_TASKS_MAX"; V "ly"])
+      ];
+    FN p_ten "ptlf_graph_native_radix_attn"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "q_rope"); (p_ten, "k_rope"); (p_ten, "v"); (p_ten, "t_tokens")]
+      [ RET (CALL "ptlf_graph_native_radix_attn_with_sync" [V "ctx"; V "ly"; V "q_rope"; V "k_rope"; V "v"; V "t_tokens"; V "NULL"]) ];
+    FN p_ten "ptlf_graph_native_radix_attn_shared"
+      [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "q_rope"); (p_ten, "kv_sync")]
+      [ DECL p_ten "out_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; IDX (ARR (V "q_rope") "ne") (ZI 0); IDX (ARR (V "q_rope") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "out_shape"; V "q_rope"; V "kv_sync"; V "ptlf_graph_native_radix_attn_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 12. AltUp, Laurel, PLE, and Dual-FFN MoE Ops                          *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_altup_ast : list cdecl :=
+  [ CD_Comment "Pure log-domain PTLF16 ops for AltUp, Laurel, PLE, and Dual-FFN MoE";
+    FN CT_Void "ptlf_graph_scale_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL CT_U16 "s" (CAST CT_U16 (CAST CT_UIntPtr (V "userdata")));
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "x"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "out") (V "i")) (CALL "p16_mul" [IDX (V "src") (V "i"); V "s"]) ]
+      ];
+    FN p_ten "ptlf_graph_scale_p16" [(p_ctx, "ctx"); (p_ten, "x"); (CT_U16, "s")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_scale_p16_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST CT_UIntPtr (V "s"))]) ];
+    FN CT_Void "ptlf_graph_mul_row_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL cp_u16 "vec" (CAST cp_u16 (V "userdata"));
+        CDECL CT_Size "ne0" (CAST CT_Size (IDX (ARR (V "x") "ne") (ZI 0)));
+        CDECL CT_Size "nrows" (CAST CT_Size (CALL "ggml_nrows" [V "x"]));
+        CDECL CT_Size "r0" (DIV (MUL (V "nrows") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "r1" (DIV (MUL (V "nrows") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        FOR_INC CT_Size "r" (V "r0") (V "r1")
+          [ EX (CALL "ptlf_p16_mul_vec" [ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "r") (V "ne0")); ADD (CAST cp_u16 (ARR (V "x") "data")) (MUL (V "r") (V "ne0")); V "vec"; V "ne0"]) ]
+      ];
+    FN p_ten "ptlf_graph_mul_row_p16" [(p_ctx, "ctx"); (p_ten, "x"); (cp_u16, "vec")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        IF1 (NOT (V "vec")) [RET (V "x")];
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_mul_row_p16_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (V "vec"))]) ];
+    FN CT_Void "ptlf_graph_tanh_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "x"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "out") (V "i")) (CALL "p16_tanh" [IDX (V "src") (V "i")]) ]
+      ];
+    FN p_ten "ptlf_graph_tanh_p16" [(p_ctx, "ctx"); (p_ten, "x")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_tanh_p16_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_gelu_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "x"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "out") (V "i")) (CALL "p16_gelu_tanh" [IDX (V "src") (V "i")]) ]
+      ];
+    FN p_ten "ptlf_graph_gelu_p16" [(p_ctx, "ctx"); (p_ten, "x")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_gelu_p16_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_add_one_p16_op"
+      [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "x"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "x") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "out") (V "i")) (CALL "p16_add" [IDX (V "src") (V "i"); V "PTLF_ONE16"]) ]
+      ];
+    FN p_ten "ptlf_graph_add_one_p16" [(p_ctx, "ctx"); (p_ten, "x")]
+      [ EX (CALL "ptlf_graph_check" [V "x"]);
+        RET (CALL "ggml_map_custom1" [V "ctx"; V "x"; V "ptlf_graph_add_one_p16_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_add_scale_inv_sqrt2_op"
+      [(p_ten, "dst"); (cp_ten, "a"); (cp_ten, "b"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "userdata";
+        CDECL CT_U16 "inv_sq2" (CALL "p16_rsqrt" [CALL "p16_of_pos_int" [ZI 2]]);
+        CDECL CT_Size "n" (CAST CT_Size (CALL "ggml_nelements" [V "a"]));
+        CDECL CT_Size "i0" (DIV (MUL (V "n") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "i1" (DIV (MUL (V "n") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "pa" (CAST cp_u16 (ARR (V "a") "data"));
+        CDECL cp_u16 "pb" (CAST cp_u16 (ARR (V "b") "data"));
+        DECL p_u16 "pd" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "i" (V "i0") (V "i1")
+          [ SET (IDX (V "pd") (V "i")) (CALL "p16_mul" [CALL "p16_add" [IDX (V "pa") (V "i"); IDX (V "pb") (V "i")]; V "inv_sq2"]) ]
+      ];
+    FN p_ten "ptlf_graph_add_scale_inv_sqrt2" [(p_ctx, "ctx"); (p_ten, "a"); (p_ten, "b")]
+      [ EX (CALL "ptlf_graph_check" [V "a"]);
+        EX (CALL "ptlf_graph_check" [V "b"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "a"; V "b"; V "ptlf_graph_add_scale_inv_sqrt2_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    FN CT_Void "ptlf_graph_ple_combine_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "proj"); (cp_ten, "t_tokens"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL CT_Size "d_ple" (CAST CT_Size (ARR (V "pm") "n_embd_per_layer"));
+        CDECL CT_Size "n_lay" (CAST CT_Size (ARR (V "pm") "n_layer"));
+        CDECL CT_Size "n_tok" (CAST CT_Size (IDX (ARR (V "t_tokens") "ne") (ZI 0)));
+        CDECL CT_Size "total" (MUL (V "n_lay") (V "n_tok"));
+        CDECL CT_Size "j0" (DIV (MUL (V "total") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "j1" (DIV (MUL (V "total") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_i32 "toks" (CAST cp_i32 (ARR (V "t_tokens") "data"));
+        CDECL CT_U16 "tok_sc"  (CALL "p16_sqrt"  [CALL "p16_of_pos_int" [CAST CT_I32 (V "d_ple")]]);
+        CDECL CT_U16 "proj_sc" (CALL "p16_rsqrt" [CALL "p16_of_pos_int" [CAST CT_I32 (ARR (V "pm") "n_embd")]]);
+        CDECL CT_U16 "inv_sq2" (CALL "p16_rsqrt" [CALL "p16_of_pos_int" [ZI 2]]);
+        CDECL CT_U16 "d_p16"   (CALL "p16_of_pos_int" [CAST CT_I32 (V "d_ple")]);
+        DECL p_u16 "tmp" (CAST p_u16 (CALL "malloc" [MUL (V "d_ple") (SZ CT_U16)]));
+        DECL p_u16 "sq"  (CAST p_u16 (CALL "malloc" [MUL (V "d_ple") (SZ CT_U16)]));
+        FOR_INC CT_Size "j" (V "j0") (V "j1")
+          [ CDECL CT_Size "l" (DIV (V "j") (V "n_tok"));
+            CDECL CT_Size "t" (MOD (V "j") (V "n_tok"));
+            CDECL cp_u16 "p_src" (ADD (CAST cp_u16 (ARR (V "proj") "data")) (MUL (ADD (MUL (V "t") (V "n_lay")) (V "l")) (V "d_ple")));
+            FOR_INC CT_Size "c" (ZI 0) (V "d_ple") [SET (IDX (V "tmp") (V "c")) (CALL "p16_mul" [IDX (V "p_src") (V "c"); V "proj_sc"])];
+            EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "tmp"; V "tmp"; V "d_ple"]);
+            DECL CT_U16 "mean_sq" (CALL "p16_div" [CALL "p16_sum_n" [V "sq"; V "d_ple"]; V "d_p16"]);
+            DECL CT_U16 "irms" (CALL "p16_rsqrt" [CALL "p16_add" [V "mean_sq"; ARR (V "pm") "eps_p16"]]);
+            FOR_INC CT_Size "c" (ZI 0) (V "d_ple") [SET (IDX (V "tmp") (V "c")) (CALL "p16_mul" [IDX (V "tmp") (V "c"); V "irms"])];
+            IF1 (ARR (V "pm") "per_layer_proj_norm") [EX (CALL "ptlf_p16_mul_vec" [V "tmp"; V "tmp"; ARR (V "pm") "per_layer_proj_norm"; V "d_ple"])];
+            CDECL cp_u16 "e_src" (ADD (ARR (V "pm") "per_layer_tok_embd") (MUL (ADD (MUL (CAST CT_Size (IDX (V "toks") (V "t"))) (V "n_lay")) (V "l")) (V "d_ple")));
+            DECL p_u16 "out" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (ADD (MUL (V "l") (V "n_tok")) (V "t")) (V "d_ple")));
+            FOR_INC CT_Size "c" (ZI 0) (V "d_ple")
+              [ SET (IDX (V "out") (V "c")) (CALL "p16_mul" [CALL "p16_add" [IDX (V "tmp") (V "c"); CALL "p16_mul" [IDX (V "e_src") (V "c"); V "tok_sc"]]; V "inv_sq2"]) ] ];
+        EX (CALL "free" [V "sq"]);
+        EX (CALL "free" [V "tmp"])
+      ];
+    FN p_ten "ptlf_graph_ple_precompute" [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "x0"); (p_ten, "t_tokens")]
+      [ DECL p_ten "proj"  (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "pm") "per_layer_model_proj_raw"); V "x0"]);
+        DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; ARR (V "pm") "n_embd_per_layer"; MUL (IDX (ARR (V "t_tokens") "ne") (ZI 0)) (ARR (V "pm") "n_layer")]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "proj"; V "t_tokens"; V "ptlf_graph_ple_combine_op"; V "GGML_N_TASKS_MAX"; V "pm"]) ];
+    FN CT_Void "ptlf_graph_altup_expand_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x0"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL CT_Size "n_embd" (CAST CT_Size (ARR (V "pm") "n_embd"));
+        CDECL CT_Size "n_tok"  (CAST CT_Size (IDX (ARR (V "x0") "ne") (ZI 1)));
+        CDECL CT_Size "n_alt"  (CAST CT_Size (ARR (V "pm") "n_altup"));
+        CDECL CT_Size "t0" (DIV (MUL (V "n_tok") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "t1" (DIV (MUL (V "n_tok") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        DECL p_u16 "sq"  (CAST p_u16 (CALL "malloc" [MUL (V "n_embd") (SZ CT_U16)]));
+        DECL p_u16 "tmp" (CAST p_u16 (CALL "malloc" [MUL (V "n_embd") (SZ CT_U16)]));
+        FOR_INC CT_Size "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "xt" (ADD (CAST cp_u16 (ARR (V "x0") "data")) (MUL (V "t") (V "n_embd")));
+            DECL p_u16 "dst0" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "t") (V "n_embd")));
+            EX (CALL "memcpy" [V "dst0"; V "xt"; MUL (V "n_embd") (SZ CT_U16)]);
+            EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "xt"; V "xt"; V "n_embd"]);
+            DECL CT_U16 "target_mag" (CALL "p16_sqrt" [CALL "p16_sum_n" [V "sq"; V "n_embd"]]);
+            FOR_INC CT_Size "s" (ZI 1) (V "n_alt")
+              [ CDECL cp_u16 "W" (ADD (FLD (ARR (V "pm") "altup_proj_raw") "data") (MUL (MUL (SUB (V "s") (ZI 1)) (V "n_embd")) (V "n_embd")));
+                FOR_INC CT_Size "r" (ZI 0) (V "n_embd") [SET (IDX (V "tmp") (V "r")) (CALL "ptlf_p16_dot_vec" [ADD (V "W") (MUL (V "r") (V "n_embd")); V "xt"; V "n_embd"])];
+                EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "tmp"; V "tmp"; V "n_embd"]);
+                DECL CT_U16 "new_mag" (CALL "p16_sqrt" [CALL "p16_sum_n" [V "sq"; V "n_embd"]]);
+                DECL CT_U16 "sc" (TERN (NE (CALL "p16_code_r" [V "new_mag"]) (ZI 0)) (CALL "p16_div" [V "target_mag"; V "new_mag"]) (V "PTLF_ONE16"));
+                DECL p_u16 "dst_s" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+                FOR_INC CT_Size "c" (ZI 0) (V "n_embd") [SET (IDX (V "dst_s") (V "c")) (CALL "p16_mul" [IDX (V "tmp") (V "c"); V "sc"])] ] ];
+        EX (CALL "free" [V "tmp"]);
+        EX (CALL "free" [V "sq"])
+      ];
+    FN p_ten "ptlf_graph_altup_expand" [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "x0")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; ARR (V "pm") "n_embd"; MUL (IDX (ARR (V "x0") "ne") (ZI 1)) (ARR (V "pm") "n_altup")]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "x0"; V "ptlf_graph_altup_expand_op"; V "GGML_N_TASKS_MAX"; V "pm"]) ];
+    FN CT_Void "ptlf_graph_altup_predict_mix_op"
+      [(p_ten, "dst"); (cp_ten, "streams"); (cp_ten, "all_coefs"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL CT_Size "n_embd" (CAST CT_Size (ARR (V "pm") "n_embd"));
+        CDECL CT_Size "n_alt"  (CAST CT_Size (ARR (V "pm") "n_altup"));
+        CDECL CT_Size "n_tok"  (CAST CT_Size (IDX (ARR (V "all_coefs") "ne") (ZI 1)));
+        CDECL CT_Size "total"  (MUL (V "n_alt") (V "n_tok"));
+        CDECL CT_Size "j0" (DIV (MUL (V "total") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "j1" (DIV (MUL (V "total") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "streams") "data"));
+        CDECL cp_u16 "cf"  (CAST cp_u16 (ARR (V "all_coefs") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "idx" (V "j0") (V "j1")
+          [ CDECL CT_Size "s" (DIV (V "idx") (V "n_tok"));
+            CDECL CT_Size "t" (MOD (V "idx") (V "n_tok"));
+            CDECL cp_u16 "cf_row" (ADD (V "cf") (MUL (ADD (MUL (V "t") (V "n_alt")) (V "s")) (V "n_alt")));
+            DECL p_u16 "out_row" (ADD (V "out") (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+            FOR_INC CT_Size "c" (ZI 0) (V "n_embd")
+              [ DECL CT_U16 "acc" (ZI 0);
+                FOR_INC CT_Size "j" (ZI 0) (V "n_alt")
+                  [ SET (V "acc") (CALL "p16_add" [V "acc"; CALL "p16_mul" [IDX (V "cf_row") (V "j"); IDX (V "src") (ADD (MUL (ADD (MUL (V "j") (V "n_tok")) (V "t")) (V "n_embd")) (V "c"))]]) ];
+                SET (IDX (V "out_row") (V "c")) (CALL "p16_add" [IDX (V "src") (ADD (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")) (V "c")); V "acc"]) ] ]
+      ];
+    FN p_ten "ptlf_graph_altup_router_modalities" [(p_ctx, "ctx"); (P ty_model, "pm"); (P ty_layer, "ly"); (p_ten, "x")]
+      [ SET (FLD (ARR (V "ly") "altup_router_norm_args") "n_cols") (CAST CT_Size (ARR (V "pm") "n_embd"));
+        SET (FLD (ARR (V "ly") "altup_router_norm_args") "eps")    (ARR (V "pm") "eps_p16");
+        SET (FLD (ARR (V "ly") "altup_router_norm_args") "gamma")  (ARR (V "ly") "altup_router_norm");
+        DECL p_ten "r_in" (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "x"; ADR (ARR (V "ly") "altup_router_norm_args")]);
+        SET (V "r_in") (CALL "ptlf_graph_scale_p16" [V "ctx"; V "r_in"; CALL "p16_div" [V "PTLF_ONE16"; CALL "p16_of_pos_int" [CAST CT_I32 (ARR (V "pm") "n_embd")]]]);
+        RET (CALL "ptlf_graph_tanh_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "altup_router_raw"); V "r_in"]])
+      ];
+    FN p_ten "ptlf_graph_altup_predict" [(p_ctx, "ctx"); (P ty_model, "pm"); (P ty_layer, "ly"); (p_ten, "streams"); (CT_I32, "n_tok")]
+      [ DECL p_ten "act" (CALL "ggml_view_2d" [V "ctx"; V "streams"; ARR (V "pm") "n_embd"; V "n_tok"; IDX (ARR (V "streams") "nb") (ZI 1); MUL (MUL (CAST CT_Size (ARR (V "pm") "i_altup_act")) (CAST CT_Size (V "n_tok"))) (IDX (ARR (V "streams") "nb") (ZI 1))]);
+        DECL p_ten "mod" (CALL "ptlf_graph_altup_router_modalities" [V "ctx"; V "pm"; V "ly"; V "act"]);
+        DECL p_ten "coefs" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "altup_predict_coef_raw"); V "mod"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "streams"; V "coefs"; V "ptlf_graph_altup_predict_mix_op"; V "GGML_N_TASKS_MAX"; V "pm"])
+      ];
+    FN CT_Void "ptlf_graph_altup_correct_mix_op"
+      [(p_ten, "dst"); (cp_ten, "preds"); (cp_ten, "activated"); (cp_ten, "all_coefs"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL CT_Size "n_embd" (CAST CT_Size (ARR (V "pm") "n_embd"));
+        CDECL CT_Size "n_alt"  (CAST CT_Size (ARR (V "pm") "n_altup"));
+        CDECL CT_Size "i_act"  (CAST CT_Size (ARR (V "pm") "i_altup_act"));
+        CDECL CT_Size "n_tok"  (CAST CT_Size (IDX (ARR (V "activated") "ne") (ZI 1)));
+        CDECL CT_Size "total"  (MUL (V "n_alt") (V "n_tok"));
+        CDECL CT_Size "j0" (DIV (MUL (V "total") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "j1" (DIV (MUL (V "total") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "pr" (CAST cp_u16 (ARR (V "preds") "data"));
+        CDECL cp_u16 "ac" (CAST cp_u16 (ARR (V "activated") "data"));
+        CDECL cp_u16 "cf" (CAST cp_u16 (ARR (V "all_coefs") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "idx" (V "j0") (V "j1")
+          [ CDECL CT_Size "s" (DIV (V "idx") (V "n_tok"));
+            CDECL CT_Size "t" (MOD (V "idx") (V "n_tok"));
+            CDECL CT_U16 "coef" (IDX (V "cf") (ADD (MUL (V "t") (V "n_alt")) (V "s")));
+            CDECL cp_u16 "pr_act" (ADD (V "pr") (MUL (ADD (MUL (V "i_act") (V "n_tok")) (V "t")) (V "n_embd")));
+            CDECL cp_u16 "pr_s"   (ADD (V "pr") (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+            CDECL cp_u16 "ac_t"   (ADD (V "ac") (MUL (V "t") (V "n_embd")));
+            DECL p_u16 "out_s" (ADD (V "out") (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+            FOR_INC CT_Size "c" (ZI 0) (V "n_embd")
+              [ DECL CT_U16 "innov" (CALL "p16_sub" [IDX (V "ac_t") (V "c"); IDX (V "pr_act") (V "c")]);
+                SET (IDX (V "out_s") (V "c")) (CALL "p16_add" [IDX (V "pr_s") (V "c"); CALL "p16_mul" [V "innov"; V "coef"]]) ] ]
+      ];
+    FN p_ten "ptlf_graph_altup_correct" [(p_ctx, "ctx"); (P ty_model, "pm"); (P ty_layer, "ly"); (p_ten, "preds"); (p_ten, "activated")]
+      [ DECL p_ten "mod" (CALL "ptlf_graph_altup_router_modalities" [V "ctx"; V "pm"; V "ly"; V "activated"]);
+        DECL p_ten "coefs" (CALL "ptlf_graph_add_one_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "altup_correct_coef_raw"); V "mod"]]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "preds"; V "activated"; V "coefs"; V "ptlf_graph_altup_correct_mix_op"; V "GGML_N_TASKS_MAX"; V "pm"])
+      ];
+    FN CT_Void "ptlf_graph_altup_ple_add_op"
+      [(p_ten, "dst"); (cp_ten, "corrected"); (cp_ten, "ple_out"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL CT_Size "n_embd" (CAST CT_Size (ARR (V "pm") "n_embd"));
+        CDECL CT_Size "n_alt"  (CAST CT_Size (ARR (V "pm") "n_altup"));
+        CDECL CT_Size "n_tok"  (CAST CT_Size (IDX (ARR (V "ple_out") "ne") (ZI 1)));
+        CDECL CT_Size "total"  (MUL (V "n_alt") (V "n_tok"));
+        CDECL CT_Size "j0" (DIV (MUL (V "total") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "j1" (DIV (MUL (V "total") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL cp_u16 "src" (CAST cp_u16 (ARR (V "corrected") "data"));
+        CDECL cp_u16 "ple" (CAST cp_u16 (ARR (V "ple_out") "data"));
+        DECL p_u16 "out" (CAST p_u16 (ARR (V "dst") "data"));
+        FOR_INC CT_Size "idx" (V "j0") (V "j1")
+          [ CDECL CT_Size "s" (DIV (V "idx") (V "n_tok"));
+            CDECL CT_Size "t" (MOD (V "idx") (V "n_tok"));
+            CDECL cp_u16 "src_s" (ADD (V "src") (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+            DECL p_u16 "out_s" (ADD (V "out") (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+            IF2 (EQ (V "s") (ZI 0))
+              [ EX (CALL "memcpy" [V "out_s"; V "src_s"; MUL (V "n_embd") (SZ CT_U16)]) ]
+              [ EX (CALL "ptlf_p16_add_vec" [V "out_s"; V "src_s"; ADD (V "ple") (MUL (V "t") (V "n_embd")); V "n_embd"]) ] ]
+      ];
+    FN p_ten "ptlf_graph_altup_ple_add" [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "corrected"); (p_ten, "ple_out")]
+      [ RET (CALL "ggml_map_custom2" [V "ctx"; V "corrected"; V "ple_out"; V "ptlf_graph_altup_ple_add_op"; V "GGML_N_TASKS_MAX"; V "pm"]) ];
+    FN CT_Void "ptlf_graph_altup_unembed_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "streams"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_model) "pm" (CAST (CP ty_model) (V "userdata"));
+        CDECL CT_Size "n_embd" (CAST CT_Size (ARR (V "pm") "n_embd"));
+        CDECL CT_Size "n_alt"  (CAST CT_Size (ARR (V "pm") "n_altup"));
+        CDECL CT_Size "i_act"  (CAST CT_Size (ARR (V "pm") "i_altup_act"));
+        CDECL CT_Size "n_tok"  (CAST CT_Size (IDX (ARR (V "dst") "ne") (ZI 1)));
+        CDECL CT_Size "t0" (DIV (MUL (V "n_tok") (CAST CT_Size (V "ith"))) (CAST CT_Size (V "nth")));
+        CDECL CT_Size "t1" (DIV (MUL (V "n_tok") (CAST CT_Size (ADD (V "ith") (ZI 1)))) (CAST CT_Size (V "nth")));
+        CDECL CT_U16 "inv_n" (CALL "p16_div" [V "PTLF_ONE16"; CALL "p16_of_pos_int" [CAST CT_I32 (V "n_alt")]]);
+        DECL p_u16 "sq"  (CAST p_u16 (CALL "malloc" [MUL (V "n_embd") (SZ CT_U16)]));
+        DECL p_u16 "tmp" (CAST p_u16 (CALL "malloc" [MUL (V "n_embd") (SZ CT_U16)]));
+        DECL p_u16 "acc" (CAST p_u16 (CALL "malloc" [MUL (V "n_embd") (SZ CT_U16)]));
+        FOR_INC CT_Size "t" (V "t0") (V "t1")
+          [ CDECL cp_u16 "act" (ADD (CAST cp_u16 (ARR (V "streams") "data")) (MUL (ADD (MUL (V "i_act") (V "n_tok")) (V "t")) (V "n_embd")));
+            EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "act"; V "act"; V "n_embd"]);
+            DECL CT_U16 "target_mag" (CALL "p16_sqrt" [CALL "p16_sum_n" [V "sq"; V "n_embd"]]);
+            CDECL cp_u16 "s0" (ADD (CAST cp_u16 (ARR (V "streams") "data")) (MUL (V "t") (V "n_embd")));
+            EX (CALL "memcpy" [V "acc"; V "s0"; MUL (V "n_embd") (SZ CT_U16)]);
+            FOR_INC CT_Size "s" (ZI 1) (V "n_alt")
+              [ CDECL cp_u16 "st" (ADD (CAST cp_u16 (ARR (V "streams") "data")) (MUL (ADD (MUL (V "s") (V "n_tok")) (V "t")) (V "n_embd")));
+                CDECL cp_u16 "W"  (ADD (FLD (ARR (V "pm") "altup_unembd_proj_raw") "data") (MUL (MUL (SUB (V "s") (ZI 1)) (V "n_embd")) (V "n_embd")));
+                FOR_INC CT_Size "r" (ZI 0) (V "n_embd") [SET (IDX (V "tmp") (V "r")) (CALL "ptlf_p16_dot_vec" [ADD (V "W") (MUL (V "r") (V "n_embd")); V "st"; V "n_embd"])];
+                EX (CALL "ptlf_p16_mul_vec" [V "sq"; V "tmp"; V "tmp"; V "n_embd"]);
+                DECL CT_U16 "new_mag" (CALL "p16_sqrt" [CALL "p16_sum_n" [V "sq"; V "n_embd"]]);
+                DECL CT_U16 "sc" (TERN (NE (CALL "p16_code_r" [V "new_mag"]) (ZI 0)) (CALL "p16_div" [V "target_mag"; V "new_mag"]) (V "PTLF_ONE16"));
+                FOR_INC CT_Size "c" (ZI 0) (V "n_embd") [SET (IDX (V "acc") (V "c")) (CALL "p16_add" [IDX (V "acc") (V "c"); CALL "p16_mul" [IDX (V "tmp") (V "c"); V "sc"]])] ];
+            DECL p_u16 "out_t" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "t") (V "n_embd")));
+            FOR_INC CT_Size "c" (ZI 0) (V "n_embd") [SET (IDX (V "out_t") (V "c")) (CALL "p16_mul" [IDX (V "acc") (V "c"); V "inv_n"])] ];
+        EX (CALL "free" [V "acc"]);
+        EX (CALL "free" [V "tmp"]);
+        EX (CALL "free" [V "sq"])
+      ];
+    FN p_ten "ptlf_graph_altup_unembed" [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "streams"); (CT_I32, "n_tok")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; ARR (V "pm") "n_embd"; V "n_tok"]);
+        RET (CALL "ggml_map_custom2" [V "ctx"; V "shape"; V "streams"; V "ptlf_graph_altup_unembed_op"; V "GGML_N_TASKS_MAX"; V "pm"]) ];
+    FN p_ten "ptlf_graph_laurel" [(p_ctx, "ctx"); (P ty_model, "pm"); (P ty_layer, "ly"); (p_ten, "x_norm")]
+      [ DECL p_ten "h" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "laurel_l_raw"); V "x_norm"]);
+        SET (V "h") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "laurel_r_raw"); V "h"]);
+        IF1 (ARR (V "ly") "laurel_post_norm")
+          [ SET (FLD (ARR (V "ly") "laurel_post_norm_args") "n_cols") (CAST CT_Size (ARR (V "pm") "n_embd"));
+            SET (FLD (ARR (V "ly") "laurel_post_norm_args") "eps")    (ARR (V "pm") "eps_p16");
+            SET (FLD (ARR (V "ly") "laurel_post_norm_args") "gamma")  (ARR (V "ly") "laurel_post_norm");
+            SET (V "h") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "h"; ADR (ARR (V "ly") "laurel_post_norm_args")]) ];
+        RET (CALL "ptlf_graph_add" [V "ctx"; V "h"; V "x_norm"])
+      ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 13. Top-Level LLaMA/Qwen2/Qwen3/Gemma3n/Gemma4/MoE Graph Builders     *)
+(* --------------------------------------------------------------------- *)
+
+Local Definition set_rmsnorm (args_e n_cols_e eps_e : cexpr) (gamma_o : option cexpr) : list cstmt :=
+  [ SET (FLD args_e "n_cols") (CAST CT_Size n_cols_e);
+    SET (FLD args_e "eps") eps_e ]
+  ++ match gamma_o with
+     | Some g => [ SET (FLD args_e "gamma") g ]
+     | None => []
+     end.
+
+Definition ptlf_graph_builders_ast : list cdecl :=
+  [ CD_Comment "Full LLaMA/Qwen2/Qwen3/Gemma3n/Gemma4/MoE ggml_cgraph builder using Coq-emitted PTLF ops";
+    FN p_ten "ptlf_llama_build_graph"
+      [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (p_ten, "t_pos"); (CT_I64, "n_tokens"); (CT_I64, "n_outputs")]
+      [ CDECL CT_Int "has_altup" (LAND (GT (ARR (V "pm") "n_altup") (ZI 1)) (NE (FLD (ARR (V "pm") "altup_proj_raw") "data") (V "NULL")));
+        CDECL CT_Int "has_ple"   (LAND (NE (ARR (V "pm") "per_layer_tok_embd") (V "NULL")) (GT (ARR (V "pm") "n_embd_per_layer") (ZI 0)));
+        DECL CT_Int "need_p16" (V "has_ple");
+        FOR_INC CT_Int "l" (ZI 0) (ARR (V "pm") "n_layer")
+          [ IF1 (LOR (FLD (FLD (IDX (ARR (V "pm") "layers") (V "l")) "laurel_l_raw") "data") (FLD (IDX (ARR (V "pm") "layers") (V "l")) "out_scale"))
+              [ SET (V "need_p16") (ZI 1) ] ];
+        DECL p_ten "x0_p16" (TERN (LOR (V "has_altup") (V "need_p16")) (CALL "ptlf_graph_embed_p16" [V "ctx"; V "pm"; V "t_tokens"; V "n_tokens"]) (V "NULL"));
+        DECL p_ten "inp_per_layer" (TERN (V "has_ple") (CALL "ptlf_graph_ple_precompute" [V "ctx"; V "pm"; V "x0_p16"; V "t_tokens"]) (V "NULL"));
+        DECL p_ten "streams" (TERN (V "has_altup") (CALL "ptlf_graph_altup_expand" [V "ctx"; V "pm"; V "x0_p16"]) (V "NULL"));
+        DECL p_ten "x_p16"   (TERN (LAND (NOT (V "has_altup")) (V "need_p16")) (V "x0_p16") (V "NULL"));
+        DECL p_ten "x_m7"    (TERN (V "has_altup") (V "NULL") (CALL "ptlf_graph_embed_m7" [V "ctx"; V "pm"; V "t_tokens"; V "n_tokens"]));
+        DECL (P p_ten) "kv_syncs" (CAST (P p_ten) (CALL "calloc" [CAST CT_Size (TERN (GT (ARR (V "pm") "n_layer") (ZI 0)) (ARR (V "pm") "n_layer") (ZI 1)); SZ p_ten]));
+        SET (FLD (ARR (V "pm") "rope_args") "head_dim")  (ARR (V "pm") "head_dim");
+        SET (FLD (ARR (V "pm") "rope_args") "n_rot")     (ARR (V "pm") "n_rot");
+        SET (FLD (ARR (V "pm") "rope_args") "rope_type") (ARR (V "pm") "rope_type");
+        SET (FLD (ARR (V "pm") "rope_args") "rope_step") (ARR (V "pm") "rope_step");
+        SET (FLD (ARR (V "pm") "rope_args") "sin_qtr")   (ARR (V "pm") "sin_qtr");
+        FOR_INC CT_Int "l" (ZI 0) (ARR (V "pm") "n_layer")
+          ([ DECL (P ty_layer) "ly" (ADR (IDX (ARR (V "pm") "layers") (V "l")));
+             SET (ARR (V "ly") "t_pos_cur") (V "t_pos");
+             DECL p_ten "preds" (V "NULL");
+             DECL p_ten "act_pred" (V "NULL");
+             IF1 (V "has_altup")
+               [ SET (V "preds") (CALL "ptlf_graph_altup_predict" [V "ctx"; V "pm"; V "ly"; V "streams"; CAST CT_I32 (V "n_tokens")]);
+                 SET (V "act_pred") (CALL "ggml_view_2d" [V "ctx"; V "preds"; ARR (V "pm") "n_embd"; V "n_tokens"; IDX (ARR (V "preds") "nb") (ZI 1); MUL (MUL (CAST CT_Size (ARR (V "pm") "i_altup_act")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "preds") "nb") (ZI 1))]);
+                 SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; V "act_pred"]) ] ]
+           ++ set_rmsnorm (ARR (V "ly") "attn_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") None
+           ++ [ DECL p_ten "s_attn" (CALL "ptlf_graph_rms_scale_m7" [V "ctx"; V "x_m7"; ADR (ARR (V "ly") "attn_norm_args")]);
+                DECL p_ten "laurel_out" (V "NULL");
+                IF1 (LAND (FLD (ARR (V "ly") "laurel_l_raw") "data") (FLD (ARR (V "ly") "laurel_r_raw") "data"))
+                  [ SET (FLD (ARR (V "ly") "attn_norm_args") "gamma") (ARR (V "ly") "attn_norm");
+                    DECL p_ten "ln_in" (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; TERN (V "has_altup") (V "act_pred") (V "x_p16"); ADR (ARR (V "ly") "attn_norm_args")]);
+                    SET (V "laurel_out") (CALL "ptlf_graph_laurel" [V "ctx"; V "pm"; V "ly"; V "ln_in"]) ];
+                DECL p_ten "attn_out" (V "NULL");
+                IF2 (ARR (V "ly") "is_recr")
+                  [ DECL p_ten "qkv_in" (V "NULL");
+                    DECL p_ten "z_dn"   (V "NULL");
+                    IF2 (GT (FLD (ARR (V "ly") "wqkv_z") "n_rows") (ZI 0))
+                      [ SET (V "qkv_in") (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "wqkv_z"); V "x_m7"; V "s_attn"]);
+                        DECL p_ten "z_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ARR (V "ly") "dn_head_v_dim")) (CAST CT_I64 (ARR (V "ly") "dn_n_v_heads")); IDX (ARR (V "qkv_in") "ne") (ZI 1)]);
+                        SET (V "z_dn") (CALL "ggml_map_custom2" [V "ctx"; V "z_shape"; V "qkv_in"; V "ptlf_graph_dn_extract_z_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ]
+                      [ SET (V "qkv_in") (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "wqkv");      V "x_m7"; V "s_attn"]);
+                        SET (V "z_dn")   (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "wqkv_gate"); V "x_m7"; V "s_attn"]) ];
+                    DECL p_ten "ba_dn" (V "NULL");
+                    IF2 (GT (FLD (ARR (V "ly") "ssm_ba") "n_rows") (ZI 0))
+                      [ SET (V "ba_dn") (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "ssm_ba"); V "x_m7"; V "s_attn"]) ]
+                      [ DECL p_ten "beta_dn"  (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "ssm_beta");  V "x_m7"; V "s_attn"]);
+                        DECL p_ten "alpha_dn" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "ssm_alpha"); V "x_m7"; V "s_attn"]);
+                        DECL p_ten "ba_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ZI 2)) (ARR (V "ly") "dn_n_v_heads"); IDX (ARR (V "beta_dn") "ne") (ZI 1)]);
+                        SET (V "ba_dn") (CALL "ggml_map_custom3" [V "ctx"; V "ba_shape"; V "beta_dn"; V "alpha_dn"; V "ptlf_graph_dn_concat_ba_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+                    DECL p_ten "dn_ctx" (CALL "ptlf_graph_deltanet" [V "ctx"; V "ly"; V "qkv_in"; V "z_dn"; V "ba_dn"; V "t_pos"]);
+                    DECL p_ten "dn_m7"  (CALL "ptlf_graph_pack_m7" [V "ctx"; V "dn_ctx"]);
+                    SET (V "attn_out")  (CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "ssm_out"); V "dn_m7"]) ]
+                  [ DECL p_ten "q" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "wq"); V "x_m7"; V "s_attn"]; ARR (V "ly") "bq"]);
+                    DECL p_ten "q_gate" (V "NULL");
+                    IF1 (ARR (V "ly") "has_q_gate")
+                      [ DECL p_ten "q_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ARR (V "ly") "n_head")) (CAST CT_I64 (ARR (V "ly") "head_dim")); IDX (ARR (V "q") "ne") (ZI 1)]);
+                        DECL p_ten "g_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ARR (V "ly") "n_head")) (CAST CT_I64 (ARR (V "ly") "head_dim")); IDX (ARR (V "q") "ne") (ZI 1)]);
+                        SET (V "q_gate") (CALL "ggml_map_custom2" [V "ctx"; V "g_shape"; V "q"; V "ptlf_graph_qgate_extract_g_op"; V "GGML_N_TASKS_MAX"; V "ly"]);
+                        SET (V "q")      (CALL "ggml_map_custom2" [V "ctx"; V "q_shape"; V "q"; V "ptlf_graph_qgate_extract_q_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ];
+                    IF1 (ARR (V "ly") "attn_q_norm")
+                      (set_rmsnorm (ARR (V "ly") "q_norm_args") (ARR (V "ly") "head_dim") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_q_norm"))
+                       ++ [ SET (V "q") (CALL "ptlf_graph_rmsnorm_head_p16" [V "ctx"; V "q"; ADR (ARR (V "ly") "q_norm_args")]) ]);
+                    SET (V "q") (CALL "ptlf_graph_rope_pos" [V "ctx"; V "q"; V "t_pos"; ADR (ARR (V "pm") "rope_args")]);
+                    DECL p_ten "attn_ctx" (V "NULL");
+                    IF2 (LAND (GE (ARR (V "ly") "kv_src_layer") (ZI 0)) (LT (ARR (V "ly") "kv_src_layer") (V "l")))
+                      [ SET (V "attn_ctx") (CALL "ptlf_graph_radix_attn_shared" [V "ctx"; V "ly"; V "q"; IDX (V "kv_syncs") (ARR (V "ly") "kv_src_layer")]) ]
+                      [ DECL p_ten "k" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "wk"); V "x_m7"; V "s_attn"]; ARR (V "ly") "bk"]);
+                        DECL p_ten "v" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "wv"); V "x_m7"; V "s_attn"]; ARR (V "ly") "bv"]);
+                        IF1 (ARR (V "ly") "attn_k_norm")
+                          (set_rmsnorm (ARR (V "ly") "k_norm_args") (ARR (V "ly") "head_dim") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_k_norm"))
+                           ++ [ SET (V "k") (CALL "ptlf_graph_rmsnorm_head_p16" [V "ctx"; V "k"; ADR (ARR (V "ly") "k_norm_args")]) ]);
+                        SET (V "k") (CALL "ptlf_graph_rope_pos" [V "ctx"; V "k"; V "t_pos"; ADR (ARR (V "pm") "rope_args")]);
+                        SET (V "attn_ctx") (CALL "ptlf_graph_radix_attn_with_sync" [V "ctx"; V "ly"; V "q"; V "k"; V "v"; V "t_tokens"; ADR (IDX (V "kv_syncs") (V "l"))]) ];
+                    DECL p_ten "ctx_m7"
+                      (TERN (V "q_gate")
+                            (CALL "ptlf_graph_pack_m7" [V "ctx"; CALL "ptlf_graph_unrot_mul_sigmoid" [V "ctx"; V "attn_ctx"; V "q_gate"]])
+                            (CALL "ptlf_graph_of_rot_m7" [V "ctx"; V "attn_ctx"]));
+                    SET (V "attn_out") (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "wo"); V "ctx_m7"]; ARR (V "ly") "bo"]) ];
+                IF1 (ARR (V "ly") "attn_post_norm")
+                  (set_rmsnorm (ARR (V "ly") "attn_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_post_norm"))
+                   ++ [ SET (V "attn_out") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "attn_out"; ADR (ARR (V "ly") "attn_post_norm_args")]) ]);
+                DECL p_ten "attn_laurel" (V "NULL");
+                IF2 (V "laurel_out")
+                  [ DECL p_ten "cur_p16" (CALL "ptlf_graph_add" [V "ctx"; TERN (V "has_altup") (V "act_pred") (V "x_p16"); V "attn_out"]);
+                    SET (V "attn_laurel") (CALL "ptlf_graph_add_scale_inv_sqrt2" [V "ctx"; V "cur_p16"; V "laurel_out"]);
+                    SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; V "attn_laurel"]);
+                    IF1 (LAND (NOT (V "has_altup")) (V "x_p16")) [SET (V "x_p16") (V "attn_laurel")] ]
+                  [ IF2 (V "has_altup")
+                      [ SET (V "attn_laurel") (CALL "ptlf_graph_add" [V "ctx"; V "act_pred"; V "attn_out"]);
+                        SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; V "attn_laurel"]) ]
+                      [ SET (V "x_m7") (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "attn_out"]);
+                        IF1 (V "x_p16") [SET (V "x_p16") (CALL "ptlf_graph_add" [V "ctx"; V "x_p16"; V "attn_out"])] ] ] ]
+           ++ set_rmsnorm (ARR (V "ly") "ffn_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") None
+           ++ [ DECL p_ten "s_ffn" (CALL "ptlf_graph_rms_scale_m7" [V "ctx"; V "x_m7"; ADR (ARR (V "ly") "ffn_norm_args")]);
+                DECL p_ten "ff_out" (V "NULL");
+                IF2 (GT (ARR (V "ly") "n_expert") (ZI 0))
+                  [ SET (FLD (ARR (V "ly") "moe_route_args") "n_expert_used") (ARR (V "ly") "n_expert_used");
+                    SET (FLD (ARR (V "ly") "moe_route_args") "norm_weights")  (ARR (V "ly") "moe_norm_weights");
+                    DECL p_ten "s_router"
+                      (TERN (ARR (V "ly") "ffn_gate_inp_s")
+                            (CALL "ptlf_graph_scale_p16" [V "ctx"; V "s_ffn"; CALL "p16_rsqrt" [CALL "p16_of_pos_int" [CAST CT_I32 (ARR (V "pm") "n_embd")]]])
+                            (V "s_ffn"));
+                    DECL p_ten "r_logits" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "ffn_gate_inp"); V "x_m7"; V "s_router"]; ARR (V "ly") "ffn_gate_inp_b"]);
+                    DECL p_ten "r_weights" (V "NULL");
+                    DECL p_ten "r_ids" (CALL "ptlf_graph_moe_route_p16" [V "ctx"; V "r_logits"; ADR (ARR (V "ly") "moe_route_args"); ADR (V "r_weights")]);
+                    DECL p_ten "gate" (CALL "ptlf_graph_moe_bias_add" [V "ctx"; CALL "ptlf_graph_moe_scale_tok" [V "ctx"; CALL "ptlf_graph_moe_mmid_m32" [V "ctx"; ADR (ARR (V "ly") "w_gate_exps"); V "x_m7"; V "r_ids"]; V "s_ffn"]; V "r_ids"; ARR (V "ly") "w_gate_exps_b"]);
+                    DECL p_ten "up"   (CALL "ptlf_graph_moe_bias_add" [V "ctx"; CALL "ptlf_graph_moe_scale_tok" [V "ctx"; CALL "ptlf_graph_moe_mmid_m32" [V "ctx"; ADR (ARR (V "ly") "w_up_exps");   V "x_m7"; V "r_ids"]; V "s_ffn"]; V "r_ids"; ARR (V "ly") "w_up_exps_b"]);
+                    DECL p_ten "ff_h"
+                      (TERN (ARR (V "ly") "swiglu_limit")
+                            (CALL "ptlf_graph_swiglu_clamped" [V "ctx"; V "gate"; V "up"; V "ly"])
+                            (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "gate"; V "up"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "gate"; V "up"])));
+                    DECL p_ten "ff_m7" (CALL "ptlf_graph_pack_m7" [V "ctx"; V "ff_h"]);
+                    DECL p_ten "down"  (CALL "ptlf_graph_moe_bias_add" [V "ctx"; CALL "ptlf_graph_moe_mmid_m32" [V "ctx"; ADR (ARR (V "ly") "w_down_exps"); V "ff_m7"; V "r_ids"]; V "r_ids"; ARR (V "ly") "w_down_exps_b"]);
+                    SET (V "ff_out") (CALL "ptlf_graph_moe_combine_p16" [V "ctx"; V "down"; V "r_weights"]);
+                    IF1 (ARR (V "ly") "ffn_post_norm_2")
+                      (set_rmsnorm (ARR (V "ly") "ffn_post_norm_2_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_post_norm_2"))
+                       ++ [ SET (V "ff_out") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "ff_out"; ADR (ARR (V "ly") "ffn_post_norm_2_args")]) ]);
+                    IF2 (GT (FLD (ARR (V "ly") "w_gate") "n_rows") (ZI 0))
+                      [ DECL p_ten "dg" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_gate"); V "x_m7"; V "s_ffn"]);
+                        DECL p_ten "du" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_up");   V "x_m7"; V "s_ffn"]);
+                        DECL p_ten "dh" (CALL "ptlf_graph_pack_m7" [V "ctx"; TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "dg"; V "du"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "dg"; V "du"])]);
+                        DECL p_ten "dm" (CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down"); V "dh"]);
+                        IF1 (ARR (V "ly") "ffn_post_norm_1")
+                          (set_rmsnorm (ARR (V "ly") "ffn_post_norm_1_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_post_norm_1"))
+                           ++ [ SET (V "dm") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "dm"; ADR (ARR (V "ly") "ffn_post_norm_1_args")]) ]);
+                        SET (V "ff_out") (CALL "ptlf_graph_add" [V "ctx"; V "ff_out"; V "dm"]) ]
+                      [ IF1 (GT (FLD (ARR (V "ly") "w_gate_shexp") "n_rows") (ZI 0))
+                          [ DECL p_ten "sg" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_gate_shexp"); V "x_m7"; V "s_ffn"]);
+                            DECL p_ten "su" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_up_shexp");   V "x_m7"; V "s_ffn"]);
+                            DECL p_ten "sh" (CALL "ptlf_graph_pack_m7" [V "ctx"; TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "sg"; V "su"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "sg"; V "su"])]);
+                            SET (V "ff_out") (CALL "ptlf_graph_add" [V "ctx"; V "ff_out"; CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down_shexp"); V "sh"]]) ] ] ]
+                  [ DECL p_ten "gate" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_gate"); V "x_m7"; V "s_ffn"]);
+                    DECL p_ten "up"   (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_up");   V "x_m7"; V "s_ffn"]);
+                    DECL p_ten "ff_h" (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "gate"; V "up"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "gate"; V "up"]));
+                    DECL p_ten "ff_m7" (CALL "ptlf_graph_pack_m7" [V "ctx"; V "ff_h"]);
+                    SET (V "ff_out") (CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down"); V "ff_m7"]) ];
+                IF1 (ARR (V "ly") "ffn_post_norm")
+                  (set_rmsnorm (ARR (V "ly") "ffn_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_post_norm"))
+                   ++ [ SET (V "ff_out") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "ff_out"; ADR (ARR (V "ly") "ffn_post_norm_args")]) ]);
+                IF2 (V "has_altup")
+                  [ DECL p_ten "act_ffn"   (CALL "ptlf_graph_add" [V "ctx"; V "attn_laurel"; V "ff_out"]);
+                    DECL p_ten "corrected" (CALL "ptlf_graph_altup_correct" [V "ctx"; V "pm"; V "ly"; V "preds"; V "act_ffn"]);
+                    IF1 (LAND (V "has_ple") (LAND (FLD (ARR (V "ly") "per_layer_inp_gate_raw") "data") (FLD (ARR (V "ly") "per_layer_proj_raw") "data")))
+                      [ DECL p_ten "fp" (CALL "ggml_view_2d" [V "ctx"; V "corrected"; ARR (V "pm") "n_embd"; V "n_tokens"; IDX (ARR (V "corrected") "nb") (ZI 1); MUL (MUL (CAST CT_Size (ARR (V "pm") "i_altup_act")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "corrected") "nb") (ZI 1))]);
+                        SET (V "fp") (CALL "ptlf_graph_mul_row_p16" [V "ctx"; V "fp"; ARR (V "ly") "altup_correct_scale"]);
+                        SET (V "fp") (CALL "ptlf_graph_gelu_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_inp_gate_raw"); V "fp"]]);
+                        DECL p_ten "ple_l" (CALL "ggml_view_2d" [V "ctx"; V "inp_per_layer"; ARR (V "pm") "n_embd_per_layer"; V "n_tokens"; IDX (ARR (V "inp_per_layer") "nb") (ZI 1); MUL (MUL (CAST CT_Size (V "l")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "inp_per_layer") "nb") (ZI 1))]);
+                        SET (V "fp") (CALL "ptlf_graph_mul" [V "ctx"; V "fp"; V "ple_l"]);
+                        SET (V "fp") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_proj_raw"); V "fp"]);
+                        IF1 (ARR (V "ly") "per_layer_post_norm")
+                          (set_rmsnorm (ARR (V "ly") "per_layer_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "per_layer_post_norm"))
+                           ++ [ SET (V "fp") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "fp"; ADR (ARR (V "ly") "per_layer_post_norm_args")]) ]);
+                        SET (V "corrected") (CALL "ptlf_graph_altup_ple_add" [V "ctx"; V "pm"; V "corrected"; V "fp"]) ];
+                    SET (V "streams") (V "corrected") ]
+                  [ SET (V "x_m7") (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "ff_out"]);
+                    IF1 (V "x_p16") [SET (V "x_p16") (CALL "ptlf_graph_add" [V "ctx"; V "x_p16"; V "ff_out"])];
+                    IF1 (LAND (V "has_ple") (LAND (FLD (ARR (V "ly") "per_layer_inp_gate_raw") "data") (FLD (ARR (V "ly") "per_layer_proj_raw") "data")))
+                      [ DECL p_ten "pe" (CALL "ptlf_graph_gelu_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_inp_gate_raw"); V "x_p16"]]);
+                        DECL p_ten "ple_l" (CALL "ggml_view_2d" [V "ctx"; V "inp_per_layer"; ARR (V "pm") "n_embd_per_layer"; V "n_tokens"; IDX (ARR (V "inp_per_layer") "nb") (ZI 1); MUL (MUL (CAST CT_Size (V "l")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "inp_per_layer") "nb") (ZI 1))]);
+                        SET (V "pe") (CALL "ptlf_graph_mul" [V "ctx"; V "pe"; V "ple_l"]);
+                        SET (V "pe") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_proj_raw"); V "pe"]);
+                        IF1 (ARR (V "ly") "per_layer_post_norm")
+                          (set_rmsnorm (ARR (V "ly") "per_layer_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "per_layer_post_norm"))
+                           ++ [ SET (V "pe") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "pe"; ADR (ARR (V "ly") "per_layer_post_norm_args")]) ]);
+                        SET (V "x_p16") (CALL "ptlf_graph_add" [V "ctx"; V "x_p16"; V "pe"]);
+                        SET (V "x_m7") (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "pe"]) ];
+                    IF1 (LAND (ARR (V "ly") "out_scale") (V "x_p16"))
+                      [ SET (V "x_p16") (CALL "ptlf_graph_scale_p16" [V "ctx"; V "x_p16"; IDX (ARR (V "ly") "out_scale") (ZI 0)]);
+                        SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; V "x_p16"]) ] ] ]);
+        EX (CALL "free" [V "kv_syncs"]);
+        IF1 (V "has_altup")
+          [ SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; CALL "ptlf_graph_altup_unembed" [V "ctx"; V "pm"; V "streams"; CAST CT_I32 (V "n_tokens")]]) ];
+        DECL p_ten "x_out_m7" (V "x_m7");
+        IF1 (LT (V "n_outputs") (V "n_tokens"))
+          [ SET (V "x_out_m7") (CALL "ggml_view_2d" [V "ctx"; V "x_m7"; IDX (ARR (V "x_m7") "ne") (ZI 0); V "n_outputs"; IDX (ARR (V "x_m7") "nb") (ZI 1); MUL (CAST CT_Size (SUB (V "n_tokens") (V "n_outputs"))) (IDX (ARR (V "x_m7") "nb") (ZI 1))]) ];
+        SET (FLD (ARR (V "pm") "out_norm_args") "n_cols") (CAST CT_Size (ARR (V "pm") "n_embd"));
+        SET (FLD (ARR (V "pm") "out_norm_args") "eps")    (ARR (V "pm") "eps_p16");
+        DECL p_ten "s_out"      (CALL "ptlf_graph_rms_scale_m7" [V "ctx"; V "x_out_m7"; ADR (ARR (V "pm") "out_norm_args")]);
+        DECL p_ten "logits_p16" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "pm") "output_w"); V "x_out_m7"; V "s_out"]);
+        IF1 (NE (ARR (V "pm") "final_softcap_p16") (ZI 0))
+          [ SET (V "logits_p16") (CALL "ptlf_graph_softcap" [V "ctx"; V "logits_p16"; ADR (ARR (V "pm") "final_softcap_p16")]) ];
+        RET (CALL "ptlf_graph_decode_f32" [V "ctx"; V "logits_p16"])
+      ];
+    FN p_ten "ptlf_llama_build_native_graph"
+      [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (p_ten, "t_pos"); (CT_I64, "n_tokens"); (CT_I64, "n_outputs")]
+      [ CDECL CT_Int "has_altup" (LAND (GT (ARR (V "pm") "n_altup") (ZI 1)) (NE (FLD (ARR (V "pm") "altup_proj_raw") "data") (V "NULL")));
+        CDECL CT_Int "has_ple"   (LAND (NE (ARR (V "pm") "per_layer_tok_embd") (V "NULL")) (GT (ARR (V "pm") "n_embd_per_layer") (ZI 0)));
+        DECL p_ten "x" (CALL "ptlf_graph_embed_p16" [V "ctx"; V "pm"; V "t_tokens"; V "n_tokens"]);
+        DECL p_ten "inp_per_layer" (TERN (V "has_ple") (CALL "ptlf_graph_ple_precompute" [V "ctx"; V "pm"; V "x"; V "t_tokens"]) (V "NULL"));
+        DECL p_ten "streams" (TERN (V "has_altup") (CALL "ptlf_graph_altup_expand" [V "ctx"; V "pm"; V "x"]) (V "NULL"));
+        DECL (P p_ten) "kv_syncs" (CAST (P p_ten) (CALL "calloc" [CAST CT_Size (TERN (GT (ARR (V "pm") "n_layer") (ZI 0)) (ARR (V "pm") "n_layer") (ZI 1)); SZ p_ten]));
+        SET (FLD (ARR (V "pm") "rope_args") "head_dim")  (ARR (V "pm") "head_dim");
+        SET (FLD (ARR (V "pm") "rope_args") "n_rot")     (ARR (V "pm") "n_rot");
+        SET (FLD (ARR (V "pm") "rope_args") "rope_type") (ARR (V "pm") "rope_type");
+        SET (FLD (ARR (V "pm") "rope_args") "rope_step") (ARR (V "pm") "rope_step");
+        SET (FLD (ARR (V "pm") "rope_args") "sin_qtr")   (ARR (V "pm") "sin_qtr");
+        FOR_INC CT_Int "l" (ZI 0) (ARR (V "pm") "n_layer")
+          ([ DECL (P ty_layer) "ly" (ADR (IDX (ARR (V "pm") "layers") (V "l")));
+             SET (ARR (V "ly") "t_pos_cur") (V "t_pos");
+             DECL p_ten "preds" (V "NULL");
+             IF1 (V "has_altup")
+               [ SET (V "preds") (CALL "ptlf_graph_altup_predict" [V "ctx"; V "pm"; V "ly"; V "streams"; CAST CT_I32 (V "n_tokens")]);
+                 SET (V "x") (CALL "ggml_view_2d" [V "ctx"; V "preds"; ARR (V "pm") "n_embd"; V "n_tokens"; IDX (ARR (V "preds") "nb") (ZI 1); MUL (MUL (CAST CT_Size (ARR (V "pm") "i_altup_act")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "preds") "nb") (ZI 1))]) ] ]
+           ++ set_rmsnorm (ARR (V "ly") "attn_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_norm"))
+           ++ [ DECL p_ten "x_norm" (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "x"; ADR (ARR (V "ly") "attn_norm_args")]);
+                DECL p_ten "laurel_out" (TERN (LAND (FLD (ARR (V "ly") "laurel_l_raw") "data") (FLD (ARR (V "ly") "laurel_r_raw") "data")) (CALL "ptlf_graph_laurel" [V "ctx"; V "pm"; V "ly"; V "x_norm"]) (V "NULL"));
+                DECL p_ten "attn_out" (V "NULL");
+                IF2 (ARR (V "ly") "is_recr")
+                  [ DECL p_ten "qkv_in" (V "NULL");
+                    DECL p_ten "z_dn"   (V "NULL");
+                    IF2 (FLD (ARR (V "ly") "wqkv_z_raw") "data")
+                      [ SET (V "qkv_in") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wqkv_z_raw"); V "x_norm"]);
+                        DECL p_ten "z_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ARR (V "ly") "dn_head_v_dim")) (CAST CT_I64 (ARR (V "ly") "dn_n_v_heads")); IDX (ARR (V "qkv_in") "ne") (ZI 1)]);
+                        SET (V "z_dn") (CALL "ggml_map_custom2" [V "ctx"; V "z_shape"; V "qkv_in"; V "ptlf_graph_dn_extract_z_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ]
+                      [ SET (V "qkv_in") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wqkv_raw");      V "x_norm"]);
+                        SET (V "z_dn")   (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wqkv_gate_raw"); V "x_norm"]) ];
+                    DECL p_ten "ba_dn" (V "NULL");
+                    IF2 (FLD (ARR (V "ly") "ssm_ba_raw") "data")
+                      [ SET (V "ba_dn") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "ssm_ba_raw"); V "x_norm"]) ]
+                      [ DECL p_ten "beta_dn"  (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "ssm_beta_raw");  V "x_norm"]);
+                        DECL p_ten "alpha_dn" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "ssm_alpha_raw"); V "x_norm"]);
+                        DECL p_ten "ba_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ZI 2)) (ARR (V "ly") "dn_n_v_heads"); IDX (ARR (V "beta_dn") "ne") (ZI 1)]);
+                        SET (V "ba_dn") (CALL "ggml_map_custom3" [V "ctx"; V "ba_shape"; V "beta_dn"; V "alpha_dn"; V "ptlf_graph_dn_concat_ba_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+                    DECL p_ten "dn_ctx" (CALL "ptlf_graph_deltanet" [V "ctx"; V "ly"; V "qkv_in"; V "z_dn"; V "ba_dn"; V "t_pos"]);
+                    SET (V "attn_out") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "ssm_out_raw"); V "dn_ctx"]) ]
+                  [ DECL p_ten "q" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wq_raw"); V "x_norm"]; ARR (V "ly") "bq"]);
+                    DECL p_ten "q_gate" (V "NULL");
+                    IF1 (ARR (V "ly") "has_q_gate")
+                      [ DECL p_ten "q_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ARR (V "ly") "n_head")) (CAST CT_I64 (ARR (V "ly") "head_dim")); IDX (ARR (V "q") "ne") (ZI 1)]);
+                        DECL p_ten "g_shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; MUL (CAST CT_I64 (ARR (V "ly") "n_head")) (CAST CT_I64 (ARR (V "ly") "head_dim")); IDX (ARR (V "q") "ne") (ZI 1)]);
+                        SET (V "q_gate") (CALL "ggml_map_custom2" [V "ctx"; V "g_shape"; V "q"; V "ptlf_graph_qgate_extract_g_op"; V "GGML_N_TASKS_MAX"; V "ly"]);
+                        SET (V "q")      (CALL "ggml_map_custom2" [V "ctx"; V "q_shape"; V "q"; V "ptlf_graph_qgate_extract_q_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ];
+                    IF1 (ARR (V "ly") "attn_q_norm")
+                      (set_rmsnorm (ARR (V "ly") "q_norm_args") (ARR (V "ly") "head_dim") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_q_norm"))
+                       ++ [ SET (V "q") (CALL "ptlf_graph_rmsnorm_head_p16" [V "ctx"; V "q"; ADR (ARR (V "ly") "q_norm_args")]) ]);
+                    SET (V "q") (CALL "ptlf_graph_rope_pos" [V "ctx"; V "q"; V "t_pos"; ADR (ARR (V "pm") "rope_args")]);
+                    DECL p_ten "attn_ctx" (V "NULL");
+                    IF2 (LAND (GE (ARR (V "ly") "kv_src_layer") (ZI 0)) (LT (ARR (V "ly") "kv_src_layer") (V "l")))
+                      [ SET (V "attn_ctx") (CALL "ptlf_graph_native_radix_attn_shared" [V "ctx"; V "ly"; V "q"; IDX (V "kv_syncs") (ARR (V "ly") "kv_src_layer")]) ]
+                      [ DECL p_ten "k" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wk_raw"); V "x_norm"]; ARR (V "ly") "bk"]);
+                        DECL p_ten "v" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wv_raw"); V "x_norm"]; ARR (V "ly") "bv"]);
+                        IF1 (ARR (V "ly") "attn_k_norm")
+                          (set_rmsnorm (ARR (V "ly") "k_norm_args") (ARR (V "ly") "head_dim") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_k_norm"))
+                           ++ [ SET (V "k") (CALL "ptlf_graph_rmsnorm_head_p16" [V "ctx"; V "k"; ADR (ARR (V "ly") "k_norm_args")]) ]);
+                        SET (V "k") (CALL "ptlf_graph_rope_pos" [V "ctx"; V "k"; V "t_pos"; ADR (ARR (V "pm") "rope_args")]);
+                        SET (V "attn_ctx") (CALL "ptlf_graph_native_radix_attn_with_sync" [V "ctx"; V "ly"; V "q"; V "k"; V "v"; V "t_tokens"; ADR (IDX (V "kv_syncs") (V "l"))]) ];
+                    IF1 (V "q_gate") [SET (V "attn_ctx") (CALL "ptlf_graph_mul_sigmoid" [V "ctx"; V "attn_ctx"; V "q_gate"])];
+                    SET (V "attn_out") (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "wo_raw"); V "attn_ctx"]; ARR (V "ly") "bo"]) ];
+                IF1 (ARR (V "ly") "attn_post_norm")
+                  (set_rmsnorm (ARR (V "ly") "attn_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "attn_post_norm"))
+                   ++ [ SET (V "attn_out") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "attn_out"; ADR (ARR (V "ly") "attn_post_norm_args")]) ]);
+                SET (V "x") (CALL "ptlf_graph_add" [V "ctx"; V "x"; V "attn_out"]);
+                IF1 (V "laurel_out") [SET (V "x") (CALL "ptlf_graph_add_scale_inv_sqrt2" [V "ctx"; V "x"; V "laurel_out"])] ]
+           ++ set_rmsnorm (ARR (V "ly") "ffn_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_norm"))
+           ++ [ DECL p_ten "xf_norm" (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "x"; ADR (ARR (V "ly") "ffn_norm_args")]);
+                DECL p_ten "ff_out" (V "NULL");
+                IF2 (GT (ARR (V "ly") "n_expert") (ZI 0))
+                  [ SET (FLD (ARR (V "ly") "moe_route_args") "n_expert_used") (ARR (V "ly") "n_expert_used");
+                    SET (FLD (ARR (V "ly") "moe_route_args") "norm_weights")  (ARR (V "ly") "moe_norm_weights");
+                    DECL p_ten "xf_moe" (V "xf_norm");
+                    IF1 (ARR (V "ly") "ffn_pre_norm_2")
+                      (set_rmsnorm (ARR (V "ly") "ffn_pre_norm_2_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_pre_norm_2"))
+                       ++ [ SET (V "xf_moe") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "x"; ADR (ARR (V "ly") "ffn_pre_norm_2_args")]) ]);
+                    DECL p_ten "r_in" (V "xf_moe");
+                    IF1 (ARR (V "ly") "ffn_gate_inp_s")
+                      (set_rmsnorm (ARR (V "ly") "moe_router_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (V "NULL"))
+                       ++ [ SET (V "r_in") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "x"; ADR (ARR (V "ly") "moe_router_norm_args")]);
+                            SET (V "r_in") (CALL "ptlf_graph_scale_p16" [V "ctx"; V "r_in"; CALL "p16_rsqrt" [CALL "p16_of_pos_int" [CAST CT_I32 (ARR (V "pm") "n_embd")]]]);
+                            SET (V "r_in") (CALL "ptlf_graph_mul_row_p16" [V "ctx"; V "r_in"; ARR (V "ly") "ffn_gate_inp_s"]) ]);
+                    DECL p_ten "r_logits" (CALL "ptlf_graph_bias_add" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "ffn_gate_inp_raw"); V "r_in"]; ARR (V "ly") "ffn_gate_inp_b"]);
+                    DECL p_ten "r_weights" (V "NULL");
+                    DECL p_ten "r_ids" (CALL "ptlf_graph_moe_route_p16" [V "ctx"; V "r_logits"; ADR (ARR (V "ly") "moe_route_args"); ADR (V "r_weights")]);
+                    DECL p_ten "gate" (CALL "ptlf_graph_moe_bias_add" [V "ctx"; CALL "ptlf_graph_moe_mmid_native" [V "ctx"; ADR (ARR (V "ly") "w_gate_exps_raw"); V "xf_moe"; V "r_ids"]; V "r_ids"; ARR (V "ly") "w_gate_exps_b"]);
+                    DECL p_ten "up"   (CALL "ptlf_graph_moe_bias_add" [V "ctx"; CALL "ptlf_graph_moe_mmid_native" [V "ctx"; ADR (ARR (V "ly") "w_up_exps_raw");   V "xf_moe"; V "r_ids"]; V "r_ids"; ARR (V "ly") "w_up_exps_b"]);
+                    DECL p_ten "ff_h"
+                      (TERN (ARR (V "ly") "swiglu_limit")
+                            (CALL "ptlf_graph_swiglu_clamped" [V "ctx"; V "gate"; V "up"; V "ly"])
+                            (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "gate"; V "up"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "gate"; V "up"])));
+                    DECL p_ten "down" (CALL "ptlf_graph_moe_bias_add" [V "ctx"; CALL "ptlf_graph_moe_mmid_native" [V "ctx"; ADR (ARR (V "ly") "w_down_exps_raw"); V "ff_h"; V "r_ids"]; V "r_ids"; ARR (V "ly") "w_down_exps_b"]);
+                    SET (V "ff_out") (CALL "ptlf_graph_moe_combine_p16" [V "ctx"; V "down"; V "r_weights"]);
+                    IF1 (ARR (V "ly") "ffn_post_norm_2")
+                      (set_rmsnorm (ARR (V "ly") "ffn_post_norm_2_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_post_norm_2"))
+                       ++ [ SET (V "ff_out") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "ff_out"; ADR (ARR (V "ly") "ffn_post_norm_2_args")]) ]);
+                    IF2 (FLD (ARR (V "ly") "w_gate_raw") "data")
+                      [ DECL p_ten "dg" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_gate_raw"); V "xf_norm"]);
+                        DECL p_ten "du" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_up_raw");   V "xf_norm"]);
+                        DECL p_ten "dh" (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "dg"; V "du"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "dg"; V "du"]));
+                        DECL p_ten "dm" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down_raw"); V "dh"]);
+                        IF1 (ARR (V "ly") "ffn_post_norm_1")
+                          (set_rmsnorm (ARR (V "ly") "ffn_post_norm_1_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_post_norm_1"))
+                           ++ [ SET (V "dm") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "dm"; ADR (ARR (V "ly") "ffn_post_norm_1_args")]) ]);
+                        SET (V "ff_out") (CALL "ptlf_graph_add" [V "ctx"; V "ff_out"; V "dm"]) ]
+                      [ IF1 (FLD (ARR (V "ly") "w_gate_shexp_raw") "data")
+                          [ DECL p_ten "sg" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_gate_shexp_raw"); V "xf_norm"]);
+                            DECL p_ten "su" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_up_shexp_raw");   V "xf_norm"]);
+                            DECL p_ten "sh" (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "sg"; V "su"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "sg"; V "su"]));
+                            SET (V "ff_out") (CALL "ptlf_graph_add" [V "ctx"; V "ff_out"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down_shexp_raw"); V "sh"]]) ] ] ]
+                  [ DECL p_ten "gate" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_gate_raw"); V "xf_norm"]);
+                    DECL p_ten "up"   (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_up_raw");   V "xf_norm"]);
+                    DECL p_ten "ff_h" (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "gate"; V "up"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "gate"; V "up"]));
+                    SET (V "ff_out")  (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down_raw"); V "ff_h"]) ];
+                IF1 (ARR (V "ly") "ffn_post_norm")
+                  (set_rmsnorm (ARR (V "ly") "ffn_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "ffn_post_norm"))
+                   ++ [ SET (V "ff_out") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "ff_out"; ADR (ARR (V "ly") "ffn_post_norm_args")]) ]);
+                SET (V "x") (CALL "ptlf_graph_add" [V "ctx"; V "x"; V "ff_out"]);
+                IF2 (V "has_altup")
+                  [ DECL p_ten "corrected" (CALL "ptlf_graph_altup_correct" [V "ctx"; V "pm"; V "ly"; V "preds"; V "x"]);
+                    IF1 (LAND (V "has_ple") (LAND (FLD (ARR (V "ly") "per_layer_inp_gate_raw") "data") (FLD (ARR (V "ly") "per_layer_proj_raw") "data")))
+                      [ DECL p_ten "fp" (CALL "ggml_view_2d" [V "ctx"; V "corrected"; ARR (V "pm") "n_embd"; V "n_tokens"; IDX (ARR (V "corrected") "nb") (ZI 1); MUL (MUL (CAST CT_Size (ARR (V "pm") "i_altup_act")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "corrected") "nb") (ZI 1))]);
+                        SET (V "fp") (CALL "ptlf_graph_mul_row_p16" [V "ctx"; V "fp"; ARR (V "ly") "altup_correct_scale"]);
+                        SET (V "fp") (CALL "ptlf_graph_gelu_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_inp_gate_raw"); V "fp"]]);
+                        DECL p_ten "ple_l" (CALL "ggml_view_2d" [V "ctx"; V "inp_per_layer"; ARR (V "pm") "n_embd_per_layer"; V "n_tokens"; IDX (ARR (V "inp_per_layer") "nb") (ZI 1); MUL (MUL (CAST CT_Size (V "l")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "inp_per_layer") "nb") (ZI 1))]);
+                        SET (V "fp") (CALL "ptlf_graph_mul" [V "ctx"; V "fp"; V "ple_l"]);
+                        SET (V "fp") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_proj_raw"); V "fp"]);
+                        IF1 (ARR (V "ly") "per_layer_post_norm")
+                          (set_rmsnorm (ARR (V "ly") "per_layer_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "per_layer_post_norm"))
+                           ++ [ SET (V "fp") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "fp"; ADR (ARR (V "ly") "per_layer_post_norm_args")]) ]);
+                        SET (V "corrected") (CALL "ptlf_graph_altup_ple_add" [V "ctx"; V "pm"; V "corrected"; V "fp"]) ];
+                    SET (V "streams") (V "corrected") ]
+                  [ IF1 (LAND (V "has_ple") (LAND (FLD (ARR (V "ly") "per_layer_inp_gate_raw") "data") (FLD (ARR (V "ly") "per_layer_proj_raw") "data")))
+                      [ DECL p_ten "pe" (CALL "ptlf_graph_gelu_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_inp_gate_raw"); V "x"]]);
+                        DECL p_ten "ple_l" (CALL "ggml_view_2d" [V "ctx"; V "inp_per_layer"; ARR (V "pm") "n_embd_per_layer"; V "n_tokens"; IDX (ARR (V "inp_per_layer") "nb") (ZI 1); MUL (MUL (CAST CT_Size (V "l")) (CAST CT_Size (V "n_tokens"))) (IDX (ARR (V "inp_per_layer") "nb") (ZI 1))]);
+                        SET (V "pe") (CALL "ptlf_graph_mul" [V "ctx"; V "pe"; V "ple_l"]);
+                        SET (V "pe") (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_proj_raw"); V "pe"]);
+                        IF1 (ARR (V "ly") "per_layer_post_norm")
+                          (set_rmsnorm (ARR (V "ly") "per_layer_post_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") (Some (ARR (V "ly") "per_layer_post_norm"))
+                           ++ [ SET (V "pe") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "pe"; ADR (ARR (V "ly") "per_layer_post_norm_args")]) ]);
+                        SET (V "x") (CALL "ptlf_graph_add" [V "ctx"; V "x"; V "pe"]) ];
+                    IF1 (ARR (V "ly") "out_scale")
+                      [ SET (V "x") (CALL "ptlf_graph_scale_p16" [V "ctx"; V "x"; IDX (ARR (V "ly") "out_scale") (ZI 0)]) ] ] ]);
+        EX (CALL "free" [V "kv_syncs"]);
+        IF1 (V "has_altup")
+          [ SET (V "x") (CALL "ptlf_graph_altup_unembed" [V "ctx"; V "pm"; V "streams"; CAST CT_I32 (V "n_tokens")]) ];
+        DECL p_ten "x_out" (V "x");
+        IF1 (LT (V "n_outputs") (V "n_tokens"))
+          [ SET (V "x_out") (CALL "ggml_view_2d" [V "ctx"; V "x"; IDX (ARR (V "x") "ne") (ZI 0); V "n_outputs"; IDX (ARR (V "x") "nb") (ZI 1); MUL (CAST CT_Size (SUB (V "n_tokens") (V "n_outputs"))) (IDX (ARR (V "x") "nb") (ZI 1))]) ];
+        SET (FLD (ARR (V "pm") "out_norm_args") "n_cols") (CAST CT_Size (ARR (V "pm") "n_embd"));
+        SET (FLD (ARR (V "pm") "out_norm_args") "eps")    (ARR (V "pm") "eps_p16");
+        SET (FLD (ARR (V "pm") "out_norm_args") "gamma")  (ARR (V "pm") "output_norm");
+        DECL p_ten "x_out_norm" (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "x_out"; ADR (ARR (V "pm") "out_norm_args")]);
+        DECL p_ten "logits_p16" (CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "pm") "output_w_raw"); V "x_out_norm"]);
+        IF1 (NE (ARR (V "pm") "final_softcap_p16") (ZI 0))
+          [ SET (V "logits_p16") (CALL "ptlf_graph_softcap" [V "ctx"; V "logits_p16"; ADR (ARR (V "pm") "final_softcap_p16")]) ];
+        RET (CALL "ptlf_graph_decode_f32" [V "ctx"; V "logits_p16"])
+      ]
+  ].
+
+(* --------------------------------------------------------------------- *)
+(* 14. Full Header AST Assembly and No-Float Purity Proof                *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_graph_core_ast : list cdecl :=
+  ptlf_graph_elem_ast
+  ++ ptlf_graph_structs_ast
+  ++ ptlf_graph_m7_ops_ast
+  ++ ptlf_graph_gemm_ast
+  ++ ptlf_graph_radix_ast
+  ++ ptlf_graph_moe_ast
+  ++ ptlf_graph_gemma4_dn_ast
+  ++ ptlf_graph_native_ast
+  ++ ptlf_graph_altup_ast
+  ++ ptlf_graph_builders_ast.
+
+Theorem ptlf_graph_core_no_float : decls_no_float ptlf_graph_core_ast = true.
+Proof.
+  vm_compute. reflexivity.
+Qed.
+
+Definition ptlf_graph_ast : list cdecl :=
+  ptlf_graph_header_ast
+  ++ ptlf_graph_boundary_ast
+  ++ ptlf_graph_core_ast.
+
 Definition ptlf_cgraph_files : list (string * string) :=
-  [ ("ptlf_graph.h", join_lines ptlf_graph_h_lines) ].
+  [ ("ptlf_graph.h", print_header ptlf_graph_ast) ].
+
+(* --------------------------------------------------------------------- *)
+(* 15. Ltac2 File Emitter                                                *)
+(* --------------------------------------------------------------------- *)
 
 Ltac2 rec str_len (s : constr) : int :=
   match! s with
