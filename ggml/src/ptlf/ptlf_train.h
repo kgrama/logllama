@@ -369,53 +369,152 @@ static inline void ptlf_p16_bias_bwd(uint16_t * dbias, const uint16_t * dy, size
     }
 }
 
-// Pure-PTLF16 SGD with momentum step
-static inline void ptlf_p16_sgd_step(
-        uint16_t * w, uint16_t * m, const uint16_t * g,
-        uint16_t lr, uint16_t beta, uint16_t wd, size_t n) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-    for (size_t i = 0; i < n; ++i) {
-        uint16_t gi = g[i];
-        uint16_t mi = m ? p16_add(p16_mul(beta, m[i]), gi) : gi;
-        if (m) m[i] = mi;
-        uint16_t upd = wd ? p16_add(mi, p16_mul(wd, w[i])) : mi;
-        w[i] = p16_sub(w[i], p16_mul(lr, upd));
+// Orthonormal Hadamard H*D forward and D*H inverse per 32-element block (ptlf_train.v)
+static inline void ptlf_had32_fwd_row(uint16_t * dst, const uint16_t * src, size_t n_cols) {
+    const uint16_t c5 = p16_sqrt(had_trib_corr_c(5));
+    size_t off = 0;
+    for (; off + 32 <= n_cols; off += 32) {
+        uint16_t tmp[32];
+        p16_pad_rot32(tmp, src + off, 32);
+        for (size_t i = 0; i < 32; ++i) dst[off + i] = p16_mul(tmp[i], c5);
+    }
+    if (off < n_cols && dst != src) {
+        memcpy(dst + off, src + off, (n_cols - off) * sizeof(uint16_t));
     }
 }
 
-// Pure-PTLF16 AdamW step using PTLF16 primitives (p16_mul, p16_rsqrt)
-static inline void ptlf_p16_adamw_step(
-        uint16_t * w, uint16_t * m, uint16_t * v, const uint16_t * g,
+static inline void ptlf_had32_inv_row(uint16_t * dst, const uint16_t * src, size_t n_cols) {
+    const uint16_t c5 = p16_sqrt(had_trib_corr_c(5));
+    size_t off = 0;
+    for (; off + 32 <= n_cols; off += 32) {
+        uint16_t tmp[32];
+        memcpy(tmp, src + off, 32 * sizeof(uint16_t));
+        p16_fwht(5, tmp);
+        for (size_t i = 0; i < 32; ++i) {
+            uint16_t v = p16_mul(p16_shift_rung(-3, tmp[i]), c5);
+            dst[off + i] = ((PTLF_HAD32_SIGN_MASK >> i) & 1U) ? p16_neg(v) : v;
+        }
+    }
+    if (off < n_cols && dst != src) {
+        memcpy(dst + off, src + off, (n_cols - off) * sizeof(uint16_t));
+    }
+}
+
+static inline void ptlf_had32_fwd_mat_inplace(uint16_t * mat, size_t n_rows, size_t n_cols) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t r = 0; r < n_rows; ++r) {
+        ptlf_had32_fwd_row(mat + r * n_cols, mat + r * n_cols, n_cols);
+    }
+}
+
+static inline void ptlf_had32_inv_mat_inplace(uint16_t * mat, size_t n_rows, size_t n_cols) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t r = 0; r < n_rows; ++r) {
+        ptlf_had32_inv_row(mat + r * n_cols, mat + r * n_cols, n_cols);
+    }
+}
+
+// Lazy OpenMP-parallel zero-initialized m7 block array
+static inline ptlf_m32_block_t * ptlf_train_alloc_m7_zero(size_t n_blocks) {
+    ptlf_m32_block_t * blks = (ptlf_m32_block_t *)malloc((n_blocks ? n_blocks : 1) * sizeof(ptlf_m32_block_t));
+    if (!blks) return NULL;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t b = 0; b < n_blocks; ++b) {
+        blks[b].scale = 0;
+        blks[b].len = 32;
+        memset(blks[b].qs, 0, 32);
+    }
+    return blks;
+}
+
+// Pure-PTLF16 SGD with m7-compressed momentum state
+static inline void ptlf_p16_sgd_step_m7(
+        uint16_t * w, ptlf_m32_block_t * m_m7, const uint16_t * g,
+        uint16_t lr, uint16_t beta, uint16_t wd, size_t n, size_t n_blocks) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (size_t b = 0; b < n_blocks; ++b) {
+        size_t off = b * 32;
+        size_t len = (n - off) < 32 ? (n - off) : 32;
+        uint16_t mb[32];
+        const uint16_t ms_in = m_m7 ? m_m7[b].scale : 0;
+        for (size_t i = 0; i < len; ++i) {
+            uint16_t gi = g[off + i];
+            uint16_t mi_prev = (m_m7 && ms_in) ? m32_dequant_elem(7, ms_in, m32_unpack_u8(m_m7[b].qs[i])) : 0;
+            uint16_t mi = m_m7 ? p16_add(p16_mul(beta, mi_prev), gi) : gi;
+            mb[i] = mi;
+            uint16_t upd = wd ? p16_add(mi, p16_mul(wd, w[off + i])) : mi;
+            w[off + i] = p16_sub(w[off + i], p16_mul(lr, upd));
+        }
+        if (m_m7) {
+            uint16_t ms_out = p16_max_r_vec(mb, len);
+            m_m7[b].scale = ms_out;
+            m_m7[b].len = (uint8_t)len;
+            for (size_t i = 0; i < len; ++i) {
+                m_m7[b].qs[i] = m32_pack_u8(m32_quant_elem(7, ms_out, mb[i]));
+            }
+        }
+    }
+}
+
+// Pure-PTLF16 AdamW step with m7-compressed moment states (ptlf_m32_block_t)
+static inline void ptlf_p16_adamw_step_m7(
+        uint16_t * w, ptlf_m32_block_t * m_m7, ptlf_m32_block_t * v_m7, const uint16_t * g,
         uint16_t lr, uint16_t b1, uint16_t b2, uint16_t inv_1mb1t, uint16_t inv_1mb2t,
-        uint16_t eps, uint16_t wd, size_t n) {
+        uint16_t eps, uint16_t wd, size_t n, size_t n_blocks) {
     const uint16_t omb1 = p16_sub(PTLF_ONE16, b1);
     const uint16_t omb2 = p16_sub(PTLF_ONE16, b2);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for (size_t i = 0; i < n; ++i) {
-        uint16_t gi = g[i];
-        uint16_t mi = p16_add(p16_mul(b1, m[i]), p16_mul(omb1, gi));
-        uint16_t vi = p16_add(p16_mul(b2, v[i]), p16_mul(omb2, p16_mul(gi, gi)));
-        m[i] = mi; v[i] = vi;
-        uint16_t m_hat = p16_mul(mi, inv_1mb1t);
-        uint16_t v_hat = p16_mul(vi, inv_1mb2t);
-        uint16_t upd = p16_mul(m_hat, p16_rsqrt(p16_add(v_hat, eps)));
-        if (wd) upd = p16_add(upd, p16_mul(wd, w[i]));
-        w[i] = p16_sub(w[i], p16_mul(lr, upd));
+    for (size_t b = 0; b < n_blocks; ++b) {
+        size_t off = b * 32;
+        size_t len = (n - off) < 32 ? (n - off) : 32;
+        uint16_t mb[32], vb[32];
+        const uint16_t ms_in = m_m7[b].scale;
+        const uint16_t vs_in = v_m7[b].scale;
+        for (size_t i = 0; i < len; ++i) {
+            uint16_t mi_prev = ms_in ? m32_dequant_elem(7, ms_in, m32_unpack_u8(m_m7[b].qs[i])) : 0;
+            uint16_t vi_prev = vs_in ? m32_dequant_elem(7, vs_in, m32_unpack_u8(v_m7[b].qs[i])) : 0;
+            uint16_t gi = g[off + i];
+            uint16_t mi = p16_add(p16_mul(b1, mi_prev), p16_mul(omb1, gi));
+            uint16_t vi = p16_add(p16_mul(b2, vi_prev), p16_mul(omb2, p16_mul(gi, gi)));
+            mb[i] = mi; vb[i] = vi;
+            uint16_t m_hat = p16_mul(mi, inv_1mb1t);
+            uint16_t v_hat = p16_mul(vi, inv_1mb2t);
+            uint16_t upd = p16_mul(m_hat, p16_rsqrt(p16_add(v_hat, eps)));
+            if (wd) upd = p16_add(upd, p16_mul(wd, w[off + i]));
+            w[off + i] = p16_sub(w[off + i], p16_mul(lr, upd));
+        }
+        uint16_t ms_out = p16_max_r_vec(mb, len);
+        uint16_t vs_out = p16_max_r_vec(vb, len);
+        m_m7[b].scale = ms_out; m_m7[b].len = (uint8_t)len;
+        v_m7[b].scale = vs_out; v_m7[b].len = (uint8_t)len;
+        for (size_t i = 0; i < len; ++i) {
+            m_m7[b].qs[i] = m32_pack_u8(m32_quant_elem(7, ms_out, mb[i]));
+            v_m7[b].qs[i] = m32_pack_u8(m32_quant_elem(7, vs_out, vb[i]));
+        }
     }
 }
 
-// Mutable PTLF16 parameter + fused-update optimizer state (single reusable scratch g)
+// Mutable PTLF16 parameter + lazy m7 optimizer states (zero-copy + optional H*D basis)
 typedef struct {
-    uint16_t * w;
-    uint16_t * m;
-    uint16_t * v;
-    size_t     n_rows;
-    size_t     n_cols;
-    size_t     n;
+    uint16_t         * w;
+    ptlf_m32_block_t * m_m7;
+    ptlf_m32_block_t * v_m7;
+    size_t             n_rows;
+    size_t             n_cols;
+    size_t             n;
+    size_t             n_blocks;
+    int                owns_w;
+    int                rotated;
 } ptlf_train_param_t;
 
 typedef struct {
@@ -450,22 +549,35 @@ typedef struct {
     ptlf_train_layer_t * layers;
 } ptlf_train_model_t;
 
-static inline void ptlf_train_param_alloc(ptlf_train_param_t * p, const uint16_t * src, size_t n_rows, size_t n_cols, int use_adamw, size_t * max_n) {
+static inline void ptlf_train_param_init(ptlf_train_param_t * p, const uint16_t * src, size_t n_rows, size_t n_cols, int inplace, int rotate, int already_rotated, size_t * max_n) {
     p->n_rows = n_rows; p->n_cols = n_cols; p->n = n_rows * n_cols;
-    if (!src || p->n == 0) { p->w = p->m = p->v = NULL; p->n = 0; return; }
+    p->n_blocks = (p->n + 31) / 32;
+    p->m_m7 = NULL; p->v_m7 = NULL;
+    p->owns_w = 0; p->rotated = 0;
+    if (!src || p->n == 0) { p->w = NULL; p->n = 0; p->n_blocks = 0; return; }
     if (p->n > *max_n) *max_n = p->n;
-    p->w = (uint16_t *)malloc(p->n * sizeof(uint16_t));
-    memcpy(p->w, src, p->n * sizeof(uint16_t));
-    p->m = (uint16_t *)calloc(p->n, sizeof(uint16_t));
-    p->v = use_adamw ? (uint16_t *)calloc(p->n, sizeof(uint16_t)) : NULL;
+    if (inplace) {
+        p->w = (uint16_t *)(uintptr_t)src;
+        p->owns_w = 0;
+    } else {
+        p->w = (uint16_t *)malloc(p->n * sizeof(uint16_t));
+        memcpy(p->w, src, p->n * sizeof(uint16_t));
+        p->owns_w = 1;
+    }
+    if (rotate) {
+        if (!already_rotated) ptlf_had32_fwd_mat_inplace(p->w, n_rows, n_cols);
+        p->rotated = 1;
+    }
 }
 
 static inline void ptlf_train_param_free(ptlf_train_param_t * p) {
-    free(p->w); free(p->m); free(p->v);
-    p->w = p->m = p->v = NULL;
+    if (p->owns_w) free(p->w);
+    free(p->m_m7); free(p->v_m7);
+    p->w = NULL; p->m_m7 = NULL; p->v_m7 = NULL;
+    p->owns_w = 0; p->rotated = 0;
 }
 
-static inline ptlf_train_model_t * ptlf_train_model_from_packed(const ptlf_packed_model_t * pm, int use_adamw) {
+static inline ptlf_train_model_t * ptlf_train_model_from_packed_ex(const ptlf_packed_model_t * pm, int use_adamw, int inplace) {
     ptlf_train_model_t * tm = (ptlf_train_model_t *)calloc(1, sizeof(ptlf_train_model_t));
     tm->n_layer       = pm->n_layer;
     tm->n_embd        = pm->n_embd;
@@ -482,29 +594,34 @@ static inline ptlf_train_model_t * ptlf_train_model_from_packed(const ptlf_packe
     tm->b1_t          = PTLF_ONE16;
     tm->b2_t          = PTLF_ONE16;
     size_t max_n = 0;
-    ptlf_train_param_alloc(&tm->tok_embd,    pm->tok_embd,          (size_t)pm->n_vocab, (size_t)pm->n_embd, use_adamw, &max_n);
-    ptlf_train_param_alloc(&tm->output_norm, pm->output_norm,       1,                   (size_t)pm->n_embd, use_adamw, &max_n);
-    ptlf_train_param_alloc(&tm->output_w,    pm->output_w_raw.data, pm->output_w_raw.n_rows, pm->output_w_raw.n_cols, use_adamw, &max_n);
+    int tied_out = (pm->output_w_raw.data != NULL && pm->output_w_raw.data == pm->tok_embd);
+    ptlf_train_param_init(&tm->tok_embd,    pm->tok_embd,          (size_t)pm->n_vocab, (size_t)pm->n_embd, inplace, 1, 0, &max_n);
+    ptlf_train_param_init(&tm->output_norm, pm->output_norm,       1,                   (size_t)pm->n_embd, inplace, 0, 0, &max_n);
+    ptlf_train_param_init(&tm->output_w,    pm->output_w_raw.data, pm->output_w_raw.n_rows, pm->output_w_raw.n_cols, inplace, 1, inplace && tied_out, &max_n);
     tm->layers = (ptlf_train_layer_t *)calloc((size_t)pm->n_layer, sizeof(ptlf_train_layer_t));
     for (int l = 0; l < pm->n_layer; ++l) {
         const ptlf_packed_layer_t * s = &pm->layers[l];
         ptlf_train_layer_t * d = &tm->layers[l];
-        ptlf_train_param_alloc(&d->attn_norm, s->attn_norm,       1, (size_t)pm->n_embd, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->wq,        s->wq_raw.data,     s->wq_raw.n_rows, s->wq_raw.n_cols, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->wk,        s->wk_raw.data,     s->wk_raw.n_rows, s->wk_raw.n_cols, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->wv,        s->wv_raw.data,     s->wv_raw.n_rows, s->wv_raw.n_cols, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->wo,        s->wo_raw.data,     s->wo_raw.n_rows, s->wo_raw.n_cols, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->bq,        s->bq,              1, s->wq_raw.n_rows, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->bk,        s->bk,              1, s->wk_raw.n_rows, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->bv,        s->bv,              1, s->wv_raw.n_rows, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->ffn_norm,  s->ffn_norm,        1, (size_t)pm->n_embd, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->w_gate,    s->w_gate_raw.data, s->w_gate_raw.n_rows, s->w_gate_raw.n_cols, use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->w_up,      s->w_up_raw.data,   s->w_up_raw.n_rows,   s->w_up_raw.n_cols,   use_adamw, &max_n);
-        ptlf_train_param_alloc(&d->w_down,    s->w_down_raw.data, s->w_down_raw.n_rows, s->w_down_raw.n_cols, use_adamw, &max_n);
+        ptlf_train_param_init(&d->attn_norm, s->attn_norm,       1, (size_t)pm->n_embd, inplace, 0, 0, &max_n);
+        ptlf_train_param_init(&d->wq,        s->wq_raw.data,     s->wq_raw.n_rows, s->wq_raw.n_cols, inplace, 1, 0, &max_n);
+        ptlf_train_param_init(&d->wk,        s->wk_raw.data,     s->wk_raw.n_rows, s->wk_raw.n_cols, inplace, 1, 0, &max_n);
+        ptlf_train_param_init(&d->wv,        s->wv_raw.data,     s->wv_raw.n_rows, s->wv_raw.n_cols, inplace, 1, 0, &max_n);
+        ptlf_train_param_init(&d->wo,        s->wo_raw.data,     s->wo_raw.n_rows, s->wo_raw.n_cols, inplace, 1, 0, &max_n);
+        ptlf_train_param_init(&d->bq,        s->bq,              1, s->wq_raw.n_rows, inplace, 0, 0, &max_n);
+        ptlf_train_param_init(&d->bk,        s->bk,              1, s->wk_raw.n_rows, inplace, 0, 0, &max_n);
+        ptlf_train_param_init(&d->bv,        s->bv,              1, s->wv_raw.n_rows, inplace, 0, 0, &max_n);
+        ptlf_train_param_init(&d->ffn_norm,  s->ffn_norm,        1, (size_t)pm->n_embd, inplace, 0, 0, &max_n);
+        ptlf_train_param_init(&d->w_gate,    s->w_gate_raw.data, s->w_gate_raw.n_rows, s->w_gate_raw.n_cols, inplace, 1, 0, &max_n);
+        ptlf_train_param_init(&d->w_up,      s->w_up_raw.data,   s->w_up_raw.n_rows,   s->w_up_raw.n_cols,   inplace, 1, 0, &max_n);
+        ptlf_train_param_init(&d->w_down,    s->w_down_raw.data, s->w_down_raw.n_rows, s->w_down_raw.n_cols, inplace, 1, 0, &max_n);
     }
     tm->grad_scratch_cap = max_n;
     tm->grad_scratch = (uint16_t *)calloc(max_n ? max_n : 1, sizeof(uint16_t));
     return tm;
+}
+
+static inline ptlf_train_model_t * ptlf_train_model_from_packed(const ptlf_packed_model_t * pm, int use_adamw) {
+    return ptlf_train_model_from_packed_ex(pm, use_adamw, 0);
 }
 
 static inline void ptlf_train_model_free(ptlf_train_model_t * tm) {
@@ -546,8 +663,13 @@ static inline void ptlf_train_param_step(
         ptlf_train_param_t * p, const uint16_t * g, int use_adamw, uint16_t lr, uint16_t b1, uint16_t b2,
         uint16_t inv_1mb1t, uint16_t inv_1mb2t, uint16_t eps, uint16_t wd) {
     if (!p->w || p->n == 0) return;
-    if (use_adamw) ptlf_p16_adamw_step(p->w, p->m, p->v, g, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd, p->n);
-    else           ptlf_p16_sgd_step  (p->w, p->m,       g, lr, b1, wd, p->n);
+    if (!p->m_m7) p->m_m7 = ptlf_train_alloc_m7_zero(p->n_blocks);
+    if (use_adamw) {
+        if (!p->v_m7) p->v_m7 = ptlf_train_alloc_m7_zero(p->n_blocks);
+        ptlf_p16_adamw_step_m7(p->w, p->m_m7, p->v_m7, g, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd, p->n, p->n_blocks);
+    } else {
+        ptlf_p16_sgd_step_m7  (p->w, p->m_m7,          g, lr, b1, wd, p->n, p->n_blocks);
+    }
 }
 
 // One full forward + fused backward/update step in pure PTLF16.
@@ -581,8 +703,10 @@ static inline uint16_t ptlf_train_step(
     uint16_t * x = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
     for (size_t t = 0; t < n_tokens; ++t) {
         int32_t tok = tokens[t];
-        if (tok >= 0 && (size_t)tok < V) memcpy(x + t * E, tm->tok_embd.w + (size_t)tok * E, E * sizeof(uint16_t));
-        else memset(x + t * E, 0, E * sizeof(uint16_t));
+        if (tok >= 0 && (size_t)tok < V) {
+            if (tm->tok_embd.rotated) ptlf_had32_inv_row(x + t * E, tm->tok_embd.w + (size_t)tok * E, E);
+            else                      memcpy(x + t * E, tm->tok_embd.w + (size_t)tok * E, E * sizeof(uint16_t));
+        } else memset(x + t * E, 0, E * sizeof(uint16_t));
     }
 
     for (int l = 0; l < L; ++l) {
@@ -593,6 +717,7 @@ static inline uint16_t ptlf_train_step(
         ac->x_an   = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
         ac->irms_a = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
         ptlf_p16_rmsnorm_fwd_save(ac->x_an, ac->irms_a, ac->x_in, ly->attn_norm.w, tm->eps_p16, n_tokens, E);
+        if (ly->wq.rotated) ptlf_had32_fwd_mat_inplace(ac->x_an, n_tokens, E);
 
         uint16_t * q_pre = (uint16_t *)malloc(n_tokens * Q  * sizeof(uint16_t));
         uint16_t * k_pre = (uint16_t *)malloc(n_tokens * KV * sizeof(uint16_t));
@@ -614,6 +739,7 @@ static inline uint16_t ptlf_train_step(
         ac->probs    = (uint16_t *)malloc((size_t)tm->n_head * n_tokens * n_tokens * sizeof(uint16_t));
         ac->attn_ctx = (uint16_t *)malloc(n_tokens * Q * sizeof(uint16_t));
         ptlf_p16_causal_attn_fwd(ac->attn_ctx, ac->probs, ac->q_rope, ac->k_rope, ac->v, tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
+        if (ly->wo.rotated) ptlf_had32_fwd_mat_inplace(ac->attn_ctx, n_tokens, Q);
 
         uint16_t * attn_out = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
         ptlf_train_gemm_mt(attn_out, ly->wo.w, ac->attn_ctx, E, Q, n_tokens);
@@ -625,6 +751,7 @@ static inline uint16_t ptlf_train_step(
         ac->x_fn   = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
         ac->irms_f = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
         ptlf_p16_rmsnorm_fwd_save(ac->x_fn, ac->irms_f, ac->x_mid, ly->ffn_norm.w, tm->eps_p16, n_tokens, E);
+        if (ly->w_gate.rotated) ptlf_had32_fwd_mat_inplace(ac->x_fn, n_tokens, E);
 
         ac->gate = (uint16_t *)malloc(n_tokens * F * sizeof(uint16_t));
         ac->up   = (uint16_t *)malloc(n_tokens * F * sizeof(uint16_t));
@@ -632,6 +759,7 @@ static inline uint16_t ptlf_train_step(
         ptlf_train_gemm_mt(ac->gate, ly->w_gate.w, ac->x_fn, F, E, n_tokens);
         ptlf_train_gemm_mt(ac->up,   ly->w_up.w,   ac->x_fn, F, E, n_tokens);
         ptlf_p16_swiglu_vec(ac->ff_h, ac->gate, ac->up, n_tokens * F);
+        if (ly->w_down.rotated) ptlf_had32_fwd_mat_inplace(ac->ff_h, n_tokens, F);
         uint16_t * ff_out = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
         ptlf_train_gemm_mt(ff_out, ly->w_down.w, ac->ff_h, E, F, n_tokens);
         ptlf_p16_add_vec(x, ac->x_mid, ff_out, n_tokens * E);
@@ -641,6 +769,7 @@ static inline uint16_t ptlf_train_step(
     uint16_t * x_out_norm = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
     uint16_t * irms_out   = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
     ptlf_p16_rmsnorm_fwd_save(x_out_norm, irms_out, x, tm->output_norm.w, tm->eps_p16, n_tokens, E);
+    if (tm->output_w.rotated) ptlf_had32_fwd_mat_inplace(x_out_norm, n_tokens, E);
     uint16_t * logits  = (uint16_t *)malloc(n_tokens * V * sizeof(uint16_t));
     uint16_t * dlogits = (uint16_t *)malloc(n_tokens * V * sizeof(uint16_t));
     ptlf_train_gemm_mt(logits, tm->output_w.w, x_out_norm, V, E, n_tokens);
@@ -652,6 +781,7 @@ static inline uint16_t ptlf_train_step(
     uint16_t * dx_norm = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
     uint16_t * dx      = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
     ptlf_p16_gemm_bwd_x(dx_norm, dlogits, tm->output_w.w, n_tokens, V, E);
+    if (tm->output_w.rotated) ptlf_had32_inv_mat_inplace(dx_norm, n_tokens, E);
     ptlf_p16_gemm_bwd_w(gbuf, dlogits, x_out_norm, n_tokens, V, E);
     ptlf_train_param_step(&tm->output_w, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
     free(dlogits); free(x_out_norm);
@@ -670,12 +800,14 @@ static inline uint16_t ptlf_train_step(
         uint16_t * d_x_mid = (uint16_t *)malloc(n_tokens * E * sizeof(uint16_t));
 
         ptlf_p16_gemm_bwd_x(d_ff_h, dx, ly->w_down.w, n_tokens, E, F);
+        if (ly->w_down.rotated) ptlf_had32_inv_mat_inplace(d_ff_h, n_tokens, F);
         ptlf_p16_gemm_bwd_w(gbuf, dx, ac->ff_h, n_tokens, E, F);
         ptlf_train_param_step(&ly->w_down, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
         ptlf_p16_swiglu_bwd(d_gate, d_up, d_ff_h, ac->gate, ac->up, n_tokens * F);
         ptlf_p16_gemm_bwd_x(d_x_fn,  d_gate, ly->w_gate.w, n_tokens, F, E);
         ptlf_p16_gemm_bwd_x(d_x_fn2, d_up,   ly->w_up.w,   n_tokens, F, E);
         ptlf_p16_add_vec(d_x_fn, d_x_fn, d_x_fn2, n_tokens * E);
+        if (ly->w_gate.rotated) ptlf_had32_inv_mat_inplace(d_x_fn, n_tokens, E);
         ptlf_p16_gemm_bwd_w(gbuf, d_gate, ac->x_fn, n_tokens, F, E);
         ptlf_train_param_step(&ly->w_gate, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
         ptlf_p16_gemm_bwd_w(gbuf, d_up,   ac->x_fn, n_tokens, F, E);
@@ -693,6 +825,7 @@ static inline uint16_t ptlf_train_step(
         uint16_t * d_q   = (uint16_t *)malloc(n_tokens * Q  * sizeof(uint16_t));
         uint16_t * d_k   = (uint16_t *)malloc(n_tokens * KV * sizeof(uint16_t));
         ptlf_p16_gemm_bwd_x(d_ctx, dx, ly->wo.w, n_tokens, E, Q);
+        if (ly->wo.rotated) ptlf_had32_inv_mat_inplace(d_ctx, n_tokens, Q);
         ptlf_p16_gemm_bwd_w(gbuf, dx, ac->attn_ctx, n_tokens, E, Q);
         ptlf_train_param_step(&ly->wo, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
         ptlf_p16_causal_attn_bwd(d_qr, d_kr, d_v, d_ctx, ac->q_rope, ac->k_rope, ac->v, ac->probs, tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
@@ -710,6 +843,7 @@ static inline uint16_t ptlf_train_step(
         ptlf_p16_add_vec(dx_an, dx_an, dx_tmp, n_tokens * E);
         ptlf_p16_gemm_bwd_x(dx_tmp, d_v, ly->wv.w, n_tokens, KV, E);
         ptlf_p16_add_vec(dx_an, dx_an, dx_tmp, n_tokens * E);
+        if (ly->wq.rotated) ptlf_had32_inv_mat_inplace(dx_an, n_tokens, E);
         ptlf_p16_gemm_bwd_w(gbuf, d_q, ac->x_an, n_tokens, Q,  E); ptlf_train_param_step(&ly->wq, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
         ptlf_p16_gemm_bwd_w(gbuf, d_k, ac->x_an, n_tokens, KV, E); ptlf_train_param_step(&ly->wk, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
         ptlf_p16_gemm_bwd_w(gbuf, d_v, ac->x_an, n_tokens, KV, E); ptlf_train_param_step(&ly->wv, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
@@ -720,6 +854,7 @@ static inline uint16_t ptlf_train_step(
         free(dx_an); free(dx_tmp); free(dx_in);
         free(ac->q_rope); free(ac->k_rope); free(ac->v); free(ac->probs); free(ac->attn_ctx); free(ac->x_an); free(ac->irms_a); free(ac->x_in);
     }
+    if (tm->tok_embd.rotated) ptlf_had32_fwd_mat_inplace(dx, n_tokens, E);
     memset(gbuf, 0, tm->tok_embd.n * sizeof(uint16_t));
     for (size_t t = 0; t < n_tokens; ++t) {
         int32_t tok = tokens[t];

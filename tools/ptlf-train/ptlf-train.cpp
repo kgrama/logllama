@@ -2,12 +2,21 @@
 // Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 #include "llama.h"
 #include "ptlf_load.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "ptlf_train.h"
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +24,44 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+static int ptlf_make_buf_writable(const void * ptr, size_t n_bytes) {
+    if (!ptr || n_bytes == 0) return 1;
+#if defined(__unix__) || defined(__APPLE__)
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 0;
+    uintptr_t page  = (uintptr_t) ps;
+    uintptr_t addr  = (uintptr_t) ptr;
+    uintptr_t start = addr & ~(page - 1);
+    uintptr_t end   = (addr + n_bytes + page - 1) & ~(page - 1);
+    return mprotect((void *) start, (size_t) (end - start), PROT_READ | PROT_WRITE) == 0 ? 1 : 0;
+#else
+    (void) ptr; (void) n_bytes;
+    return 0;
+#endif
+}
+
+static int ptlf_make_model_writable(const ptlf_packed_model_t * pm) {
+    if (!ptlf_make_buf_writable(pm->tok_embd, (size_t) pm->n_vocab * (size_t) pm->n_embd * sizeof(uint16_t))) return 0;
+    if (!ptlf_make_buf_writable(pm->output_norm, (size_t) pm->n_embd * sizeof(uint16_t))) return 0;
+    if (!ptlf_make_buf_writable(pm->output_w_raw.data, pm->output_w_raw.n_rows * pm->output_w_raw.n_cols * sizeof(uint16_t))) return 0;
+    for (int l = 0; l < pm->n_layer; ++l) {
+        const ptlf_packed_layer_t * s = &pm->layers[l];
+        if (!ptlf_make_buf_writable(s->attn_norm,       (size_t) pm->n_embd * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->wq_raw.data,     s->wq_raw.n_rows * s->wq_raw.n_cols * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->wk_raw.data,     s->wk_raw.n_rows * s->wk_raw.n_cols * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->wv_raw.data,     s->wv_raw.n_rows * s->wv_raw.n_cols * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->wo_raw.data,     s->wo_raw.n_rows * s->wo_raw.n_cols * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->bq,              s->wq_raw.n_rows * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->bk,              s->wk_raw.n_rows * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->bv,              s->wv_raw.n_rows * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->ffn_norm,        (size_t) pm->n_embd * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->w_gate_raw.data, s->w_gate_raw.n_rows * s->w_gate_raw.n_cols * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->w_up_raw.data,   s->w_up_raw.n_rows   * s->w_up_raw.n_cols   * sizeof(uint16_t))) return 0;
+        if (!ptlf_make_buf_writable(s->w_down_raw.data, s->w_down_raw.n_rows * s->w_down_raw.n_cols * sizeof(uint16_t))) return 0;
+    }
+    return 1;
+}
 
 static void print_usage(const char * prog) {
     fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
@@ -94,11 +141,12 @@ int main(int argc, char ** argv) {
     }
     toks.resize((size_t) n_tok);
 
-    printf("ptlf-train: model=%s layers=%d embd=%d vocab=%d tokens=%d seq=%d steps=%d opt=%s repeat=%d lr=%.6g threads=%d\n",
+    int inplace = ptlf_make_model_writable(pm);
+    printf("ptlf-train: model=%s layers=%d embd=%d vocab=%d tokens=%d seq=%d steps=%d opt=%s repeat=%d lr=%.6g threads=%d inplace=%d\n",
            model_path.c_str(), pm->n_layer, pm->n_embd, pm->n_vocab, n_tok, seq_len, steps,
-           use_adamw ? "adamw" : "sgd", repeat_seq, lr, n_threads);
+           use_adamw ? "adamw" : "sgd", repeat_seq, lr, n_threads, inplace);
 
-    ptlf_train_model_t * tm = ptlf_train_model_from_packed(pm, use_adamw);
+    ptlf_train_model_t * tm = ptlf_train_model_from_packed_ex(pm, use_adamw, inplace);
     const uint16_t lr_p16 = ptlf_encode_f64((double) lr);
     const uint16_t wd_p16 = wd > 0.0f ? ptlf_encode_f64((double) wd) : 0;
 

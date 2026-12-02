@@ -119,19 +119,69 @@ static inline uint16_t p16_encode_mant(int neg, int32_t q_out, int32_t s) {
 static inline uint16_t p16_neg(uint16_t c) { return p16_code_r(c) == 0 ? 0 : (uint16_t)(c ^ PTLF_SIGN16); }
 static inline uint16_t p16_relu(uint16_t c) { return (uint16_t)((uint16_t)(!p16_code_neg(c)) * c); }
 
+#define PTLF_LOG_ADD_CUTOFF 2848
+
+static inline const uint16_t * p16_log1p_table(void) {
+    static uint16_t tbl[PTLF_LOG_ADD_CUTOFF];
+    static int inited = 0;
+    if (!inited) {
+        const int32_t * mant = p16_mant_table();
+        const int32_t * inv_q = p16_inv_q_table();
+        const int32_t v1 = mant[0] * 2048;
+        for (int32_t diff = 0; diff < PTLF_LOG_ADD_CUTOFF; ++diff) {
+            int32_t e2 = -diff;
+            int32_t q2 = p16_q(e2), k2 = p16_k(e2);
+            int32_t d = -q2;
+            int32_t v2 = (d < PTLF_ADD_CUTOFF) ? (mant[k2] * inv_q[d]) : 0;
+            uint16_t c = p16_encode_mant(0, 0, v1 + v2);
+            int32_t r = (int32_t)p16_code_r(c) - PTLF_BIAS16;
+            tbl[diff] = (uint16_t)(r > 0 ? r : 0);
+        }
+        inited = 1;
+    }
+    return tbl;
+}
+
+static inline const uint16_t * p16_log1m_table(void) {
+    static uint16_t tbl[PTLF_LOG_ADD_CUTOFF];
+    static int inited = 0;
+    if (!inited) {
+        const int32_t * mant = p16_mant_table();
+        const int32_t * inv_q = p16_inv_q_table();
+        const int32_t v1 = mant[0] * 2048;
+        tbl[0] = 0;
+        for (int32_t diff = 1; diff < PTLF_LOG_ADD_CUTOFF; ++diff) {
+            int32_t e2 = -diff;
+            int32_t q2 = p16_q(e2), k2 = p16_k(e2);
+            int32_t d = -q2;
+            int32_t v2 = (d < PTLF_ADD_CUTOFF) ? (mant[k2] * inv_q[d]) : 0;
+            int32_t s = v1 - v2;
+            if (s <= 0) {
+                tbl[diff] = PTLF_CODE_MAX16;
+            } else {
+                uint16_t c = p16_encode_mant(0, 0, s);
+                int32_t r = PTLF_BIAS16 - (int32_t)p16_code_r(c);
+                tbl[diff] = (uint16_t)(r > 0 ? r : 0);
+            }
+        }
+        inited = 1;
+    }
+    return tbl;
+}
+
 static inline uint16_t p16_combine_ge(int neg1, uint16_t r1, int same_sign, uint16_t r2) {
-    if (!same_sign && r1 == r2) return 0;
-    int32_t e1 = (int32_t)r1 - PTLF_BIAS16, e2 = (int32_t)r2 - PTLF_BIAS16;
-    int32_t q1 = p16_q(e1), k1 = p16_k(e1), q2 = p16_q(e2), k2 = p16_k(e2);
-    int32_t d = q1 - q2;
-    if (d >= PTLF_ADD_CUTOFF) return neg1 ? (uint16_t)(PTLF_SIGN16 | r1) : r1;
-    const int32_t * mant = p16_mant_table();
-    const int32_t * inv_q = p16_inv_q_table();
-    int32_t v1 = mant[k1] * 2048;
-    int32_t v2 = mant[k2] * inv_q[d];
-    int32_t s  = same_sign ? (v1 + v2) : (v1 - v2);
-    if (s <= 0) return 0;
-    return p16_encode_mant(neg1, q1, s);
+    uint16_t diff = (uint16_t)(r1 - r2);
+    if (!same_sign && diff == 0) return 0;
+    if (diff >= PTLF_LOG_ADD_CUTOFF) return neg1 ? (uint16_t)(PTLF_SIGN16 | r1) : r1;
+    int32_t r_out;
+    if (same_sign) {
+        r_out = (int32_t)r1 + (int32_t)p16_log1p_table()[diff];
+        if (r_out > PTLF_CODE_MAX16) r_out = PTLF_CODE_MAX16;
+    } else {
+        r_out = (int32_t)r1 - (int32_t)p16_log1m_table()[diff];
+        if (r_out <= 0) return 0;
+    }
+    return neg1 ? (uint16_t)(PTLF_SIGN16 | (uint16_t)r_out) : (uint16_t)r_out;
 }
 static inline uint16_t p16_add(uint16_t c1, uint16_t c2) {
     uint16_t r1 = p16_code_r(c1), r2 = p16_code_r(c2);
@@ -264,9 +314,15 @@ static inline void p16_fwht(int k, uint16_t * v) {
         v[i] = p16_add(a, b); v[i + half] = p16_sub(a, b);
     }
 }
+/* Balanced bent +/-1 sign diagonal D (ptlf_hadamard.v: had32_sign_mask):
+   16 ones and 16 zeros, max |WH[i]| = 8, eliminates DC bin spike while
+   preserving dot products (D^T D = I) and linearity (H*D). */
+#define PTLF_HAD32_SIGN_MASK 0x87777888U
 static inline void p16_pad_rot32(uint16_t * rot32, const uint16_t * src, size_t len) {
     if (len == 32) {
-        memcpy(rot32, src, 32 * sizeof(uint16_t));
+        for (size_t i = 0; i < 32; ++i) {
+            rot32[i] = ((PTLF_HAD32_SIGN_MASK >> i) & 1U) ? p16_neg(src[i]) : src[i];
+        }
         p16_fwht(5, rot32);
         for (size_t i = 0; i < 32; ++i) rot32[i] = p16_shift_rung(-3, rot32[i]);
         return;
@@ -276,7 +332,7 @@ static inline void p16_pad_rot32(uint16_t * rot32, const uint16_t * src, size_t 
     for (size_t i = 0; i < 32; ++i) {
         size_t m = i % period;
         size_t si = (m < len) ? m : (period - 1 - m);
-        rot32[i] = src[si];
+        rot32[i] = ((PTLF_HAD32_SIGN_MASK >> i) & 1U) ? p16_neg(src[si]) : src[si];
     }
     p16_fwht(5, rot32);
     uint16_t scale = p16_sqrt(p16_div(p16_of_pos_int((int32_t)len), p16_of_pos_int(32)));

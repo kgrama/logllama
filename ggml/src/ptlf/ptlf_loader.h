@@ -47,31 +47,44 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     const ptlf_role_t role = ptlf_classify_tensor_role(name, rank);
     const int B = ptlf_select_bpw(B_user, rank, role);
     const size_t nb = (n_cols + 31) / 32;
-    const size_t corr_len = n_cols < 32 ? n_cols : 32;
+    int k_pow2 = 0;
+    const size_t nb_pow2 = ptlf_nb_pow2(nb, &k_pow2);
 
     out->bpw = B;
     out->n_rows = n_rows;
     out->n_cols = n_cols;
     out->n_blocks_per_row = nb;
+    out->nb_pow2 = nb_pow2;
     uint16_t max_d = p16_max_r_vec(data, n_rows * n_cols);
     uint16_t max_g = gamma ? p16_max_r_vec(gamma, n_cols) : PTLF_ONE16;
     out->s_T = p16_add(p16_mul(max_d, max_g), PTLF_ONE16);
     const int is_u4 = (B <= 3);
-    out->row_scales = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
-    out->blocks     = is_u4 ? NULL : (ptlf_m32_block_t *)  calloc((n_rows && nb) ? n_rows * nb : 1, sizeof(ptlf_m32_block_t));
-    out->blocks4    = is_u4 ?        (ptlf_m32_block4_t *) calloc((n_rows && nb) ? n_rows * nb : 1, sizeof(ptlf_m32_block4_t)) : NULL;
-    out->corr_rots  = (uint16_t *) calloc(n_rows ? n_rows * 32 : 32, sizeof(uint16_t));
-    out->sum_rots   = (uint16_t *) calloc(n_rows ? n_rows * 32 : 32, sizeof(uint16_t));
+    const size_t total_blks = (n_rows && nb) ? (n_rows * nb) : 1;
+    out->row_scales  = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
+    out->blocks      = NULL;
+    out->blocks4     = is_u4 ? (ptlf_m32_block4_t *) calloc(total_blks, sizeof(ptlf_m32_block4_t)) : NULL;
+    out->qs_i8       = is_u4 ? NULL : (int8_t *) calloc(total_blks * 32, sizeof(int8_t));
+    out->scales      = (uint16_t *) calloc(total_blks, sizeof(uint16_t));
+    out->qsums       = (int16_t *) calloc(total_blks, sizeof(int16_t));
+    out->corr_modes  = (n_rows && nb) ? (uint16_t *) calloc(n_rows, sizeof(uint16_t)) : NULL;
+    out->corr_i8     = (n_rows && nb) ? (int8_t *)   calloc(n_rows * 32, sizeof(int8_t)) : NULL;
+    out->corr_scales = (n_rows && nb) ? (uint16_t *) calloc(n_rows, sizeof(uint16_t)) : NULL;
+    out->corr_qsums  = (n_rows && nb) ? (int16_t *)  calloc(n_rows, sizeof(int16_t)) : NULL;
+    out->corr_rots   = NULL;
+    out->sum_rots    = NULL;
+    (void) ptlf_m32_level_i8_table(B);
+    (void) ptlf_m32_level_i8_table(7);
+    const uint16_t inv_sq = (nb_pow2 > 1) ? p16_rsqrt(p16_of_pos_int((int32_t) nb_pow2)) : PTLF_ONE16;
 
 #ifdef _OPENMP
 #pragma omp parallel if(n_rows >= 32)
     {
 #endif
-    uint16_t * r1 = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
-    uint16_t * r2 = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
-    uint16_t * res_all = (uint16_t *) calloc(nb ? nb * 32 : 32, sizeof(uint16_t));
-    uint16_t * rhat_all = (uint16_t *) calloc(nb ? nb * 32 : 32, sizeof(uint16_t));
-    uint16_t * col_tmp = (uint16_t *) calloc(nb ? nb : 1, sizeof(uint16_t));
+    uint16_t * r1      = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
+    uint16_t * r2      = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
+    uint16_t * res_all = (uint16_t *) calloc((nb ? nb : 1) * 32, sizeof(uint16_t));
+    uint16_t * h_res   = (uint16_t *) calloc(nb_pow2 * 32, sizeof(uint16_t));
+    uint16_t * col_tmp = (uint16_t *) calloc(nb_pow2, sizeof(uint16_t));
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
@@ -87,61 +100,84 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
         out->row_scales[r] = s_r;
         for (size_t c = 0; c < n_cols; ++c) r2[c] = p16_div(r1[c], s_r);
 
-        ptlf_m32_block_t *  row_blks  = is_u4 ? NULL : (out->blocks  + r * nb);
         ptlf_m32_block4_t * row_blks4 = is_u4 ? (out->blocks4 + r * nb) : NULL;
-        uint16_t * sum_dst = out->sum_rots + r * 32;
+        int8_t   * row_i8     = is_u4 ? NULL : (out->qs_i8 + r * nb * 32);
+        uint16_t * row_scales = out->scales + r * nb;
+        int16_t  * row_qsums  = out->qsums  + r * nb;
         for (size_t b = 0; b < nb; ++b) {
             size_t off = b * 32;
             size_t len = (n_cols - off) < 32 ? (n_cols - off) : 32;
             uint16_t rot[32];
             p16_pad_rot32(rot, r2 + off, len);
             uint16_t sc = p16_max_r_vec(rot, 32);
+            row_scales[b] = sc;
+            int32_t qsum = 0;
+            uint16_t * res_b = res_all + b * 32;
             if (is_u4) {
                 row_blks4[b].len = 32;
                 row_blks4[b].scale = sc;
                 for (size_t i = 0; i < 32; ++i) {
                     ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
                     m32_set_u4(row_blks4[b].qs, i, q);
-                    uint16_t rhat = m32_dequant_elem(B, sc, q);
-                    rhat_all[b * 32 + i] = rhat;
-                    res_all[b * 32 + i] = p16_sub(rot[i], rhat);
+                    qsum += (int32_t) ptlf_m32_elem_to_i8(B, q);
+                    res_b[i] = p16_sub(rot[i], m32_dequant_elem(B, sc, q));
                 }
             } else {
-                row_blks[b].len = 32;
-                row_blks[b].scale = sc;
+                int8_t * dst_i8 = row_i8 + b * 32;
                 for (size_t i = 0; i < 32; ++i) {
                     ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
-                    row_blks[b].qs[i] = m32_pack_u8(q);
-                    uint16_t rhat = m32_dequant_elem(B, sc, q);
-                    rhat_all[b * 32 + i] = rhat;
-                    res_all[b * 32 + i] = p16_sub(rot[i], rhat);
+                    int8_t v8 = ptlf_m32_elem_to_i8(B, q);
+                    dst_i8[i] = v8;
+                    qsum += (int32_t) v8;
+                    res_b[i] = p16_sub(rot[i], m32_dequant_elem(B, sc, q));
                 }
             }
+            row_qsums[b] = (int16_t) qsum;
         }
 
-        uint16_t mean_res[32];
-        uint16_t nb_p16 = nb > 0 ? p16_of_pos_int((int32_t) nb) : PTLF_ONE16;
-        for (size_t i = 0; i < 32; ++i) {
-            for (size_t b = 0; b < nb; ++b) col_tmp[b] = rhat_all[b * 32 + i];
-            sum_dst[i] = p16_sum_n(col_tmp, nb);
-            if (i < corr_len) {
+        if (out->corr_i8 && nb > 0) {
+            for (size_t i = 0; i < 32; ++i) {
                 for (size_t b = 0; b < nb; ++b) col_tmp[b] = res_all[b * 32 + i];
-                mean_res[i] = nb > 0 ? p16_div(p16_sum_n(col_tmp, nb), nb_p16) : 0;
+                for (size_t b = nb; b < nb_pow2; ++b) col_tmp[b] = 0;
+                if (k_pow2 > 0) {
+                    p16_fwht(k_pow2, col_tmp);
+                    for (size_t m = 0; m < nb_pow2; ++m) col_tmp[m] = p16_mul(col_tmp[m], inv_sq);
+                }
+                for (size_t m = 0; m < nb_pow2; ++m) h_res[m * 32 + i] = col_tmp[m];
             }
-        }
-        uint16_t cs = p16_max_r_vec(mean_res, corr_len);
-        uint16_t * corr_dst = out->corr_rots + r * 32;
-        for (size_t i = 0; i < corr_len; ++i) {
-            ptlf_m32_elem_t q = m32_quant_elem(PTLF_CORR_BPW, cs, mean_res[i]);
-            corr_dst[i] = m32_dequant_elem(PTLF_CORR_BPW, cs, q);
+            size_t best_m = 0;
+            uint16_t best_e = 0;
+            for (size_t m = 0; m < nb_pow2; ++m) {
+                const uint16_t * hm = h_res + m * 32;
+                uint16_t sq[32];
+                for (size_t i = 0; i < 32; ++i) sq[i] = p16_mul(hm[i], hm[i]);
+                uint16_t e_m = p16_sum32(sq);
+                if (p16_code_r(e_m) > p16_code_r(best_e)) {
+                    best_e = e_m;
+                    best_m = m;
+                }
+            }
+            out->corr_modes[r] = (uint16_t) best_m;
+            const uint16_t * hm = h_res + best_m * 32;
+            uint16_t csc = p16_max_r_vec(hm, 32);
+            out->corr_scales[r] = csc;
+            int8_t * ci8 = out->corr_i8 + r * 32;
+            int32_t cqsum = 0;
+            for (size_t i = 0; i < 32; ++i) {
+                ptlf_m32_elem_t q = m32_quant_elem(7, csc, hm[i]);
+                int8_t v8 = ptlf_m32_elem_to_i8(7, q);
+                ci8[i] = v8;
+                cqsum += (int32_t) v8;
+            }
+            out->corr_qsums[r] = (int16_t) cqsum;
         }
     }
 
+    free(col_tmp);
+    free(h_res);
+    free(res_all);
     free(r1);
     free(r2);
-    free(res_all);
-    free(rhat_all);
-    free(col_tmp);
 #ifdef _OPENMP
     }
 #endif

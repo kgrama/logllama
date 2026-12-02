@@ -35,6 +35,24 @@ static inline ptlf_native_tensor_t ptlf_wrap_native_2d(const struct ggml_tensor 
     return out;
 }
 
+static inline ptlf_moe_native_tensor_t ptlf_wrap_native_3d(const struct ggml_tensor * t) {
+    ptlf_moe_native_tensor_t out = { nullptr, 0, 0, 0 };
+    if (t) {
+        out.data      = (const uint16_t *) t->data;
+        out.n_cols    = (size_t) t->ne[0];
+        out.n_rows    = (size_t) t->ne[1];
+        out.n_experts = (size_t) t->ne[2];
+    }
+    return out;
+}
+
+static inline void ptlf_pack_ggml_3d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_moe_quant_tensor_t * out) {
+    if (!t || !t->data) return;
+    out->n_rows    = (size_t) t->ne[1];
+    out->n_experts = (size_t) t->ne[2];
+    ptlf_pack_tensor_from_ptlf16_gamma(B_user, 3, name, (const uint16_t *) t->data, gamma, out->n_rows * out->n_experts, (size_t) t->ne[0], &out->flat);
+}
+
 static inline void ptlf_pack_ggml_2d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_quant_tensor_t * out) {
     if (!t || !t->data) return;
     ptlf_pack_tensor_from_ptlf16_gamma(B_user, 2, name, (const uint16_t *) t->data, gamma, (size_t) t->ne[1], (size_t) t->ne[0], out);
@@ -64,6 +82,9 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
         auto & reg = ptlf_model_registry();
         auto it = reg.find(&model);
         if (it == reg.end() || it->second->tok_embd == nullptr) {
+            (void) p16_log1p_table();
+            (void) p16_log1m_table();
+            (void) ptlf_m32_level_i8_table(7);
             pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
             const char * bpw_env = std::getenv("PTLF_BPW");
             pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 0;
@@ -72,7 +93,7 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             pm->n_ff       = (int) model.hparams.n_ff();
             pm->n_head     = (int) model.hparams.n_head();
             pm->n_head_kv  = (int) model.hparams.n_head_kv();
-            pm->head_dim   = pm->n_embd / pm->n_head;
+            pm->head_dim   = model.hparams.n_embd_head_k() ? (int) model.hparams.n_embd_head_k() : (pm->n_embd / pm->n_head);
             pm->rope_type  = (int) model.hparams.rope_type;
             pm->n_vocab    = (int) model.vocab.n_tokens();
             pm->freq_base  = model.hparams.rope_freq_base_train;
@@ -93,8 +114,10 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 dst_l.n_head_kv  = pm->n_head_kv;
                 dst_l.head_dim   = pm->head_dim;
                 dst_l.attn_scale = pm->attn_scale;
-                dst_l.attn_norm  = ptlf_load_1d_p16(src_l.attn_norm);
-                dst_l.ffn_norm   = ptlf_load_1d_p16(src_l.ffn_norm);
+                dst_l.attn_norm   = ptlf_load_1d_p16(src_l.attn_norm);
+                dst_l.ffn_norm    = ptlf_load_1d_p16(src_l.ffn_norm);
+                dst_l.attn_q_norm = ptlf_load_1d_p16(src_l.attn_q_norm);
+                dst_l.attn_k_norm = ptlf_load_1d_p16(src_l.attn_k_norm);
                 dst_l.bq = ptlf_load_1d_p16(src_l.wq_b);
                 dst_l.bk = ptlf_load_1d_p16(src_l.wk_b);
                 dst_l.bv = ptlf_load_1d_p16(src_l.wv_b);
@@ -105,15 +128,41 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 dst_l.w_gate_raw = ptlf_wrap_native_2d(src_l.ffn_gate);
                 dst_l.w_up_raw   = ptlf_wrap_native_2d(src_l.ffn_up);
                 dst_l.w_down_raw = ptlf_wrap_native_2d(src_l.ffn_down);
+                if (src_l.ffn_gate_exps && src_l.ffn_up_exps && src_l.ffn_down_exps && src_l.ffn_gate_inp) {
+                    dst_l.n_expert         = (int) src_l.ffn_gate_exps->ne[2];
+                    dst_l.n_expert_used    = (int) model.hparams.n_expert_used(l);
+                    dst_l.moe_norm_weights = (model.hparams.expert_weights_norm || model.arch == LLM_ARCH_QWEN3MOE) ? 1 : 0;
+                    dst_l.ffn_gate_inp_raw = ptlf_wrap_native_2d(src_l.ffn_gate_inp);
+                    dst_l.w_gate_exps_raw  = ptlf_wrap_native_3d(src_l.ffn_gate_exps);
+                    dst_l.w_up_exps_raw    = ptlf_wrap_native_3d(src_l.ffn_up_exps);
+                    dst_l.w_down_exps_raw  = ptlf_wrap_native_3d(src_l.ffn_down_exps);
+                    if (src_l.ffn_gate_shexp && src_l.ffn_up_shexp && src_l.ffn_down_shexp) {
+                        dst_l.w_gate_shexp_raw = ptlf_wrap_native_2d(src_l.ffn_gate_shexp);
+                        dst_l.w_up_shexp_raw   = ptlf_wrap_native_2d(src_l.ffn_up_shexp);
+                        dst_l.w_down_shexp_raw = ptlf_wrap_native_2d(src_l.ffn_down_shexp);
+                    }
+                }
                 if (pm->bpw_user > 0) {
                     dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) pm->n_head_kv, sizeof(ptlf_radix_m7_head_t));
                     ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
                     ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
                     ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", src_l.wv, dst_l.attn_norm, &dst_l.wv);
                     ptlf_pack_ggml_2d(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
-                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
-                    ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
-                    ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                    if (dst_l.n_expert > 0) {
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate_inp.weight", src_l.ffn_gate_inp, dst_l.ffn_norm, &dst_l.ffn_gate_inp);
+                        ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_gate_exps.weight", src_l.ffn_gate_exps, dst_l.ffn_norm, &dst_l.w_gate_exps);
+                        ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_up_exps.weight",   src_l.ffn_up_exps,   dst_l.ffn_norm, &dst_l.w_up_exps);
+                        ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_down_exps.weight", src_l.ffn_down_exps, nullptr,        &dst_l.w_down_exps);
+                        if (src_l.ffn_gate_shexp && src_l.ffn_up_shexp && src_l.ffn_down_shexp) {
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate_shexp.weight", src_l.ffn_gate_shexp, dst_l.ffn_norm, &dst_l.w_gate_shexp);
+                            ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up_shexp.weight",   src_l.ffn_up_shexp,   dst_l.ffn_norm, &dst_l.w_up_shexp);
+                            ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down_shexp.weight", src_l.ffn_down_shexp, &dst_l.w_down_shexp);
+                        }
+                    } else {
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
+                        ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
+                        ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                    }
                 } else {
                     dst_l.kv_heads_p16 = (ptlf_radix_p16_head_t *) calloc((size_t) pm->n_head_kv, sizeof(ptlf_radix_p16_head_t));
                 }

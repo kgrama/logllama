@@ -12,7 +12,7 @@ trap 'rm -rf "$build_dir"' EXIT
 
 cp "$spec_dir"/*.v "$build_dir"/
 cd "$build_dir"
-for f in ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats ptlf_quant ptlf_ops ptlf_kernels ptlf_graph_ffn ptlf_graph_attn ptlf_radix_kv ptlf_loader ptlf_kernel ptlf_cprint ptlf_shannon ptlf_train; do
+for f in ptlf_trib ptlf16 ptlf_hadamard ptlf_mformats ptlf_quant ptlf_ops ptlf_kernels ptlf_graph_ffn ptlf_graph_attn ptlf_radix_kv ptlf_loader ptlf_kernel ptlf_cprint ptlf_shannon ptlf_train ptlf_moe; do
     rocq compile -Q . PTLF "$f.v"
 done
 rocq compile -Q . PTLF ptlf_clemmas.v > emit.out

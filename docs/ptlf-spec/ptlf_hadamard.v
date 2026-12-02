@@ -435,3 +435,228 @@ Proof. reflexivity. Qed.
 
 Example chunk_31 : chunk_exps 31 = (4 :: 3 :: 2 :: 1 :: 0 :: nil)%nat.
 Proof. reflexivity. Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 6. Dot-product invariance and signed Hadamard (H * D)                 *)
+(* --------------------------------------------------------------------- *)
+
+Fixpoint vdot (u w : list R) : R :=
+  match u, w with
+  | a :: u', b :: w' => a * b + vdot u' w'
+  | _, _ => 0
+  end.
+
+Lemma vdot_vadd_sumsq : forall u w,
+  length u = length w ->
+  sumsq (vadd u w) = sumsq u + 2 * vdot u w + sumsq w.
+Proof.
+  intro u. induction u as [|a u IH]; intros [|b w] H; simpl in *;
+    try lia; [ring|].
+  rewrite IH by lia. ring.
+Qed.
+
+Theorem rot_vadd_h : forall k u w,
+  length u = (2 ^ k)%nat -> length w = (2 ^ k)%nat ->
+  rot k (vadd u w) = vadd (rot k u) (rot k w).
+Proof.
+  intros k u w Hu Hw. unfold rot.
+  rewrite fwht_vadd by assumption. apply vscale_vadd.
+Qed.
+
+Theorem rot_vdot : forall k u w,
+  length u = (2 ^ k)%nat -> length w = (2 ^ k)%nat ->
+  vdot (rot k u) (rot k w) = vdot u w.
+Proof.
+  intros k u w Hu Hw.
+  assert (Hlu : length (rot k u) = (2 ^ k)%nat) by (apply rot_length; exact Hu).
+  assert (Hlw : length (rot k w) = (2 ^ k)%nat) by (apply rot_length; exact Hw).
+  assert (Hsum : sumsq (vadd (rot k u) (rot k w)) = sumsq (vadd u w)).
+  { rewrite <- rot_vadd_h by assumption.
+    apply rot_sumsq. rewrite vzip_length; lia. }
+  rewrite !vdot_vadd_sumsq in Hsum by lia.
+  rewrite !rot_sumsq in Hsum by assumption.
+  lra.
+Qed.
+
+(* Diagonal +/-1 sign-flip operator D: negates selected entries. *)
+Fixpoint sign_diag (s : list bool) (v : list R) : list R :=
+  match s, v with
+  | neg :: s', a :: v' => (if neg then -a else a) :: sign_diag s' v'
+  | _, _ => []
+  end.
+
+Lemma sign_diag_length : forall s v,
+  length s = length v -> length (sign_diag s v) = length v.
+Proof.
+  intro s. induction s as [|b s IH]; intros [|a v] H; simpl in *;
+    try lia; try reflexivity.
+  f_equal. apply IH. lia.
+Qed.
+
+(* D^T D = D^2 = I. *)
+Theorem sign_diag_invol : forall s v,
+  length s = length v -> sign_diag s (sign_diag s v) = v.
+Proof.
+  intro s. induction s as [|b s IH]; intros [|a v] H; simpl in *;
+    try lia; try reflexivity.
+  f_equal; [destruct b; ring | apply IH; lia].
+Qed.
+
+Theorem sign_diag_sumsq : forall s v,
+  length s = length v -> sumsq (sign_diag s v) = sumsq v.
+Proof.
+  intro s. induction s as [|b s IH]; intros [|a v] H; simpl in *;
+    try lia; try ring.
+  rewrite IH by lia. destruct b; ring.
+Qed.
+
+Theorem sign_diag_vdot : forall s u w,
+  length s = length u -> length u = length w ->
+  vdot (sign_diag s u) (sign_diag s w) = vdot u w.
+Proof.
+  intro s. induction s as [|b s IH]; intros [|a u] [|c w] H1 H2; simpl in *;
+    try lia; try ring.
+  rewrite IH by lia. destruct b; ring.
+Qed.
+
+Theorem sign_diag_vadd : forall s u w,
+  length s = length u -> length u = length w ->
+  sign_diag s (vadd u w) = vadd (sign_diag s u) (sign_diag s w).
+Proof.
+  intro s. induction s as [|b s IH]; intros [|a u] [|c w] H1 H2; simpl in *;
+    try lia; try reflexivity.
+  f_equal; [destruct b; ring | apply IH; lia].
+Qed.
+
+Theorem sign_diag_vscale : forall s c v,
+  sign_diag s (vscale c v) = vscale c (sign_diag s v).
+Proof.
+  intro s. induction s as [|b s IH]; intros c [|a v]; simpl;
+    try reflexivity.
+  f_equal; [destruct b; ring | apply IH].
+Qed.
+
+(* Signed Walsh-Hadamard transform: srot k s v = H * (D * v). *)
+Definition srot (k : nat) (s : list bool) (v : list R) : list R :=
+  rot k (sign_diag s v).
+
+Theorem srot_length : forall k s v,
+  length s = (2 ^ k)%nat -> length v = (2 ^ k)%nat ->
+  length (srot k s v) = (2 ^ k)%nat.
+Proof.
+  intros k s v Hs Hv. unfold srot.
+  apply rot_length. rewrite sign_diag_length; lia.
+Qed.
+
+(* Parseval / L2-norm invariance of H * D. *)
+Theorem srot_sumsq : forall k s v,
+  length s = (2 ^ k)%nat -> length v = (2 ^ k)%nat ->
+  sumsq (srot k s v) = sumsq v.
+Proof.
+  intros k s v Hs Hv. unfold srot.
+  rewrite rot_sumsq by (rewrite sign_diag_length; lia).
+  apply sign_diag_sumsq. lia.
+Qed.
+
+(* Inner-product invariance of H * D: <H D u, H D w> = <u, w>. *)
+Theorem srot_vdot : forall k s u w,
+  length s = (2 ^ k)%nat -> length u = (2 ^ k)%nat -> length w = (2 ^ k)%nat ->
+  vdot (srot k s u) (srot k s w) = vdot u w.
+Proof.
+  intros k s u w Hs Hu Hw. unfold srot.
+  rewrite rot_vdot by (rewrite sign_diag_length; lia).
+  apply sign_diag_vdot; lia.
+Qed.
+
+(* Linearity of H * D (preserves rotated-domain residual addition). *)
+Theorem srot_vadd : forall k s u w,
+  length s = (2 ^ k)%nat -> length u = (2 ^ k)%nat -> length w = (2 ^ k)%nat ->
+  srot k s (vadd u w) = vadd (srot k s u) (srot k s w).
+Proof.
+  intros k s u w Hs Hu Hw. unfold srot.
+  rewrite sign_diag_vadd by lia.
+  apply rot_vadd_h; rewrite sign_diag_length; lia.
+Qed.
+
+(* Exact inverse: (H * D)^-1 = D * H. *)
+Theorem srot_inverse : forall k s v,
+  length s = (2 ^ k)%nat -> length v = (2 ^ k)%nat ->
+  sign_diag s (rot k (srot k s v)) = v.
+Proof.
+  intros k s v Hs Hv. unfold srot.
+  rewrite rot_invol by (rewrite sign_diag_length; lia).
+  apply sign_diag_invol. lia.
+Qed.
+
+(* Concrete 32-bit balanced bent sign mask PTLF_HAD32_SIGN_MASK = 0x87777888U:
+   bit i = (i_0 & i_1) ^ (i_2 & i_3) ^ i_4.
+   16 ones and 16 zeros -> DC bin (rot32[0]) of any constant vector is 0,
+   and max |WH[i]| = 8 (optimal for balanced 32-bit +/-1 sequences). *)
+Definition had32_sign_mask : Z := 2272753800%Z. (* 0x87777888 *)
+
+Definition had32_signs : list bool :=
+  map (fun i => Z.testbit had32_sign_mask (Z.of_nat i)) (seq 0 32).
+
+Theorem had32_signs_length : length had32_signs = 32%nat.
+Proof. reflexivity. Qed.
+
+Theorem had32_signs_balanced : length (filter (fun b => b) had32_signs) = 16%nat.
+Proof. vm_compute. reflexivity. Qed.
+
+Lemma fwht_0_sum : forall k v,
+  length v = (2 ^ k)%nat ->
+  hd 0 (fwht k v) = fold_right Rplus 0 v.
+Proof.
+  induction k as [|k IH]; intros v Hv.
+  - destruct v as [|a [|b v']]; simpl in *; try lia; ring.
+  - simpl in Hv. cbn [fwht].
+    set (ha := fwht k (firstn (2 ^ k) v)).
+    set (hb := fwht k (skipn (2 ^ k) v)).
+    assert (Hha : length ha = (2 ^ k)%nat) by (apply fwht_length; rewrite length_firstn; lia).
+    assert (Hhb : length hb = (2 ^ k)%nat) by (apply fwht_length; rewrite length_skipn; lia).
+    assert (Hha_ne : ha <> []) by (intro H; rewrite H in Hha; simpl in Hha; pose proof (Nat.pow_nonzero 2 k ltac:(lia)); lia).
+    assert (Hhb_ne : hb <> []) by (intro H; rewrite H in Hhb; simpl in Hhb; pose proof (Nat.pow_nonzero 2 k ltac:(lia)); lia).
+    destruct ha as [|a ha'] eqn:Eha; [contradiction|].
+    destruct hb as [|b hb'] eqn:Ehb; [contradiction|].
+    simpl.
+    assert (Ha : a = fold_right Rplus 0 (firstn (2 ^ k) v)).
+    { replace a with (hd 0 (a :: ha')) by reflexivity.
+      rewrite <- Eha. apply IH. rewrite length_firstn; lia. }
+    assert (Hb : b = fold_right Rplus 0 (skipn (2 ^ k) v)).
+    { replace b with (hd 0 (b :: hb')) by reflexivity.
+      rewrite <- Ehb. apply IH. rewrite length_skipn; lia. }
+    rewrite Ha, Hb.
+    rewrite <- (firstn_skipn (2 ^ k) v) at 3.
+    clear. induction (firstn (2 ^ k) v) as [|x xs IHxs]; simpl; [ring | rewrite <- IHxs; ring].
+Qed.
+
+Lemma fold_sign_repeat : forall s c,
+  fold_right Rplus 0 (sign_diag s (repeat c (length s))) =
+  (INR (length (filter negb s)) - INR (length (filter (fun b => b) s))) * c.
+Proof.
+  induction s as [|b s IH]; intro c; cbn [length repeat sign_diag filter fold_right]; [simpl; ring|].
+  rewrite IH. destruct b; cbn [filter negb length]; rewrite ?S_INR; ring.
+Qed.
+
+Theorem had32_dc_zero : forall c,
+  hd 0 (srot 5 had32_signs (repeat c 32)) = 0.
+Proof.
+  intro c. unfold srot, rot, vscale.
+  set (w := fwht 5 (sign_diag had32_signs (repeat c 32))).
+  assert (Hwlen : length w = 32%nat).
+  { unfold w. replace 32%nat with (2 ^ 5)%nat by reflexivity.
+    apply fwht_length. rewrite sign_diag_length; [apply repeat_length|].
+    rewrite had32_signs_length, repeat_length. reflexivity. }
+  destruct w as [|w0 w'] eqn:Ew; [simpl in Hwlen; lia|].
+  simpl.
+  assert (Hw0 : w0 = fold_right Rplus 0 (sign_diag had32_signs (repeat c 32))).
+  { replace w0 with (hd 0 (w0 :: w')) by reflexivity.
+    rewrite <- Ew. unfold w. apply fwht_0_sum.
+    rewrite sign_diag_length; [apply repeat_length|].
+    rewrite had32_signs_length, repeat_length. reflexivity. }
+  rewrite Hw0.
+  replace 32%nat with (length had32_signs) by reflexivity.
+  rewrite fold_sign_repeat.
+  assert (Hpos : length (filter negb had32_signs) = 16%nat) by (vm_compute; reflexivity).
+  rewrite Hpos, had32_signs_balanced. ring.
+Qed.
