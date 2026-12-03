@@ -81,6 +81,13 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES
     set_source_files_properties(ptlf_load.cpp PROPERTIES COMPILE_OPTIONS "-march=native")
 endif()
 
+if (GGML_CUDA)
+    enable_language(CUDA)
+    target_sources(llama PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src/ptlf/ptlf_cuda_runtime.cu)
+    target_include_directories(llama PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src/ptlf)
+    target_compile_definitions(llama PUBLIC PTLF_HAVE_CUDA=1)
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

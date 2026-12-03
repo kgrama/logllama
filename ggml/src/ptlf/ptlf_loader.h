@@ -55,10 +55,43 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     out->n_cols = n_cols;
     out->n_blocks_per_row = nb;
     out->nb_pow2 = nb_pow2;
+    (void) ptlf_m32_level_i8_table(B);
+    (void) ptlf_m32_level_i8_table(7);
+
+#if defined(PTLF_HAVE_CUDA)
+    if (B >= 4 && n_rows > 0 && nb > 0 && ptlf_cuda_enabled()) {
+        int8_t   * key_i8 = (int8_t *) calloc(1, 1);
+        uint16_t * key_sc = (uint16_t *) calloc(1, sizeof(uint16_t));
+        uint16_t s_T_gpu = PTLF_ONE16;
+        if (key_i8 && key_sc &&
+            ptlf_cuda_pack_weights_gpu(key_i8, data, gamma, ptlf_m32_level_i8_table(B), n_rows, n_cols, B, &s_T_gpu)) {
+            out->s_T         = s_T_gpu;
+            out->row_scales  = NULL;
+            out->blocks      = NULL;
+            out->blocks4     = NULL;
+            out->qs_i8       = key_i8;
+            out->scales      = key_sc;
+            out->qsums       = NULL;
+            out->corr_k      = 0;
+            out->corr_modes  = NULL;
+            out->corr_i8     = NULL;
+            out->corr_scales = NULL;
+            out->corr_qsums  = NULL;
+            out->corr_rots   = NULL;
+            out->sum_rots    = NULL;
+            out->amx_b       = NULL;
+            return;
+        }
+        free(key_i8);
+        free(key_sc);
+    }
+#endif
+
     uint16_t max_d = p16_max_r_vec(data, n_rows * n_cols);
     uint16_t max_g = gamma ? p16_max_r_vec(gamma, n_cols) : PTLF_ONE16;
     out->s_T = p16_add(p16_mul(max_d, max_g), PTLF_ONE16);
-    const int corr_k = (B <= 3) ? 4 : 1;
+    // Residual Hadamard correlation modes are only needed for low-bit widths (B <= 3).
+    const int corr_k = (B <= 3) ? 4 : 0;
     const size_t total_blks = (n_rows && nb) ? (n_rows * nb) : 1;
     out->row_scales  = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
     out->blocks      = NULL;
@@ -67,15 +100,13 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     out->scales      = (uint16_t *) calloc(total_blks, sizeof(uint16_t));
     out->qsums       = (int16_t *) calloc(total_blks, sizeof(int16_t));
     out->corr_k      = corr_k;
-    out->corr_modes  = (n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
-    out->corr_i8     = (n_rows && nb) ? (int8_t *)   calloc(n_rows * (size_t) corr_k * 32, sizeof(int8_t)) : NULL;
-    out->corr_scales = (n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
-    out->corr_qsums  = (n_rows && nb) ? (int16_t *)  calloc(n_rows * (size_t) corr_k, sizeof(int16_t)) : NULL;
+    out->corr_modes  = (corr_k > 0 && n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
+    out->corr_i8     = (corr_k > 0 && n_rows && nb) ? (int8_t *)   calloc(n_rows * (size_t) corr_k * 32, sizeof(int8_t)) : NULL;
+    out->corr_scales = (corr_k > 0 && n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
+    out->corr_qsums  = (corr_k > 0 && n_rows && nb) ? (int16_t *)  calloc(n_rows * (size_t) corr_k, sizeof(int16_t)) : NULL;
     out->corr_rots   = NULL;
     out->sum_rots    = NULL;
     out->amx_b       = NULL;
-    (void) ptlf_m32_level_i8_table(B);
-    (void) ptlf_m32_level_i8_table(7);
     const uint16_t inv_sq = (nb_pow2 > 1) ? p16_rsqrt(p16_of_pos_int((int32_t) nb_pow2)) : PTLF_ONE16;
 
 #ifdef _OPENMP
@@ -84,10 +115,10 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
 #endif
     uint16_t * r1      = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
     uint16_t * r2      = (uint16_t *) calloc(n_cols ? n_cols : 1, sizeof(uint16_t));
-    uint16_t * res_all = (uint16_t *) calloc((nb ? nb : 1) * 32, sizeof(uint16_t));
-    uint16_t * h_res   = (uint16_t *) calloc(nb_pow2 * 32, sizeof(uint16_t));
-    uint16_t * col_tmp = (uint16_t *) calloc(nb_pow2, sizeof(uint16_t));
-    uint16_t * mode_e  = (uint16_t *) calloc(nb_pow2, sizeof(uint16_t));
+    uint16_t * res_all = (corr_k > 0) ? (uint16_t *) calloc((nb ? nb : 1) * 32, sizeof(uint16_t)) : NULL;
+    uint16_t * h_res   = (corr_k > 0) ? (uint16_t *) calloc(nb_pow2 * 32, sizeof(uint16_t)) : NULL;
+    uint16_t * col_tmp = (corr_k > 0) ? (uint16_t *) calloc(nb_pow2, sizeof(uint16_t)) : NULL;
+    uint16_t * mode_e  = (corr_k > 0) ? (uint16_t *) calloc(nb_pow2, sizeof(uint16_t)) : NULL;
 
 #ifdef _OPENMP
 #pragma omp for schedule(static)
@@ -114,14 +145,16 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
             uint16_t sc = p16_max_r_vec(rot, 32);
             row_scales[b] = sc;
             int32_t qsum = 0;
-            uint16_t * res_b = res_all + b * 32;
+            uint16_t * res_b = res_all ? (res_all + b * 32) : NULL;
             int8_t * dst_i8 = row_i8 + b * 32;
             for (size_t i = 0; i < 32; ++i) {
                 ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
                 int8_t v8 = ptlf_m32_elem_to_i8(B, q);
                 dst_i8[i] = v8;
                 qsum += (int32_t) v8;
-                res_b[i] = p16_sub(rot[i], m32_dequant_elem(B, sc, q));
+                if (res_b) {
+                    res_b[i] = p16_sub(rot[i], m32_dequant_elem(B, sc, q));
+                }
             }
             row_qsums[b] = (int16_t) qsum;
         }

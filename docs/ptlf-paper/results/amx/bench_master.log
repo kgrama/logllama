@@ -1,0 +1,213 @@
+============================================================
+[12:49:22] START MODEL: Qwen/Qwen3-8B
+============================================================
+--- PTLF16 (p) already done (Qwen/Qwen3-8B) ---
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       5.0566 ±    1.7942       0.01106 ±    0.01223       0.00541 ±    0.00164     2.848 ±  0.823 %    95.238 ±  2.705 %
+
+
+--- PTLF m7 PPL + KLD (Qwen/Qwen3-8B) ---
+M7 rc=0
+1.08.060.901 I kl_divergence: 27.88 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       5.0744 ±    1.7953       0.01456 ±    0.01498       0.01817 ±    0.00533     4.871 ±  1.265 %    90.476 ±  3.728 %
+
+
+--- PTLF m5 PPL + KLD (Qwen/Qwen3-8B) ---
+M5 rc=0
+1.08.247.930 I kl_divergence: 27.96 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.8099 ±    1.6838      -0.03897 ±    0.02844       0.03435 ±    0.00991     5.891 ±  1.042 %    92.063 ±  3.433 %
+
+
+--- PTLF m3 PPL + KLD (Qwen/Qwen3-8B) ---
+M3 rc=0
+1.55.040.621 I kl_divergence: 69.30 seconds per pass - ETA 0.07 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       7.8107 ±    3.1087       0.44586 ±    0.11259       0.41318 ±    0.11119    16.921 ±  2.020 %    77.778 ±  5.280 %
+
+
+--- ptlf-train 3 steps (Qwen/Qwen3-8B) ---
+TRAIN rc=0
+create_tensor: loading tensor blk.35.ffn_gate.input_scale
+create_tensor: loading tensor blk.35.ffn_down.input_scale
+create_tensor: loading tensor blk.35.ffn_up.input_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 398 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 15622.59 MiB
+.......................................................................................
+ptlf-train: model=./models/Qwen_Qwen3-8B/model-PTLF16.gguf layers=36 embd=4096 vocab=151936 tokens=299078 seq=4 steps=3 opt=adamw repeat=1 lr=0.0001 threads=16 inplace=0
+step 1/3 | loss = 440.9882 (ptlf16=18942)
+step 2/3 | loss = 499.0958 (ptlf16=18994)
+step 3/3 | loss = 30.9543 (ptlf16=17826)
+[12:58:43] DONE MODEL: Qwen/Qwen3-8B
+============================================================
+[12:58:43] START MODEL: meta-llama/Llama-3.1-8B-Instruct
+============================================================
+--- Downloading meta-llama/Llama-3.1-8B-Instruct ---
+FAIL download meta-llama/Llama-3.1-8B-Instruct (rc=1)
+    return _hf_hub_download_to_local_dir(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "./venv/lib/python3.12/site-packages/huggingface_hub/file_download.py", line 1422, in _hf_hub_download_to_local_dir
+    _raise_on_head_call_error(head_call_error, force_download, local_files_only)
+  File "./venv/lib/python3.12/site-packages/huggingface_hub/file_download.py", line 1971, in _raise_on_head_call_error
+    raise head_call_error
+huggingface_hub.errors.GatedRepoError: 403 Client Error. (Request ID: Root=1-6b101604-07d8c447441f94f746c48494;90a059d5-4d6e-4ca5-bb79-bd42dc5aa277)
+
+Cannot access gated repo for url https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/resolve/0e9e39f249a16976918f6564b8830bc894c89659/.gitattributes.
+Access to model meta-llama/Llama-3.1-8B-Instruct is restricted and you are not in the authorized list. Visit https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct to ask for access.
+============================================================
+[12:58:44] START MODEL: Qwen/Qwen3-14B
+============================================================
+--- Downloading Qwen/Qwen3-14B ---
+--- Converting Qwen/Qwen3-14B to F16 GGUF ---
+--- Converting Qwen/Qwen3-14B F16 -> PTLF16 ---
+--- F16 baseline PPL + logits (Qwen/Qwen3-14B) ---
+F16 rc=0
+0.20.047.785 I perplexity: 5.21 seconds per pass - ETA 0.00 minutes
+0.20.067.255 I Final estimate: PPL = 4.8569 +/- 1.63921
+--- PTLF16 (p) PPL + KLD (Qwen/Qwen3-14B) ---
+P16 rc=0
+0.32.070.482 I kl_divergence: 28.71 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.6900 ±    1.5818      -0.03498 ±    0.01615       0.01640 ±    0.00299     3.163 ±  0.497 %    95.238 ±  2.705 %
+
+
+--- PTLF m7 PPL + KLD (Qwen/Qwen3-14B) ---
+M7 rc=0
+1.58.945.341 I kl_divergence: 49.25 seconds per pass - ETA 0.05 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.7086 ±    1.5968      -0.03103 ±    0.01775       0.01361 ±    0.00340     3.768 ±  0.828 %    96.825 ±  2.227 %
+
+
+--- PTLF m5 PPL + KLD (Qwen/Qwen3-14B) ---
+M5 rc=0
+1.58.832.577 I kl_divergence: 49.51 seconds per pass - ETA 0.05 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.5269 ±    1.4608      -0.07038 ±    0.03859       0.02356 ±    0.00552     3.736 ±  0.755 %    95.238 ±  2.705 %
+
+
+--- PTLF m3 PPL + KLD (Qwen/Qwen3-14B) ---
+M3 rc=0
+3.31.159.581 I kl_divergence: 131.98 seconds per pass - ETA 0.13 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       7.6981 ±    2.8935       0.46056 ±    0.17530       0.52439 ±    0.14783    26.089 ±  5.117 %    71.429 ±  5.737 %
+
+
+--- ptlf-train 3 steps (Qwen/Qwen3-14B) ---
+TRAIN rc=0
+create_tensor: loading tensor blk.39.ffn_gate.input_scale
+create_tensor: loading tensor blk.39.ffn_down.input_scale
+create_tensor: loading tensor blk.39.ffn_up.input_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 442 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 28168.31 MiB
+............................................................................................
+ptlf-train: model=./models/Qwen_Qwen3-14B/model-PTLF16.gguf layers=40 embd=5120 vocab=151936 tokens=299078 seq=4 steps=3 opt=adamw repeat=1 lr=0.0001 threads=16 inplace=0
+step 1/3 | loss = 1672.4288 (ptlf16=19502)
+step 2/3 | loss = 188.9726 (ptlf16=18586)
+step 3/3 | loss = 16.1236 (ptlf16=17552)
+[13:22:29] DONE MODEL: Qwen/Qwen3-14B
+============================================================
+[13:22:29] START MODEL: openai/gpt-oss-20b
+============================================================
+--- Downloading openai/gpt-oss-20b ---
+--- Converting openai/gpt-oss-20b to F16 GGUF ---
+--- Converting openai/gpt-oss-20b F16 -> PTLF16 ---
+FAIL f16_to_ptlf16 openai/gpt-oss-20b (rc=1)
+  File "./f16_to_ptlf16.py", line 65, in main
+    writer.add_tensor(t.name, raw, raw_shape=t.shape[::-1], raw_dtype=t.tensor_type)
+  File "./logllama/gguf-py/gguf/gguf_writer.py", line 403, in add_tensor
+    self.add_tensor_info(name, shape, tensor.dtype, tensor.nbytes, raw_dtype=raw_dtype)
+  File "./logllama/gguf-py/gguf/gguf_writer.py", line 368, in add_tensor_info
+    tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "./logllama/gguf-py/gguf/quants.py", line 24, in quant_shape_from_byte_shape
+    raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({type_size})")
+ValueError: Quantized tensor bytes per row (2880) is not a multiple of MXFP4 type size (17)
+============================================================
+[13:24:16] START MODEL: google/gemma-4-26B-A4B-it
+============================================================
+--- Downloading google/gemma-4-26B-A4B-it ---
+--- Converting google/gemma-4-26B-A4B-it to F16 GGUF ---
+--- Converting google/gemma-4-26B-A4B-it F16 -> PTLF16 ---
+--- F16 baseline PPL + logits (google/gemma-4-26B-A4B-it) ---
+F16 rc=0
+0.06.153.504 I perplexity: 2.14 seconds per pass - ETA 0.00 minutes
+0.06.204.468 I Final estimate: PPL = 98551.9587 +/- 86963.85478
+--- PTLF16 (p) PPL + KLD (google/gemma-4-26B-A4B-it) ---
+./run_ptlf_bench.sh: line 23: 12913 Aborted                 (core dumped) "$LLAMA_PPL" -m "$p16" -f "$DATA" --chunks 1 -c 128 -t 16 --kl-divergence-base "$logits" --kl-divergence > "$RES/${tag}_p16.log" 2>&1
+P16 rc=134
+./logllama/build/bin/libllama-common.so.1(_ZN18common_init_resultC1ER13common_paramsb+0x85)[0x7b3307ca0925]
+./logllama/build/bin/libllama-common.so.1(_Z23common_init_from_paramsR13common_paramsb+0x4c)[0x7b3307ca24bc]
+./logllama/build/bin/libllama-perplexity-impl.so(_Z16llama_perplexityiPPc+0x140)[0x7b330836f2d0]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x7b330802a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7b330802a28b]
+./logllama/build/bin/llama-perplexity(+0x1095)[0x6334dc630095]
+--- PTLF m7 PPL + KLD (google/gemma-4-26B-A4B-it) ---
+./run_ptlf_bench.sh: line 93: 12924 Aborted                 (core dumped) PTLF_BPW=$bpw "$LLAMA_PPL" -m "$p16" -f "$DATA" --chunks 1 -c 128 -t 16 --kl-divergence-base "$logits" --kl-divergence > "$RES/${tag}_m${bpw}.log" 2>&1
+M7 rc=134
+./logllama/build/bin/libllama-common.so.1(_ZN18common_init_resultC1ER13common_paramsb+0x85)[0x72dfb64a0925]
+./logllama/build/bin/libllama-common.so.1(_Z23common_init_from_paramsR13common_paramsb+0x4c)[0x72dfb64a24bc]
+./logllama/build/bin/libllama-perplexity-impl.so(_Z16llama_perplexityiPPc+0x140)[0x72dfb6a702d0]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x72dfb682a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x72dfb682a28b]
+./logllama/build/bin/llama-perplexity(+0x1095)[0x562f29ce1095]
+--- PTLF m5 PPL + KLD (google/gemma-4-26B-A4B-it) ---
+./run_ptlf_bench.sh: line 93: 12934 Aborted                 (core dumped) PTLF_BPW=$bpw "$LLAMA_PPL" -m "$p16" -f "$DATA" --chunks 1 -c 128 -t 16 --kl-divergence-base "$logits" --kl-divergence > "$RES/${tag}_m${bpw}.log" 2>&1
+M5 rc=134
+./logllama/build/bin/libllama-common.so.1(_ZN18common_init_resultC1ER13common_paramsb+0x85)[0x764f434a0925]
+./logllama/build/bin/libllama-common.so.1(_Z23common_init_from_paramsR13common_paramsb+0x4c)[0x764f434a24bc]
+./logllama/build/bin/libllama-perplexity-impl.so(_Z16llama_perplexityiPPc+0x140)[0x764f43b542d0]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x764f4382a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x764f4382a28b]
+./logllama/build/bin/llama-perplexity(+0x1095)[0x55f9893e8095]
+--- PTLF m3 PPL + KLD (google/gemma-4-26B-A4B-it) ---
+./run_ptlf_bench.sh: line 93: 12944 Aborted                 (core dumped) PTLF_BPW=$bpw "$LLAMA_PPL" -m "$p16" -f "$DATA" --chunks 1 -c 128 -t 16 --kl-divergence-base "$logits" --kl-divergence > "$RES/${tag}_m${bpw}.log" 2>&1
+M3 rc=134
+./logllama/build/bin/libllama-common.so.1(_ZN18common_init_resultC1ER13common_paramsb+0x85)[0x6ffc2eea0925]
+./logllama/build/bin/libllama-common.so.1(_Z23common_init_from_paramsR13common_paramsb+0x4c)[0x6ffc2eea24bc]
+./logllama/build/bin/libllama-perplexity-impl.so(_Z16llama_perplexityiPPc+0x140)[0x6ffc2f5b72d0]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x6ffc2f22a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x6ffc2f22a28b]
+./logllama/build/bin/llama-perplexity(+0x1095)[0x5578b6762095]
+--- ptlf-train 3 steps (google/gemma-4-26B-A4B-it) ---
+./run_ptlf_bench.sh: line 23: 12956 Aborted                 (core dumped) "$PTLF_TRAIN" -m "$p16" -f "$DATA" --repeat --steps 3 --seq 4 --lr 1e-4 --opt adamw -t 16 > "$RES/${tag}_train.log" 2>&1
+TRAIN rc=134
+./logllama/build/bin/libllama.so.1(_ZN16llama_model_base13create_tensorER18llama_model_loaderRK11LLM_TN_IMPLRKSt16initializer_listIlEi+0x7b)[0x7e3994b8437b]
+./logllama/build/bin/libllama.so.1(_ZN18llama_model_gemma417load_arch_tensorsER18llama_model_loader+0xbc5)[0x7e39949e9965]
+./logllama/build/bin/libllama.so.1(_ZN16llama_model_base12load_tensorsER18llama_model_loader+0xe43)[0x7e3994b97dd3]
+./logllama/build/bin/libllama.so.1(+0x266ceb)[0x7e3994a66ceb]
+./logllama/build/bin/libllama.so.1(+0x267dd5)[0x7e3994a67dd5]
+./logllama/build/bin/libllama.so.1(llama_model_load_from_file+0xcd)[0x7e3994a6817d]
+./logllama/build/bin/ptlf-train(+0x2e0b)[0x59d492315e0b]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x7e399402a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7e399402a28b]
+./logllama/build/bin/ptlf-train(+0x4f25)[0x59d492317f25]
+[13:37:54] DONE MODEL: google/gemma-4-26B-A4B-it
+============================================================
+[13:37:54] START MODEL: Qwen/Qwen3.8-27B
+============================================================
+--- Downloading Qwen/Qwen3.8-27B ---
+--- Converting Qwen/Qwen3.8-27B to F16 GGUF ---
+--- Converting Qwen/Qwen3.8-27B F16 -> PTLF16 ---
+--- F16 baseline PPL + logits (Qwen/Qwen3.8-27B) ---
+F16 rc=0
+0.46.395.015 I perplexity: 10.15 seconds per pass - ETA 0.00 minutes
+0.46.413.605 I Final estimate: PPL = 4.5416 +/- 1.24944
+--- PTLF16 (p) PPL + KLD (Qwen/Qwen3.8-27B) ---
+./run_ptlf_bench.sh: line 23: 14149 Aborted                 (core dumped) "$LLAMA_PPL" -m "$p16" -f "$DATA" --chunks 1 -c 128 -t 16 --kl-divergence-base "$logits" --kl-divergence > "$RES/${tag}_p16.log" 2>&1
+P16 rc=134
+./logllama/build/bin/libllama-common.so.1(_ZN18common_init_resultC1ER13common_paramsb+0x85)[0x72003d0a0925]
+./logllama/build/bin/libllama-common.so.1(_Z23common_init_from_paramsR13common_paramsb+0x4c)[0x72003d0a24bc]
+./logllama/build/bin/libllama-perplexity-impl.so(_Z16llama_perplexityiPPc+0x140)[0x72003d6cd2d0]
+/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x72003d42a1ca]
+/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x72003d42a28b]
+./logllama/build/bin/llama-perplexity(+0x1095)[0x62b89efc3095]
+--- PTLF m7 PPL + KLD (Qwen/Qwen3.8-27B) ---

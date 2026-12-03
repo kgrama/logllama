@@ -1,4 +1,4 @@
-PAPER = ptlf_arxiv
+PAPER = ptlf_arxiv_v2
 
 all: $(PAPER).pdf
 

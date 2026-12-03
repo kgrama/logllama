@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF.
 #include "llama.h"
+#include "gguf.h"
 #include "ptlf_load.h"
 #ifdef _OPENMP
 #include <omp.h>
@@ -16,12 +17,15 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -82,10 +86,105 @@ static void print_usage(const char * prog) {
     fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--mllog] [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
 }
 
+static int ptlf_write_param_to_gguf(FILE * fp, struct gguf_context * gctx, size_t data_off, const char * name, const ptlf_train_param_t * p, std::vector<uint16_t> & row_buf) {
+    if (!p || !p->w || p->n == 0) return 1;
+    const int64_t tid = gguf_find_tensor(gctx, name);
+    if (tid < 0) return 1;
+    const size_t off = data_off + gguf_get_tensor_offset(gctx, tid);
+    if (fseeko(fp, (off_t) off, SEEK_SET) != 0) return 0;
+    if (!p->rotated || p->n_cols == 0) {
+        return fwrite(p->w, sizeof(uint16_t), p->n, fp) == p->n ? 1 : 0;
+    }
+    if (row_buf.size() < p->n_cols) row_buf.resize(p->n_cols);
+    for (size_t r = 0; r < p->n_rows; ++r) {
+        ptlf_had32_inv_row(row_buf.data(), p->w + r * p->n_cols, p->n_cols);
+        if (fwrite(row_buf.data(), sizeof(uint16_t), p->n_cols, fp) != p->n_cols) return 0;
+    }
+    return 1;
+}
+
+static int ptlf_save_checkpoint_gguf(const char * src_path, const char * dst_path, const ptlf_train_model_t * tm) {
+    if (!src_path || !dst_path || !tm) return 0;
+    if (strcmp(src_path, dst_path) != 0) {
+        FILE * fin = fopen(src_path, "rb");
+        if (!fin) return 0;
+        FILE * fout = fopen(dst_path, "wb");
+        if (!fout) { fclose(fin); return 0; }
+        std::vector<char> buf(16 * 1024 * 1024);
+        size_t nr = 0;
+        while ((nr = fread(buf.data(), 1, buf.size(), fin)) > 0) {
+            if (fwrite(buf.data(), 1, nr, fout) != nr) {
+                fclose(fin); fclose(fout); return 0;
+            }
+        }
+        fclose(fin);
+        fclose(fout);
+    }
+
+    struct gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ nullptr };
+    struct gguf_context * gctx = gguf_init_from_file(dst_path, gp);
+    if (!gctx) return 0;
+    const size_t data_off = gguf_get_data_offset(gctx);
+
+    FILE * fp = fopen(dst_path, "r+b");
+    if (!fp) { gguf_free(gctx); return 0; }
+
+    std::vector<uint16_t> row_buf;
+    int ok = 1;
+    ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "token_embd.weight",  &tm->tok_embd,    row_buf);
+    ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "output_norm.weight", &tm->output_norm, row_buf);
+    ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "output.weight",      &tm->output_w,    row_buf);
+
+    char tname[128];
+    for (int l = 0; l < tm->n_layer && ok; ++l) {
+        const ptlf_train_layer_t * ly = &tm->layers[l];
+        auto save_l = [&](const char * suffix, const ptlf_train_param_t * p) {
+            snprintf(tname, sizeof(tname), "blk.%d.%s", l, suffix);
+            return ptlf_write_param_to_gguf(fp, gctx, data_off, tname, p, row_buf);
+        };
+        ok &= save_l("attn_norm.weight",       &ly->attn_norm);
+        ok &= save_l("attn_q_norm.weight",     &ly->attn_q_norm);
+        ok &= save_l("attn_k_norm.weight",     &ly->attn_k_norm);
+        ok &= save_l("attn_q.weight",          &ly->wq);
+        ok &= save_l("attn_k.weight",          &ly->wk);
+        ok &= save_l("attn_v.weight",          &ly->wv);
+        ok &= save_l("attn_output.weight",     &ly->wo);
+        ok &= save_l("attn_q.bias",            &ly->bq);
+        ok &= save_l("attn_k.bias",            &ly->bk);
+        ok &= save_l("attn_v.bias",            &ly->bv);
+        ok &= save_l("ffn_norm.weight",        &ly->ffn_norm);
+        ok &= save_l("ffn_gate.weight",        &ly->w_gate);
+        ok &= save_l("ffn_up.weight",          &ly->w_up);
+        ok &= save_l("ffn_down.weight",        &ly->w_down);
+        ok &= save_l("ffn_gate_inp.weight",    &ly->ffn_gate_inp);
+        ok &= save_l("ffn_gate_inp.bias",      &ly->ffn_gate_inp_b);
+        ok &= save_l("ffn_gate_exps.weight",   &ly->w_gate_exps);
+        ok &= save_l("ffn_up_exps.weight",     &ly->w_up_exps);
+        ok &= save_l("ffn_down_exps.weight",   &ly->w_down_exps);
+        ok &= save_l("ffn_gate_exps.bias",     &ly->w_gate_exps_b);
+        ok &= save_l("ffn_up_exps.bias",       &ly->w_up_exps_b);
+        ok &= save_l("ffn_down_exps.bias",     &ly->w_down_exps_b);
+        ok &= save_l("ffn_gate_shexp.weight",  &ly->w_gate_shexp);
+        ok &= save_l("ffn_up_shexp.weight",    &ly->w_up_shexp);
+        ok &= save_l("ffn_down_shexp.weight",  &ly->w_down_shexp);
+        ok &= save_l("attn_qkv.weight",        &ly->wqkv);
+        ok &= save_l("attn_gate.weight",       &ly->wqkv_gate);
+        ok &= save_l("ssm_beta.weight",        &ly->ssm_beta);
+        ok &= save_l("ssm_alpha.weight",       &ly->ssm_alpha);
+        ok &= save_l("ssm_ba.weight",          &ly->ssm_ba);
+        ok &= save_l("ssm_out.weight",         &ly->ssm_out);
+    }
+
+    fclose(fp);
+    gguf_free(gctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string data_path;
     std::string eval_path;
+    std::string save_out_path;
     int steps = 10;
     int seq_len = 8;
     float lr = 1e-4f;
@@ -97,12 +196,16 @@ int main(int argc, char ** argv) {
     int eval_batches = 4;
     float target_loss = 0.0f;
     int use_mllog = 0;
+    uint64_t seed = 0;
+    int has_seed = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-m" && i + 1 < argc) model_path = argv[++i];
         else if (arg == "-f" && i + 1 < argc) data_path = argv[++i];
         else if (arg == "--eval-file" && i + 1 < argc) eval_path = argv[++i];
+        else if (arg == "--save-out" && i + 1 < argc) save_out_path = argv[++i];
+        else if (arg == "--seed" && i + 1 < argc) { seed = (uint64_t) std::strtoull(argv[++i], nullptr, 10); has_seed = 1; }
         else if (arg == "--eval-every" && i + 1 < argc) eval_every = std::atoi(argv[++i]);
         else if (arg == "--eval-batches" && i + 1 < argc) eval_batches = std::atoi(argv[++i]);
         else if (arg == "--target-loss" && i + 1 < argc) target_loss = std::strtof(argv[++i], nullptr);
@@ -132,6 +235,7 @@ int main(int argc, char ** argv) {
 
     llama_backend_init();
     llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
     if (!model) {
         fprintf(stderr, "error: failed to load model %s\n", model_path.c_str());
@@ -199,7 +303,23 @@ int main(int argc, char ** argv) {
     mllog_event(use_mllog, "init_stop", "null");
     mllog_event(use_mllog, "run_start", "null");
 
-    auto run_eval = [&](int step_idx) -> float {
+    const auto t_run_start = std::chrono::steady_clock::now();
+    auto elapsed_sec = [&]() -> double {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_run_start).count();
+    };
+
+    std::vector<size_t> batch_offs;
+    const size_t n_batches_avail = (n_tok > (size_t) seq_len + 1) ? ((n_tok - 1) / (size_t) seq_len) : 1;
+    batch_offs.reserve(n_batches_avail);
+    for (size_t bi = 0; bi < n_batches_avail; ++bi) {
+        batch_offs.push_back(bi * (size_t) seq_len);
+    }
+    if (has_seed && !repeat_seq && batch_offs.size() > 1) {
+        std::mt19937_64 rng(seed);
+        std::shuffle(batch_offs.begin(), batch_offs.end(), rng);
+    }
+
+    auto run_eval = [&](int step_idx, size_t tokens_done) -> float {
         if (eval_toks.empty()) return 0.0f;
         int nb = eval_batches > 0 ? eval_batches : 1;
         float sum_loss = 0.0f;
@@ -209,7 +329,9 @@ int main(int argc, char ** argv) {
             sum_loss += ptlf16_decode_f32_once(eloss_p16);
         }
         float avg = sum_loss / (float) nb;
-        printf("eval step %d | eval_loss = %.4f\n", step_idx, avg);
+        float ppl = std::exp(avg);
+        printf("eval step %d | tokens = %zu | elapsed_s = %.2f | eval_loss = %.4f | eval_ppl = %.4f\n",
+               step_idx, tokens_done, elapsed_sec(), avg, ppl);
         char vbuf[64], mbuf[96];
         snprintf(vbuf, sizeof(vbuf), "%.6f", avg);
         snprintf(mbuf, sizeof(mbuf), "{\"samples_count\": %d}", step_idx);
@@ -219,27 +341,47 @@ int main(int argc, char ** argv) {
     };
 
     if (!eval_toks.empty()) {
-        run_eval(0);
+        run_eval(0, 0);
     }
 
     int converged = 0;
+    size_t tokens_processed = 0;
     for (int s = 0; s < steps; ++s) {
-        size_t off = repeat_seq ? 0 : (((size_t) s * (size_t) seq_len) % (size_t) (n_tok - seq_len - 1));
+        size_t off = repeat_seq ? 0 : batch_offs[(size_t) s % batch_offs.size()];
         const int32_t * x_toks = toks.data() + off;
         const int32_t * y_toks = toks.data() + off + 1;
         uint16_t loss_p16 = ptlf_train_step(tm, x_toks, y_toks, (size_t) seq_len, lr_p16, wd_p16);
+        tokens_processed += (size_t) seq_len;
         float loss_f32 = ptlf16_decode_f32_once(loss_p16);
-        printf("step %d/%d | loss = %.4f (ptlf16=%u)\n", s + 1, steps, loss_f32, (unsigned) loss_p16);
+        printf("step %d/%d | tokens = %zu | elapsed_s = %.2f | loss = %.4f | ppl = %.4f (ptlf16=%u)\n",
+               s + 1, steps, tokens_processed, elapsed_sec(), loss_f32, std::exp(loss_f32), (unsigned) loss_p16);
         fflush(stdout);
         if (!eval_toks.empty() && eval_every > 0 && ((s + 1) % eval_every == 0 || s + 1 == steps)) {
-            float ev = run_eval(s + 1);
+            float ev = run_eval(s + 1, tokens_processed);
             if (target_loss > 0.0f && ev <= target_loss) {
                 converged = 1;
+                printf("TARGET_REACHED | seed=%llu | step=%d | tokens=%zu | elapsed_s=%.2f | eval_loss=%.4f | eval_ppl=%.4f\n",
+                       (unsigned long long) seed, s + 1, tokens_processed, elapsed_sec(), ev, std::exp(ev));
+                fflush(stdout);
                 break;
             }
         }
     }
+    printf("TRAIN_SUMMARY | seed=%llu | steps_done=%d | tokens=%zu | elapsed_s=%.2f | converged=%d\n",
+           (unsigned long long) seed, (int) (tokens_processed / (size_t) seq_len), tokens_processed, elapsed_sec(), converged);
+    fflush(stdout);
     mllog_event(use_mllog, "run_stop", "null", converged ? "{\"status\": \"success\"}" : "{\"status\": \"aborted\"}");
+
+    if (!save_out_path.empty()) {
+        printf("ptlf-train: saving PTLF16 checkpoint to %s ...\n", save_out_path.c_str());
+        fflush(stdout);
+        if (ptlf_save_checkpoint_gguf(model_path.c_str(), save_out_path.c_str(), tm)) {
+            printf("ptlf-train: saved canonical PTLF16 GGUF checkpoint to %s\n", save_out_path.c_str());
+        } else {
+            fprintf(stderr, "error: failed to save PTLF16 checkpoint to %s\n", save_out_path.c_str());
+        }
+        fflush(stdout);
+    }
 
     ptlf_train_model_free(tm);
     llama_model_free(model);
