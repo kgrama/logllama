@@ -4,10 +4,10 @@
 
 <b>Integer LLM inference and training in a Tribonacci logarithmic format, on llama.cpp</b>
 
-[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE-PTLF)
-[![Rocq: 35 modules](https://img.shields.io/badge/Rocq-35%20modules-brightgreen.svg)](docs/ptlf-spec/)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](../LICENSE-PTLF)
+[![Rocq: 35 modules](https://img.shields.io/badge/Rocq-35%20modules-brightgreen.svg)](../docs/ptlf-spec/)
 
-[paper](docs/ptlf-paper/ptlf_arxiv_v2.pdf) / [Rocq spec](docs/ptlf-spec/) / [kernels](ggml/src/ptlf/) / [ptlf-train](tools/ptlf-train/ptlf-train.cpp) / [results](docs/ptlf-paper/results/) / [llama.cpp](README.md)
+[paper](../docs/ptlf-paper/ptlf_arxiv_v2.pdf) / [Rocq spec](../docs/ptlf-spec/) / [kernels](../ggml/src/ptlf/) / [ptlf-train](../tools/ptlf-train/ptlf-train.cpp) / [results](../docs/ptlf-paper/results/) / [llama.cpp](../README.md)
 
 </div>
 
@@ -20,7 +20,7 @@
 Against a standard mixed-precision process, computed and not measured, the workflow holds 4.1 bytes of training state per parameter against 16 to 18 and stores one 16 GB file for an 8B model against five files totalling 68 GB. Its measured cost per training token is 59 to 2,400 times the computed lower bound of the standard process; mixed-precision training of the 1.7B and 8B models does not fit in the memory of the instances used here. All measurements use small samples; see [Limitations](#limitations).
 
 > [!IMPORTANT]
-> The arithmetic primitives, overflow bounds, SIMD/CUDA instruction orderings, architectural operators, and training kernels are specified in Rocq (Coq) across 35 modules in [docs/ptlf-spec/](docs/ptlf-spec/) with zero `Admitted` lemmas. The five generated headers (`ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`) are emitted from a typed pure-integer Rocq C-AST (`docs/ptlf-spec/ptlf_cast.v`).
+> The arithmetic primitives, overflow bounds, SIMD/CUDA instruction orderings, architectural operators, and training kernels are specified in Rocq (Coq) across 35 modules in [docs/ptlf-spec/](../docs/ptlf-spec/) with zero `Admitted` lemmas. The five generated headers (`ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`) are emitted from a typed pure-integer Rocq C-AST (`docs/ptlf-spec/ptlf_cast.v`).
 
 ## Quick start
 
@@ -33,7 +33,7 @@ cmake --build build --target llama-perplexity llama-cli ptlf-train -j
 
 ### 2. Convert an `F16` / `BF16` GGUF to `PTLF16`
 
-`PTLF16` is registered as `GGMLQuantizationType.PTLF16 = 79` in [gguf-py/gguf/constants.py](gguf-py/gguf/constants.py) and `GGML_TYPE_PTLF16 = 79` in [ggml/include/ggml.h](ggml/include/ggml.h).
+`PTLF16` is registered as `GGMLQuantizationType.PTLF16 = 79` in [gguf-py/gguf/constants.py](../gguf-py/gguf/constants.py) and `GGML_TYPE_PTLF16 = 79` in [ggml/include/ggml.h](../ggml/include/ggml.h).
 
 ```sh
 python3 scripts/f16_to_ptlf16.py /path/to/model-F16.gguf /path/to/model-PTLF16.gguf
@@ -120,7 +120,7 @@ Switches:
 sh docs/ptlf-spec/emit_lemmas.sh
 ```
 
-This compiles the 35 Rocq modules in [docs/ptlf-spec/](docs/ptlf-spec/) and regenerates:
+This compiles the 35 Rocq modules in [docs/ptlf-spec/](../docs/ptlf-spec/) and regenerates:
 - `ggml/src/ptlf/ptlf_lemmas.h` & `ggml/src/ptlf/ptlf_lemmas_tv.h`
 - `ggml/src/ptlf/ptlf_simd.h`
 - `ggml/src/ptlf/ptlf_graph.h`
@@ -130,7 +130,7 @@ This compiles the 35 Rocq modules in [docs/ptlf-spec/](docs/ptlf-spec/) and rege
 
 The standard process keeps `FP32` training checkpoints, an `F16` / `BF16` export, and one post-training quantized file per serving width (`Q8_0`, `Q6_K`, `Q4_K_M`, optionally with `imatrix` calibration). The PTLF workflow keeps one file, `model-PTLF16.gguf`:
 
-1. Convert. Encode an `F16` / `BF16` GGUF to `model-PTLF16.gguf` with [scripts/f16_to_ptlf16.py](scripts/f16_to_ptlf16.py). One deterministic pass, no calibration data.
+1. Convert. Encode an `F16` / `BF16` GGUF to `model-PTLF16.gguf` with [scripts/f16_to_ptlf16.py](../scripts/f16_to_ptlf16.py). One deterministic pass, no calibration data.
 2. Train. Run full-parameter integer training with `ptlf-train` on `model-PTLF16.gguf` (Intel AMX-INT8 or NVIDIA CUDA INT8) and export a `PTLF16` GGUF checkpoint. There are no `FP32` master weights and no loss scaling.
 3. Serve. Load the same file at `p16` (16-bit) or at any of `m7` (8-bit) down to `m2` (3-bit). Low-bit formats are packed from the `PTLF16` weights at load time.
 
@@ -153,20 +153,20 @@ All `PTLF16` operations saturate; no code represents NaN or infinity.
 
 ## What's implemented
 
-- Inference: a `PTLF16` GGUF is a complete inference format. It loads through `libllama` ([src/ptlf_load.cpp](src/ptlf_load.cpp)) and runs at `p16` or any of `m7` to `m2` from the same file, with activations, norms, attention, and the residual stream in `PTLF16` at every width.
+- Inference: a `PTLF16` GGUF is a complete inference format. It loads through `libllama` ([src/ptlf_load.cpp](../src/ptlf_load.cpp)) and runs at `p16` or any of `m7` to `m2` from the same file, with activations, norms, attention, and the residual stream in `PTLF16` at every width.
 - Integer execution: zero `float`, zero `double`, and zero `int64_t` in `ggml/src/ptlf/ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_train.h`, and `ptlf_cuda.cuh`. Three API boundary codecs (`ptlf16_decode_f32_once`, `ptlf_encode_f64`, `ptlf_graph_decode_f32_op`) in `ggml/src/ptlf/ptlf_graph.h` interface with the `llama.cpp` host API.
-- Formal verification in Rocq: 35 modules, zero `Admitted` lemmas in [docs/ptlf-spec/](docs/ptlf-spec/). A typed pure-integer C-AST ([docs/ptlf-spec/ptlf_cast.v](docs/ptlf-spec/ptlf_cast.v)) emits the five headers with machine-checked `decls_pure_int`, `decls_no_float`, and `ceval_fn` semantic equivalence proofs.
+- Formal verification in Rocq: 35 modules, zero `Admitted` lemmas in [docs/ptlf-spec/](../docs/ptlf-spec/). A typed pure-integer C-AST ([docs/ptlf-spec/ptlf_cast.v](../docs/ptlf-spec/ptlf_cast.v)) emits the five headers with machine-checked `decls_pure_int`, `decls_no_float`, and `ceval_fn` semantic equivalence proofs.
 - CPU kernels: AMX-INT8 tiles with a 16-wide AVX-512 register-arithmetic epilogue (`mant_poly3` and 4-bit `inv_q` in place of LUT gathers), and an AVX512-VNNI path.
-- CUDA kernels ([ggml/src/ptlf/ptlf_cuda.cuh](ggml/src/ptlf/ptlf_cuda.cuh)): signed `__dp4a` GEMV/GEMM, 16x16x32 INT8 Tensor Core WMMA GEMM, warp-parallel RMSNorm/Softmax, tiled online-softmax attention, and GPU `m7` AdamW, selected at runtime with `PTLF_CUDA=1`.
+- CUDA kernels ([ggml/src/ptlf/ptlf_cuda.cuh](../ggml/src/ptlf/ptlf_cuda.cuh)): signed `__dp4a` GEMV/GEMM, 16x16x32 INT8 Tensor Core WMMA GEMM, warp-parallel RMSNorm/Softmax, tiled online-softmax attention, and GPU `m7` AdamW, selected at runtime with `PTLF_CUDA=1`.
 - RoPE: 32-bit Binary Angular Measurement (BAM) partial RoPE (`NEOX`, `MROPE`, `IMROPE`) with zero float and zero 64-bit arithmetic.
 - Hadamard sign mask `0x87777888U`: 16 set bits, `WH[0] = 0`, spectrum of 16 zeros and 16 coefficients of magnitude 8.
 - `m3`: direct `int8` storage in AMX panel layout with cross-block Top-4 `m7` residual correction.
-- Tensor-presence dispatch: zero `LLM_ARCH_*` branches in [src/ptlf_load.cpp](src/ptlf_load.cpp) and `ptlf_graph.h`. Covers dense GQA, QK-norm, Q-gate, attention sinks, sparse MoE, Gated DeltaNet, AltUp / Laurel / PLE / Dual-FFN, GeGLU, logit softcapping, and an integer radix KV cache.
-- Training (`ptlf-train`): float-free and `int64_t`-free training in [tools/ptlf-train/ptlf-train.cpp](tools/ptlf-train/ptlf-train.cpp) with AMX-INT8 forward/backward (`dX` / `dW`), Hadamard-basis `m7`-state AdamW and SGD, held-out evaluation, a stopping target, and MLPerf-style `:::MLLOG` output.
+- Tensor-presence dispatch: zero `LLM_ARCH_*` branches in [src/ptlf_load.cpp](../src/ptlf_load.cpp) and `ptlf_graph.h`. Covers dense GQA, QK-norm, Q-gate, attention sinks, sparse MoE, Gated DeltaNet, AltUp / Laurel / PLE / Dual-FFN, GeGLU, logit softcapping, and an integer radix KV cache.
+- Training (`ptlf-train`): float-free and `int64_t`-free training in [tools/ptlf-train/ptlf-train.cpp](../tools/ptlf-train/ptlf-train.cpp) with AMX-INT8 forward/backward (`dX` / `dW`), Hadamard-basis `m7`-state AdamW and SGD, held-out evaluation, a stopping target, and MLPerf-style `:::MLLOG` output.
 
 ## Benchmarks
 
-CPU: AWS EC2 `r7i.4xlarge` (8 physical Intel Xeon Sapphire Rapids cores / 16 vCPUs, AVX-512BW + AVX512-VNNI + AMX-INT8, 128 GB RAM). GPU: AWS EC2 `g4dn.xlarge` (NVIDIA Tesla T4, 15,360 MiB VRAM, `$0.526/hr` on demand). Raw logs are in [docs/ptlf-paper/results/](docs/ptlf-paper/results/).
+CPU: AWS EC2 `r7i.4xlarge` (8 physical Intel Xeon Sapphire Rapids cores / 16 vCPUs, AVX-512BW + AVX512-VNNI + AMX-INT8, 128 GB RAM). GPU: AWS EC2 `g4dn.xlarge` (NVIDIA Tesla T4, 15,360 MiB VRAM, `$0.526/hr` on demand). Raw logs are in [docs/ptlf-paper/results/](../docs/ptlf-paper/results/).
 
 ### Inference accuracy and latency (WikiText-2, 63 scored tokens)
 
@@ -332,18 +332,18 @@ The Rocq proofs cover integer arithmetic: value ranges, saturation, instruction 
 
 #### Tools
 
-- [ptlf-train](tools/ptlf-train/ptlf-train.cpp) - integer trainer
-- [f16_to_ptlf16.py](scripts/f16_to_ptlf16.py) - `F16` / `BF16` / `F32` GGUF to `PTLF16` GGUF encoder
+- [ptlf-train](../tools/ptlf-train/ptlf-train.cpp) - integer trainer
+- [f16_to_ptlf16.py](../scripts/f16_to_ptlf16.py) - `F16` / `BF16` / `F32` GGUF to `PTLF16` GGUF encoder
 
 #### Development
 
-- [Rocq specification](docs/ptlf-spec/) - 35 modules and `emit_lemmas.sh`
-- [Generated kernels](ggml/src/ptlf/) - `ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`
-- [Technical paper (PDF)](docs/ptlf-paper/ptlf_arxiv_v2.pdf) - [LaTeX source](docs/ptlf-paper/ptlf_arxiv_v2.tex)
-- [Benchmark logs](docs/ptlf-paper/results/)
-- [Upstream llama.cpp README](README.md)
+- [Rocq specification](../docs/ptlf-spec/) - 35 modules and `emit_lemmas.sh`
+- [Generated kernels](../ggml/src/ptlf/) - `ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`
+- [Technical paper (PDF)](../docs/ptlf-paper/ptlf_arxiv_v2.pdf) - [LaTeX source](../docs/ptlf-paper/ptlf_arxiv_v2.tex)
+- [Benchmark logs](../docs/ptlf-paper/results/)
+- [Upstream llama.cpp README](../README.md)
 
 ## License
 
-- PTLF license: PTLF specifications, kernels, and `ptlf-train` are licensed under PolyForm Noncommercial 1.0.0 (see [LICENSE-PTLF](LICENSE-PTLF), [docs/ptlf-spec/LICENSE](docs/ptlf-spec/LICENSE), [ggml/src/ptlf/LICENSE](ggml/src/ptlf/LICENSE), and [tools/ptlf-train/LICENSE](tools/ptlf-train/LICENSE)).
-- Upstream `llama.cpp` / `ggml` remains under the MIT License (see [LICENSE](LICENSE)).
+- PTLF license: PTLF specifications, kernels, and `ptlf-train` are licensed under PolyForm Noncommercial 1.0.0 (see [LICENSE-PTLF](../LICENSE-PTLF), [docs/ptlf-spec/LICENSE](../docs/ptlf-spec/LICENSE), [ggml/src/ptlf/LICENSE](../ggml/src/ptlf/LICENSE), and [tools/ptlf-train/LICENSE](../tools/ptlf-train/LICENSE)).
+- Upstream `llama.cpp` / `ggml` remains under the MIT License (see [LICENSE](../LICENSE)).
