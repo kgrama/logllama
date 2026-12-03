@@ -145,14 +145,14 @@ Two additional mechanisms preserve accuracy and throughput at low bit widths:
 
 \subsection{Proof-Carrying Pipeline and Typed Pure-Integer C-AST}
 To prevent silent integer wrap, overflow, and constant-scaling errors across hand-tuned SIMD and graph kernels, LogLLaMA is built as a proof-carrying code pipeline in \textbf{Rocq (Coq)}~\cite{rocq2025}.
-All 32 specification modules in \texttt{docs/ptlf-spec/} compile cleanly with \textbf{zero \texttt{Admitted} lemmas} via \texttt{sh docs/ptlf-spec/emit\_lemmas.sh}.
+All 34 specification modules in \texttt{docs/ptlf-spec/} compile cleanly with \textbf{zero \texttt{Admitted} lemmas} via \texttt{sh docs/ptlf-spec/emit\_lemmas.sh}.
 
-Rather than concatenating unverified raw C strings, all four generated headers (\texttt{ptlf\_lemmas.h}, \texttt{ptlf\_simd.h}, \texttt{ptlf\_graph.h}, and \texttt{ptlf\_train.h}) are constructed inside Rocq as typed abstract syntax trees (\texttt{list cdecl}) defined in \texttt{ptlf\_cast.v} and emitted deterministically by \texttt{print\_header}.
+Rather than concatenating unverified raw C strings, all five generated headers (\texttt{ptlf\_lemmas.h}, \texttt{ptlf\_simd.h}, \texttt{ptlf\_graph.h}, \texttt{ptlf\_train.h}, and \texttt{ptlf\_cuda.cuh}) are constructed inside Rocq as typed abstract syntax trees (\texttt{list cdecl}) defined in \texttt{ptlf\_cast.v} and emitted deterministically by \texttt{print\_header}.
 This architecture enforces two classes of machine-checked guarantees:
 \begin{enumerate}
   \item \textbf{Decidable purity proofs}: \texttt{ptlf\_cast.v} defines decidable AST predicates \texttt{decls\_pure\_int} (forbidding \texttt{float}, \texttt{double}, and \texttt{int64\_t}) and \texttt{decls\_no\_float} (forbidding \texttt{float} and \texttt{double}). Rocq discharges these proofs by \texttt{vm\_compute; reflexivity} (\texttt{Qed}):
   \begin{itemize}
-    \item \texttt{ptlf\_lemmas\_pure\_int}, \texttt{ptlf\_simd\_pure\_int}, and \texttt{ptlf\_train\_pure\_int} prove \textbf{zero \texttt{float}, zero \texttt{double}, and zero \texttt{int64\_t}} across all core arithmetic, SIMD, and training headers.
+    \item The four purity theorems (\texttt{ptlf\_lemmas\_pure\_int}, \texttt{ptlf\_simd\_pure\_int}, \texttt{ptlf\_train\_pure\_int}, and \texttt{ptlf\_cuda\_pure\_int}) prove \textbf{zero \texttt{float}, zero \texttt{double}, and zero \texttt{int64\_t}} across all core arithmetic, SIMD, training, and CUDA GPU headers.
     \item \texttt{ptlf\_graph\_core\_no\_float} proves \textbf{zero \texttt{float} or \texttt{double}} in all model graph operators; only three quarantined API boundary codecs (\texttt{ptlf16\_decode\_f32\_once}, \texttt{ptlf\_encode\_f64}, and \texttt{ptlf\_graph\_decode\_f32\_op}) interface with \texttt{llama.cpp}'s floating-point host API.
   \end{itemize}
   \item \textbf{Executable AST semantic equivalence}: \texttt{ptlf\_cast.v} defines an executable small-step evaluator (\texttt{ceval\_expr} and \texttt{ceval\_fn}) that runs emitted C-AST functions directly inside Rocq, proving bit-exact equivalence between the generated C code and mathematical specifications---including \texttt{ceval\_p16\_code\_r}, \texttt{ceval\_p16\_code\_neg}, \texttt{ceval\_p16\_neg}, \texttt{ceval\_p16\_mul}, \texttt{ceval\_p16\_div}, \texttt{ceval\_p16\_ln}, and \texttt{ptlf\_inv\_ln\_t16\_def}.
@@ -169,14 +169,15 @@ Crucially, formal verification was not merely post-hoc documentation; it exposed
 
 \begin{table}[t]
 \centering
-\caption{Summary of core Rocq verification modules in \texttt{docs/ptlf-spec/} (32 modules total, zero \texttt{Admitted} lemmas).}
+\caption{Summary of core Rocq verification modules in \texttt{docs/ptlf-spec/} (34 modules total, zero \texttt{Admitted} lemmas).}
 \label{tab:rocq}
 \resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}ll@{}}
 \toprule
 Module & Machine-Checked Invariants \\
 \midrule
-\texttt{ptlf\_cast.v} & Typed pure-integer C-AST, \texttt{decls\_pure\_int}/\texttt{no\_float}, \texttt{ceval\_fn} semantics \\
+\texttt{ptlf\_cast.v} & Typed pure-integer C/CUDA AST, \texttt{decls\_pure\_int}/\texttt{no\_float}, \texttt{ceval\_fn} \\
+\texttt{ptlf\_cuda\_proofs.v} / \texttt{ptlf\_ccuda.v} & Signed DP4A, WMMA $16\times 16\times 32$ split, warp reduce, \texttt{ptlf\_cuda\_pure\_int} \\
 \texttt{ptlf\_exp\_consts.v} & Exact \texttt{PTLF\_INV\_LN\_T16=16592} and \texttt{p16\_ln} divisor \texttt{18922} \\
 \texttt{ptlf\_amx\_epilogue.v} & \texttt{mant\_poly3} ($\le 1/2048$), 4-bit \texttt{inv\_q}, 2-step norm no-overflow \\
 \texttt{ptlf\_simd\_isa.v} & Exact 16-bit unsigned saturating ISA order for \texttt{p16\_mul}/\texttt{p16\_div} \\
@@ -229,6 +230,14 @@ Rotary Position Embeddings (RoPE) are executed with zero floating-point and zero
 Each inverse-frequency step is pre-encoded once at load time as a \texttt{uint32\_t} phase increment.
 At inference or training time, angular wraparound modulo $2\pi$ is simply a 32-bit unsigned multiply \texttt{(uint32\_t)pos * step}; the top two bits select the quadrant, and the remaining bits index a 1025-entry quarter-wave \texttt{PTLF16} sine table.
 Partial rotation dimensions (\texttt{n\_rot}) and split-half coordinate layouts (\texttt{NEOX}, \texttt{MROPE}, and \texttt{IMROPE}) are supported generically while preserving vector norms.
+
+\subsection{Pure-Integer CUDA Kernels (DP4A and INT8 Tensor Cores)}
+LogLLaMA extends the same register-arithmetic pure-integer architecture to NVIDIA GPUs via \texttt{ggml/src/ptlf/ptlf\_cuda.cuh} (emitted directly from \texttt{ptlf\_ccuda.v} with \texttt{ptlf\_cuda\_pure\_int} proved in Rocq) and a VRAM-caching host bridge (\texttt{ptlf\_cuda\_runtime.cu}, enabled with \texttt{PTLF\_CUDA=1}):
+\begin{itemize}
+  \item \textbf{Signed \texttt{\_\_dp4a} GEMV/GEMM}: Unlike x86 \texttt{dpbusd} (\texttt{u8}$\times$\texttt{i8}), CUDA \texttt{\_\_dp4a} multiplies signed \texttt{int8\_t} pairs directly with zero $+128$ offset subtraction (\texttt{cuda\_dp4a\_exact}). One 32-thread warp per output row strides over 32-element blocks, merges into register accumulators with \texttt{ptlf\_d\_mant\_poly3} and \texttt{ptlf\_d\_inv\_q\_binexp}, and reduces via a 5-stage \texttt{\_\_shfl\_xor\_sync} butterfly (\texttt{cuda\_warp\_reduce32\_lane0}).
+  \item \textbf{INT8 Tensor Core WMMA $16\times 16\times 32$ GEMM}: For batched prefill and training ($n_{\text{tokens}} \ge 16$), each warp computes a $16\times 16$ output tile using two \texttt{nvcuda::wmma::mma\_sync} $16\times 16\times 16$ signed-\texttt{int8} halves across each 32-element block (\texttt{cuda\_wmma\_k32\_split\_exact}), merging \texttt{int32\_t} tiles directly in shared memory with zero floating-point operations.
+  \item \textbf{GPU elementwise, norm, RoPE, softmax, and \texttt{m7} AdamW}: Warp-parallel RMSNorm and sink-aware Softmax, 32-bit BAM partial RoPE, and block-32 \texttt{m7}-state AdamW execute natively on GPU with zero float or \texttt{int64\_t}.
+\end{itemize}
 
 \subsection{Model-Agnostic Tensor-Presence Dispatch}
 Both \texttt{src/ptlf\_load.cpp} and \texttt{ptlf\_graph.h} contain zero model-specific architecture branches (no \texttt{LLM\_ARCH\_*} switches).
@@ -288,6 +297,14 @@ On short repeated-window 3-step tests (\texttt{--repeat --seq 4 --lr 1e-4}), \te
 Similarly, in a 10-step micro-batch C4 run (\texttt{--seq 8 --lr 3e-5 --eval-every 2}), every step completes cleanly with zero NaN/Inf, but single-sequence micro-batch variance (8 tokens/step) at a constant learning rate causes held-out eval loss to drift from $6.2779$ to $8.2361$ nats.
 These observations confirm that pure-integer \texttt{PTLF16} gradients behave predictably under standard optimization dynamics and motivate adding LR warmup and global gradient clipping as next steps.
 
+\subsection{Unified Three-Step Workflow: Convert, Train, and Deploy at Any Width}
+Rather than maintaining separate \texttt{FP32} training checkpoints, \texttt{BF16} export weights, and multiple post-training quantized artifacts (\texttt{Q8\_0}, \texttt{Q4\_K\_M}, \texttt{imatrix}), PTLF unifies the LLM lifecycle around a single \texttt{model-PTLF16.gguf} file:
+\begin{enumerate}
+  \item \textbf{Convert once to \texttt{PTLF16}}: Encode any \texttt{F16}/\texttt{BF16} GGUF to \texttt{model-PTLF16.gguf} in one deterministic pass with zero calibration data.
+  \item \textbf{Train directly in \texttt{PTLF16}}: Fine-tune or pretrain with \texttt{ptlf-train} at $\sim 3\times$ lower RAM ($50.3\text{ GB}$ vs.\ $\sim 144\text{ GB}$ for 8B AdamW, zero \texttt{FP32} master weights, zero loss scaling) on Intel AMX-INT8 or NVIDIA CUDA INT8 Tensor Cores. (Persistent \texttt{--save-out} GGUF checkpoint export is the remaining CLI addition to hand off Step 2 to Step 3 on disk.)
+  \item \textbf{Deploy at any preferred bit-width}: Load the same \texttt{model-PTLF16.gguf} at \texttt{p16} (16-bit), \texttt{m7} (8-bit), \texttt{m5} (6-bit), or \texttt{m3} (4-bit) via \texttt{PTLF\_BPW}, packed on-the-fly with balanced bent Hadamard rotation and Top-$K$ residual correction without separate quantization pipelines.
+\end{enumerate}
+
 \subsection{Comparison with IEEE-754 Full-Parameter Training}
 Table~\ref{tab:train_vs_fp} compares \texttt{ptlf-train} (AMX-INT8) against standard IEEE-754 mixed-precision training (\texttt{FP16}/\texttt{BF16} + \texttt{FP32} AdamW) for full-parameter 8B fine-tuning (\texttt{Llama-3.1-8B-Instruct}, \texttt{seq=64}) on our 128 GB \texttt{r7i.4xlarge} host.
 Because \texttt{PTLF16} spans $[1.14 \times 10^{-17}, 8.75 \times 10^{16}]$ with $0.238\%$ relative spacing ($3.28\times$ finer than \texttt{BF16}), \texttt{ptlf-train} eliminates \texttt{FP32} master weights and dynamic loss scaling entirely.
@@ -331,8 +348,32 @@ Held-out C4 convergence (\texttt{lr=1e-5})
 \label{sec:results}
 
 \subsection{Hardware Setup and Evaluation Protocol}
-All inference and training benchmarks were conducted on an AWS EC2 \texttt{r7i.4xlarge} instance equipped with 8 physical Intel Xeon Sapphire Rapids cores (16 vCPUs) supporting AVX-512BW, AVX512-VNNI, and AMX-INT8, with 128 GB RAM.
+CPU inference and training benchmarks were conducted on an AWS EC2 \texttt{r7i.4xlarge} instance (8 physical Intel Xeon Sapphire Rapids cores / 16 vCPUs, AVX-512BW, AVX512-VNNI, AMX-INT8, 128 GB RAM).
+GPU kernel benchmarks were conducted on an AWS EC2 \texttt{g4dn.xlarge} instance (NVIDIA Tesla T4, 15,360 MiB VRAM, Turing \texttt{sm\_75}, CUDA 13.5).
 Inference accuracy and latency are measured on WikiText-2 (\texttt{wiki.test.raw}, \texttt{--chunks 1 -c 128}), reporting perplexity (PPL), KL divergence (KLD) against IEEE-754 \texttt{F16} logits, top-1 token agreement, and wall-clock time per pass.
+
+\subsection{Verified Pure-Integer CUDA Kernel Benchmarks (Tesla T4)}
+Table~\ref{tab:cuda} reports verified kernel accuracy and throughput of \texttt{ptlf\_cuda.cuh} compiled with \texttt{nvcc -O3 -arch=sm\_75} on the Tesla T4 GPU.
+\texttt{ptlf\_cuda\_mul\_kernel} matches Rocq-verified CPU \texttt{p16\_mul} with zero errors across 65,536 random pairs.
+On $4096 \times 4096 \times 128$ (Llama-3.1-8B prefill shape), our INT8 Tensor Core WMMA kernel achieves \textbf{1.17 TOPS/s} ($3.678\text{ ms}$), outperforming DP4A ($445.5\text{ GOPS/s}$, $9.641\text{ ms}$) by $2.62\times$ and Sapphire Rapids AMX ($582.3\text{ GOPS/s}$) by $2.0\times$, while GPU \texttt{m7} AdamW updates $0.95\text{ Gparams/s}$ ($\sim 8\text{s}$ for all 8B parameters).
+
+\begin{table}[t]
+\centering
+\caption{Verified pure-integer CUDA kernel results on NVIDIA Tesla T4 (\texttt{sm\_75}, CUDA 13.5, zero float / zero \texttt{int64\_t}).}
+\label{tab:cuda}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+CUDA Kernel & Shape / Scope & Latency / Errors & Throughput \\
+\midrule
+\texttt{ptlf\_cuda\_mul\_kernel} & 65,536 random pairs & \textbf{0 / 65,536 errors} & Bit-exact with CPU \texttt{p16\_mul} \\
+\texttt{ptlf\_cuda\_m\_gemv\_dp4a\_kernel} & $4096 \times 4096$ & $0.078\text{ ms}$ & \textbf{430.0 GOPS/s} ($\sim 72\%$ T4 BW) \\
+\texttt{ptlf\_cuda\_m\_gemm\_dp4a\_kernel} & $4096 \times 4096 \times 128$ & $9.641\text{ ms}$ & \textbf{445.5 GOPS/s} \\
+\texttt{ptlf\_cuda\_m\_gemm\_wmma\_kernel} & $4096 \times 4096 \times 128$ & \textbf{3.678 ms} & \textbf{1.17 TOPS/s} (INT8 Tensor Core) \\
+\texttt{ptlf\_cuda\_adamw\_m7\_kernel} & $16.78\text{M}$ params & $17.629\text{ ms}$ & \textbf{0.95 Gparams/s} ($\sim 8\text{s}$ / 8B) \\
+\bottomrule
+\end{tabular}}
+\end{table}
 
 \subsection{End-to-End Inference Results}
 Table~\ref{tab:results} presents verified end-to-end inference results across six open-weight models up to 27B parameters covering dense GQA, sparse MoE, and hybrid Gated DeltaNet architectures.

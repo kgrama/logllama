@@ -22,6 +22,19 @@ PTLF eliminates both:
   - **CUDA INT8 Tensor Cores + GPU `m7` AdamW (`ptlf_cuda.cuh`)**: On a single NVIDIA Tesla T4 (`sm_75`), verified pure-integer WMMA INT8 Tensor Core GEMM reaches **`1.17 TOPS/s`** (`3.678 ms` for `4096x4096x128`, `2.62x` faster than DP4A and `2.0x` faster than Sapphire Rapids AMX), DP4A GEMV reaches **`430.0 GOPS/s`** (`0.078 ms`), and GPU `m7` AdamW updates **`0.95 Gparams/s`** (`17.6 ms` for 16.8M params, ~8s for all 8B parameters).
   - **NaN / Inf impossible by construction**: Saturating pure-integer arithmetic cannot diverge to `NaN` or `Inf`.
 
+## Unified 3-Step Workflow: Convert -> Train -> Deploy at Any Width
+
+Instead of maintaining separate `FP32` training checkpoints, `BF16` export weights, and multiple post-training quantized artifacts (`Q8_0`, `Q4_K_M`, `imatrix`), PTLF unifies the entire lifecycle around a **single `model-PTLF16.gguf` artifact**:
+
+1. **Convert once to `PTLF16`**: Encode any `F16`/`BF16` GGUF model to `model-PTLF16.gguf` in a single deterministic pass (zero calibration dataset required).
+2. **Train / fine-tune directly in `PTLF16`**: Run full-parameter pure-integer `ptlf-train` on `model-PTLF16.gguf` using `~3x` less memory (`50.3 GB` vs. `~144 GB` for 8B AdamW, no `FP32` master weights or loss scaling) on Intel AMX-INT8 or NVIDIA CUDA INT8 Tensor Cores. *(Note: `ptlf-train` currently updates weights in memory; persistent `--save-out` GGUF checkpoint export is the next CLI addition to hand off Step 2 directly to Step 3 on disk.)*
+3. **Deploy at your preferred bit-width (`PTLF_BPW`)**: Load the same `model-PTLF16.gguf` at any target width — `p16` (`PTLF_BPW=0`), `m7` (`8-bit`, `PTLF_BPW=7`), `m5` (`6-bit`, `PTLF_BPW=5`), or `m3` (`4-bit`, `PTLF_BPW=3`) — packed on-the-fly with balanced bent Hadamard rotation and Top-$K$ residual correction, with zero separate GPTQ/AWQ/imatrix quantization runs.
+
+**Why this saves time, money, and time-to-market:**
+- **Lower hardware cost**: `~3x` smaller training memory footprint and zero floating-point FPU requirement inside the model graph.
+- **Single-artifact MLOps**: One verified `PTLF16` model file covers training and `16/8/6/4-bit` deployment across CPU (AMX-INT8/VNNI) and GPU (CUDA DP4A/INT8 Tensor Cores).
+- **Faster iteration**: No separate calibration, requantization, or mixed-precision loss-scaling tuning between training and deployment.
+
 ## Why Tribonacci LNS (`PTLF16`)?
 
 In a Logarithmic Number System (LNS), multiplication and division become integer addition and subtraction of log codes, and `sqrt` / `rsqrt` become single-bit integer shifts. Eliminating floating-point units inside the model graph removes non-associative IEEE-754 rounding drift and makes overflow, saturation, and instruction orderings tractable to prove formally.
