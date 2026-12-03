@@ -15,9 +15,9 @@
 
 `PTLF16` (Pure Tribonacci Logarithmic Float, 16 bit) is a number format for LLM inference and training on top of `llama.cpp` / `ggml`. One file, `model-PTLF16.gguf`, is a full inference format: it is served at 16 bits or at any width from 8 down to 3 bits per weight, chosen at load time, with integer arithmetic inside the model graph. The same file can also be trained in place with `ptlf-train` and served again without a quantization pass.
 
-`Qwen3-14B` served from one file gave KL divergence against `F16` of 0.0164, 0.0136, 0.0236, and 0.524 at 16, 8, 6, and 4 bits on a 63-token sample. On an NVIDIA Tesla T4 (`$0.526/hr`), training to a held-out loss target of -0.1 nats reached the target in 3 of 3 seeds on `Qwen3-0.6B` (mean cost `$0.0203`) and `Qwen3-1.7B` (`$0.0346`), and in 0 of 3 seeds on `SmolLM2-1.7B` within 12 steps. On an 8-core Sapphire Rapids CPU, AMX-INT8 training of `Llama-3.1-8B-Instruct` took 110.8 s per 64-token step.
+`Qwen3-14B` served from one file gave KL divergence against `F16` of 0.0164, 0.0136, 0.0236, and 0.524 at 16, 8, 6, and 4 bits on a 63-token sample. On an NVIDIA Tesla T4 (`$0.526/hr`), training to a held-out loss target of -0.1 nats reached the target in 3 of 3 seeds on `Qwen3-0.6B` (mean training cost `$0.0143`) and `Qwen3-1.7B` (`$0.0228`), and in 0 of 3 seeds on `SmolLM2-1.7B` within 12 steps. On an 8-core Sapphire Rapids CPU, AMX-INT8 training of `Llama-3.1-8B-Instruct` took 110.8 s per 64-token step.
 
-Against a standard mixed-precision process, computed and not measured, the workflow holds 4.1 bytes of training state per parameter against 16 to 18 and stores one 16 GB file for an 8B model against five files totalling 68 GB. Its measured cost per training token is 59 to 2,400 times the computed lower bound of the standard process; mixed-precision training of the 1.7B and 8B models does not fit in the memory of the instances used here. All measurements use small samples; see [Limitations](#limitations).
+Against a standard mixed-precision process, computed and not measured, the workflow holds 4.1 bytes of training state per parameter against 16 to 18 and stores one 16 GB file for an 8B model against five files totalling 68 GB. Its measured cost per training token is 59 to 1,500 times the computed lower bound of the standard process; mixed-precision training of the 1.7B and 8B models does not fit in the memory of the instances used here. All measurements use small samples; see [Limitations](#limitations).
 
 > [!IMPORTANT]
 > The arithmetic primitives, overflow bounds, SIMD/CUDA instruction orderings, architectural operators, and training kernels are specified in Rocq (Coq) across 35 modules in [docs/ptlf-spec/](../docs/ptlf-spec/) with zero `Admitted` lemmas. The five generated headers (`ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`) are emitted from a typed pure-integer Rocq C-AST (`docs/ptlf-spec/ptlf_cast.v`).
@@ -235,7 +235,7 @@ Mean step time is 110.8 s. A second run with 16 threads, learning rate 1e-4, and
 
 ### Training cost to a loss target on NVIDIA Tesla T4
 
-Full-parameter `ptlf-train` with all kernels on the T4 (`Y`, `dX`, `dW`, `m7` AdamW), non-repeating C4, learning rate 1e-5, AdamW, one 64-token sequence per step, evaluation every 3 steps on 4 held-out batches. The target is the initial held-out loss minus 0.1 nats. Step limit: 15 for `Qwen3-0.6B`, 12 for the 1.7B models. Cost is wall-clock hours times `$0.526/hr`. The switches below are reconstructed from the configuration recorded in the result files.
+Full-parameter `ptlf-train` with all kernels on the T4 (`Y`, `dX`, `dW`, `m7` AdamW), non-repeating C4, learning rate 1e-5, AdamW, one 64-token sequence per step, evaluation every 3 steps on 4 held-out batches. The target is the initial held-out loss minus 0.1 nats. Step limit: 15 for `Qwen3-0.6B`, 12 for the 1.7B models. Training time is the trainer's elapsed time minus evaluation time, with every evaluation counted at the duration of the step-0 evaluation (15.2 to 15.3 s for `Qwen3-0.6B`, 34.5 to 34.7 s for `Qwen3-1.7B`, 33.7 to 33.8 s for `SmolLM2-1.7B`); later evaluations are not timed separately in the logs. Model load time is not included: the timer starts after the model is loaded. Cost is training hours times `$0.526/hr`, and energy is mean power times training time. The switches below are reconstructed from the configuration recorded in the result files.
 
 ```sh
 PTLF_CUDA=1 ./build/bin/ptlf-train -m model-PTLF16.gguf -f c4_train.txt \
@@ -247,18 +247,54 @@ PTLF_CUDA=1 ./build/bin/ptlf-train -m model-PTLF16.gguf -f c4_train.txt \
 
 | Model (target) | Seed | Steps | Tokens | Time (s) | Power (W) | Energy (kWh) | Initial loss | Final loss | Target reached | Cost (USD) | USD / Mtok |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
-| Qwen3-0.6B (<= 4.3639) | 42 | 6 | 384 | 163.61 | 32.77 | 0.00149 | 4.4639 | 4.2962 | yes | 0.0239 | 62.25 |
-| | 137 | 3 | 192 | 89.59 | 32.52 | 0.00081 | 4.4639 | 4.3624 | yes | 0.0131 | 68.18 |
-| | 2026 | 6 | 384 | 163.38 | 33.08 | 0.00150 | 4.4639 | 4.2947 | yes | 0.0239 | 62.17 |
-| | mean | 5 | 320 | 138.86 | 32.79 | 0.00127 | 4.4639 | 4.3178 | 3 / 3 | 0.0203 | 64.20 |
-| Qwen3-1.7B (<= 3.8367) | 42 | 3 | 192 | 187.28 | 32.40 | 0.00169 | 3.9367 | 3.8322 | yes | 0.0274 | 142.52 |
-| | 137 | 6 | 384 | 336.37 | 32.83 | 0.00307 | 3.9367 | 3.8150 | yes | 0.0491 | 127.99 |
-| | 2026 | 3 | 192 | 186.03 | 32.29 | 0.00167 | 3.9367 | 3.8267 | yes | 0.0272 | 141.57 |
-| | mean | 4 | 256 | 236.56 | 32.51 | 0.00214 | 3.9367 | 3.8246 | 3 / 3 | 0.0346 | 137.36 |
-| SmolLM2-1.7B (<= 2.7769) | 42 | 12 | 768 | 607.40 | 34.38 | 0.00580 | 2.8769 | 2.8599 | no | 0.0887 | 115.56 |
-| | 137 | 12 | 768 | 608.12 | 33.30 | 0.00562 | 2.8769 | 2.8648 | no | 0.0889 | 115.69 |
-| | 2026 | 12 | 768 | 607.14 | 34.17 | 0.00576 | 2.8769 | 2.8585 | no | 0.0887 | 115.51 |
-| | mean | 12 | 768 | 607.55 | 33.95 | 0.00573 | 2.8769 | 2.8611 | 0 / 3 | 0.0888 | 115.59 |
+| Qwen3-0.6B (<= 4.3639) | 42 | 6 | 384 | 117.83 | 32.77 | 0.00107 | 4.4639 | 4.2962 | yes | 0.0172 | 44.83 |
+| | 137 | 3 | 192 | 59.05 | 32.52 | 0.00053 | 4.4639 | 4.3624 | yes | 0.0086 | 44.94 |
+| | 2026 | 6 | 384 | 117.69 | 33.08 | 0.00108 | 4.4639 | 4.2947 | yes | 0.0172 | 44.78 |
+| | mean | 5 | 320 | 98.19 | 32.79 | 0.00090 | 4.4639 | 4.3178 | 3 / 3 | 0.0143 | 44.85 |
+| Qwen3-1.7B (<= 3.8367) | 42 | 3 | 192 | 117.92 | 32.40 | 0.00106 | 3.9367 | 3.8322 | yes | 0.0172 | 89.74 |
+| | 137 | 6 | 384 | 232.48 | 32.83 | 0.00212 | 3.9367 | 3.8150 | yes | 0.0340 | 88.46 |
+| | 2026 | 3 | 192 | 116.95 | 32.29 | 0.00105 | 3.9367 | 3.8267 | yes | 0.0171 | 89.00 |
+| | mean | 4 | 256 | 155.78 | 32.51 | 0.00141 | 3.9367 | 3.8246 | 3 / 3 | 0.0228 | 89.06 |
+| SmolLM2-1.7B (<= 2.7769) | 42 | 12 | 768 | 438.60 | 34.38 | 0.00419 | 2.8769 | 2.8599 | no | 0.0641 | 83.44 |
+| | 137 | 12 | 768 | 439.67 | 33.30 | 0.00407 | 2.8769 | 2.8648 | no | 0.0642 | 83.65 |
+| | 2026 | 12 | 768 | 438.34 | 34.17 | 0.00416 | 2.8769 | 2.8585 | no | 0.0640 | 83.39 |
+| | mean | 12 | 768 | 438.87 | 33.95 | 0.00414 | 2.8769 | 2.8611 | 0 / 3 | 0.0641 | 83.49 |
+
+Held-out loss decrease from the initial evaluation to the last one (learning rate 1e-5, one 64-token sequence per step; training time excludes evaluation and model load).
+
+| Model | Hardware | Seed | Steps | Loss decrease (nats) | Nats / step | Nats / 1,000 tokens | Nats / 1,000 s |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | T4 | 42 | 6 | 0.1677 | 0.0279 | 0.437 | 1.423 |
+| Qwen3-0.6B | T4 | 137 | 3 | 0.1015 | 0.0338 | 0.529 | 1.719 |
+| Qwen3-0.6B | T4 | 2026 | 6 | 0.1692 | 0.0282 | 0.441 | 1.438 |
+| Qwen3-1.7B | T4 | 42 | 3 | 0.1045 | 0.0348 | 0.544 | 0.886 |
+| Qwen3-1.7B | T4 | 137 | 6 | 0.1217 | 0.0203 | 0.317 | 0.523 |
+| Qwen3-1.7B | T4 | 2026 | 3 | 0.1100 | 0.0367 | 0.573 | 0.941 |
+| SmolLM2-1.7B | T4 | 42 | 12 | 0.0170 | 0.0014 | 0.022 | 0.039 |
+| SmolLM2-1.7B | T4 | 137 | 12 | 0.0121 | 0.0010 | 0.016 | 0.028 |
+| SmolLM2-1.7B | T4 | 2026 | 12 | 0.0184 | 0.0015 | 0.024 | 0.042 |
+| Llama-3.1-8B | r7i.4xlarge | - | 3 | 0.0563 | 0.0188 | 0.293 | 0.169 |
+
+Held-out loss decrease per optimizer step next to two published standard-process runs. The `Qwen-2.5` losses are read from Figure 8 of [Hogan et al. 2025](https://arxiv.org/abs/2508.06813) and are approximate; that run uses 4 GPUs at batch size 1 with gradient accumulation 8, 4096-token chunks of Q-language text, and 10 warmup steps. The [SmolLM2-1.7B card](https://huggingface.co/yakazimir/smollm_1_7B_tulu3) does not state the dataset, the sequence length, or whether all parameters are trained, and its first logged evaluation is at step 200. Data, starting loss, and held-out sets differ between rows; no standard-process run was made on the models and data used here.
+
+| Run | Model | Optimizer, learning rate | Sequences / step | Steps in interval | Loss at start | Loss at end | Nats / step |
+| :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
+| Published (Hogan et al.) | Qwen-2.5 1.5B | Adam, 1e-5 | 32 | 0 to 200 | ~2.12 | ~1.93 | ~0.0010 |
+| Published (Hogan et al.) | Qwen-2.5 3B | Adam, 1e-5 | 32 | 0 to 200 | ~2.00 | ~1.82 | ~0.0009 |
+| Published (model card) | SmolLM2-1.7B | AdamW, 5e-6 | 256 | 200 to 400 | 1.2704 | 1.0435 | 0.0011 |
+| `ptlf-train` | Qwen3-0.6B | `m7` AdamW, 1e-5 | 1 | 0 to 3 or 6 | 4.4639 | 4.2947 to 4.3624 | 0.028 to 0.034 |
+| `ptlf-train` | Qwen3-1.7B | `m7` AdamW, 1e-5 | 1 | 0 to 3 or 6 | 3.9367 | 3.8150 to 3.8322 | 0.020 to 0.037 |
+| `ptlf-train` | SmolLM2-1.7B | `m7` AdamW, 1e-5 | 1 | 0 to 12 | 2.8769 | 2.8585 to 2.8648 | 0.0010 to 0.0015 |
+| `ptlf-train` | Llama-3.1-8B | `m7` AdamW, 1e-5 | 1 | 0 to 3 | 2.5184 | 2.4621 | 0.019 |
+
+The ratio of the `ptlf-train` rate to the published rate is about 20 to 40 for the Qwen rows and about 0.9 to 1.4 for `SmolLM2-1.7B`, the one model present on both sides. A `ptlf-train` step processes 64 tokens; a step of the published `Qwen-2.5` runs processes about 131,000 (32 chunks of 4,096). The starting losses differ (3.94 and 4.46 nats against about 2.0 to 2.1), and the two Qwen `ptlf-train` runs end at the first evaluation at or below the target.
+
+Precision of the reported losses. The trainer's arithmetic is exact integer arithmetic, so a loss on a given set of tokens carries no numerical error: the three seeds of each model log the same initial loss (4.4639, 3.9367, and 2.8769). Two other quantities bound how finely a loss change can be read:
+
+- Code step. Each batch loss is a `PTLF16` code with a relative step of 0.238%, which is 0.007 nats at a loss of 2.88, 0.009 nats at 3.94, and 0.011 nats at 4.46. The reported loss is the mean of four batch losses.
+- Token sample. The loss is computed on 256 held-out tokens and a different sample of tokens gives a different value. `llama-perplexity` on a 256-token context of the same held-out file reports a standard error across tokens of 5.49 on a perplexity of 24.30 (`Qwen3-0.6B`), 3.02 on 14.22 (`Qwen3-1.7B`), and 1.51 on 9.31 (`SmolLM2-1.7B`) at `m7`, which is 0.23, 0.21, and 0.16 nats.
+
+The measured loss decreases are 0.10 to 0.17 nats on the Qwen models and 0.012 to 0.018 nats on `SmolLM2-1.7B`.
 
 Each saved checkpoint was then loaded by `llama-perplexity` at `m7` and `m3` and evaluated on held-out `c4_val.txt`.
 
@@ -305,13 +341,13 @@ Whether training fits in device memory at one 64-token sequence per step. Values
 
 With the same count, all-`BF16` training of `Qwen3-1.7B` exceeds the T4's 16.1 GB above about 660 tokens per step. The 8B `ptlf-train` total of 34.6 GB is 33.1 state, 1.05 gradient buffer, and 0.41 activations.
 
-Cost per million training tokens at one 64-token sequence per step. The last column states whether mixed-precision training fits in the memory of the instance `ptlf-train` used; where it does not, the standard bound is for a larger instance and the ratio compares two different instances. The standard columns are lower bounds: `6N` FLOPs per token at 100% of single-precision peak (T4 8.1 TFLOPS and L40S 91.6 TFLOPS from the NVIDIA datasheets; `r7i.8xlarge` 3.28 TFLOPS from 16 cores, 3.2 GHz all-core turbo, 16 lanes, and an assumed two AVX-512 FMA units per core). The `ptlf-train` columns are measured; the T4 figures include evaluation time, the 8B figure excludes it.
+Cost per million training tokens at one 64-token sequence per step. The last column states whether mixed-precision training fits in the memory of the instance `ptlf-train` used; where it does not, the standard bound is for a larger instance and the ratio compares two different instances. The standard columns are lower bounds: `6N` FLOPs per token at 100% of single-precision peak (T4 8.1 TFLOPS and L40S 91.6 TFLOPS from the NVIDIA datasheets; `r7i.8xlarge` 3.28 TFLOPS from 16 cores, 3.2 GHz all-core turbo, 16 lanes, and an assumed two AVX-512 FMA units per core). The `ptlf-train` columns are measured; all figures exclude evaluation time and model load.
 
 | Model | Standard instance | FLOPs / step | s / step | USD / Mtok | `ptlf-train` instance | s / step | USD / Mtok | Ratio | Mixed precision on `ptlf-train` instance |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | ---: | :--- |
-| Qwen3-0.6B | `g4dn.xlarge` | 2.29e11 | 0.028 | 0.065 | `g4dn.xlarge` | 27.2 to 29.9 | 64.20 | 1,000 | fits (10.8 of 16.1 GB) |
-| Qwen3-1.7B | `g6e.xlarge` | 6.61e11 | 0.0072 | 0.058 | `g4dn.xlarge` | 56.1 to 62.4 | 137.36 | 2,400 | does not fit (31.2 of 16.1 GB) |
-| SmolLM2-1.7B | `g6e.xlarge` | 6.57e11 | 0.0072 | 0.058 | `g4dn.xlarge` | 50.6 to 50.7 | 115.59 | 2,000 | does not fit (31.0 of 16.1 GB) |
+| Qwen3-0.6B | `g4dn.xlarge` | 2.29e11 | 0.028 | 0.065 | `g4dn.xlarge` | 19.6 to 19.7 | 44.85 | 700 | fits (10.8 of 16.1 GB) |
+| Qwen3-1.7B | `g6e.xlarge` | 6.61e11 | 0.0072 | 0.058 | `g4dn.xlarge` | 38.7 to 39.3 | 89.06 | 1,500 | does not fit (31.2 of 16.1 GB) |
+| SmolLM2-1.7B | `g6e.xlarge` | 6.57e11 | 0.0072 | 0.058 | `g4dn.xlarge` | 36.5 to 36.6 | 83.49 | 1,400 | does not fit (31.0 of 16.1 GB) |
 | Llama-3.1-8B | `r7i.8xlarge` | 3.08e12 | 0.94 | 8.6 | `r7i.4xlarge` | 110.8 | 509 | 59 | does not fit (145.0 of 137.4 GB) |
 
 The datasheet mixed-precision peaks are 65 TFLOPS (T4) and 362 TFLOPS (L40S, `FP16` dense); using them would divide the two GPU bounds by 8.0 and 4.0.

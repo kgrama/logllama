@@ -1,0 +1,390 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{multirow}
+\usepackage{pdflscape}
+\usepackage{adjustbox}
+\usepackage{listings}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  frame=single,
+  framesep=4pt,
+  backgroundcolor=\color{black!4},
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  showstringspaces=false,
+  captionpos=b
+}
+
+\title{\textbf{Training in a Logarithmic Number System}\\[4pt]
+\large Mechanisms and Effects of Full-Parameter Training in \texttt{PTLF16}}
+
+\author{
+  Keshava Grama \\
+  \url{https://github.com/kgrama/logllama}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\texttt{ptlf-train} trains every weight of a language model in \texttt{PTLF16}, a 16-bit logarithmic number format with base $T \approx 1.8393$ and 256 codes per factor of $T$.
+The forward pass, loss, backward pass, and AdamW update use integer operations on log codes, with no \texttt{float} and no \texttt{int64\_t}.
+This paper describes how each stage is computed and what the log grid does to it.
+
+Three mechanisms differ from IEEE-754 training.
+Products and quotients are exact code additions, while sums are rounded to a grid with a relative step of $0.238\%$.
+Linear projections quantize both operands to 127 log-spaced levels per 32-element block and accumulate in 8-bit integer kernels.
+The optimizer writes each weight back as a code, so an update smaller than about $0.119\%$ of the weight leaves that weight unchanged.
+
+We derive the consequences from the code: at learning rate $10^{-5}$ a unit-size AdamW update changes only weights of magnitude below $8.4 \times 10^{-3}$; the second-moment decay is $0.99762$, the code nearest below one; and the epsilon term acts as $10^{-3}$ outside the square root.
+Measured runs on four models show held-out loss decreases of 0.012 to 0.17 nats over 3 to 12 steps.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Standard training keeps weights in \texttt{FP32} and, in mixed precision, a 16-bit working copy for the forward and backward pass~\cite{micikevicius2018mixed}.
+\texttt{ptlf-train} keeps one copy of the weights in \texttt{PTLF16} and performs every training operation on the 16-bit codes.
+A companion paper describes the workflow around this trainer (convert, train, serve) and its cost.
+This paper covers the arithmetic only:
+\begin{itemize}
+  \item which operations are exact and which are rounded (Section~\ref{sec:ops});
+  \item how the forward pass, loss, and backward pass are computed (Sections~\ref{sec:fwd} to \ref{sec:bwd});
+  \item how AdamW is computed in codes, with the decoded value of each constant (Section~\ref{sec:opt});
+  \item what the log grid does to weight updates, moments, and accumulations (Section~\ref{sec:effects});
+  \item what the logged runs show (Section~\ref{sec:measured}).
+\end{itemize}
+
+\begin{sloppypar}
+Every mechanism is cited to a function in the generated headers \texttt{ggml/src/ptlf/ptlf\_lemmas.h} and \texttt{ggml/src/ptlf/ptlf\_train.h}, which are emitted from the Rocq specification in \texttt{docs/ptlf-spec/}~\cite{rocq2025}.
+Quantities marked \emph{computed} are derived from the constants in that code; quantities marked \emph{measured} are taken from the logs in \texttt{docs/ptlf-paper/results/}.
+\end{sloppypar}
+
+% =====================================================================
+\section{Arithmetic on Log Codes}
+\label{sec:ops}
+
+\subsection{Format}
+A \texttt{PTLF16} value is an unsigned 16-bit integer with a sign bit and a 15-bit magnitude code $r$.
+Code $r = 0$ is exact zero; for $r \ge 1$ the value is $(-1)^s T^{(r - 16384)/256}$, where $T$ is the real root of $T^3 = T^2 + T + 1$ and $\ln T = 0.60938$.
+Adjacent codes differ by a factor of $T^{1/256}$, a relative step of $0.2383\%$ at every magnitude.
+The largest relative rounding error of a single value is half a code, $0.119\%$.
+
+\subsection{Exact and Rounded Operations}
+Table~\ref{tab:ops} lists the primitive operations.
+Multiplication and division add or subtract magnitude codes and saturate at codes 1 and 32767 (\texttt{p16\_mul}, \texttt{p16\_div}).
+They introduce no rounding: the product of two representable values is representable unless it saturates.
+Square root and reciprocal square root halve the exponent with a floor (\texttt{p16\_sqrt}, \texttt{p16\_rsqrt}), which discards half a code when the exponent is odd.
+
+Addition is the rounded operation.
+\texttt{p16\_add} orders the two operands by magnitude code, takes the code difference $d = r_1 - r_2 \ge 0$, and adds a table entry to the larger code: $r_1 + \mathrm{log1p}[d]$ for equal signs and $r_1 - \mathrm{log1m}[d]$ for opposite signs (\texttt{p16\_combine\_ge}).
+The tables hold 2848 entries.
+When $d \ge 2848$ the smaller operand is dropped and the larger is returned unchanged.
+A difference of 2848 codes is $11.125$ powers of $T$, a magnitude ratio of $1.14 \times 10^{-3}$.
+Subtraction is addition of the negated operand (\texttt{p16\_sub}).
+
+Sums of many terms use a different path.
+\texttt{p16\_sum\_block256} finds the largest magnitude in a block of up to 256 values, converts every value to a Q11 mantissa aligned to that maximum, accumulates in \texttt{int32\_t}, and encodes the result once.
+Values 14 or more powers of $T$ below the block maximum, a ratio of $1.97 \times 10^{-4}$, contribute zero.
+\texttt{p16\_sum\_n} applies this to blocks of 256 and then to the block results.
+
+\subsection{Consequence for Gradient Computation}
+A gradient computed by the chain rule is a sum of products.
+In this arithmetic the products carry no rounding error and each sum rounds once to the code grid.
+There is no NaN or infinity: every operation saturates.
+
+% =====================================================================
+\section{Forward Pass}
+\label{sec:fwd}
+
+One call to \texttt{ptlf\_train\_step} runs the forward pass, the loss, and, when the learning rate is non-zero, the backward pass and update.
+With learning rate zero it returns after the loss; the trainer uses this for evaluation.
+
+\subsection{Rotated Weights}
+Each 2D projection is stored in a rotated basis.
+At initialisation \texttt{ptlf\_train\_param\_init} applies a sign-masked 32-point Walsh-Hadamard transform to every 32-element block of every row (\texttt{ptlf\_had32\_fwd\_mat\_inplace}).
+When the model buffer is writable, this is done in place on the loaded weights and no second copy is made.
+The forward pass applies the same rotation to the normalised activations before a projection whose weights are rotated, so the product of rotated weights and rotated activations equals the product in the original basis up to rounding in the transform.
+The token embedding is read through the inverse transform (\texttt{ptlf\_had32\_inv\_row}).
+
+\subsection{Linear Projections}
+\texttt{ptlf\_train\_gemm\_mt} computes $Y = X W^\top$ through \texttt{ptlf\_train\_amx\_gemm}, which tries the CUDA kernel first and the AMX-INT8 kernel second, and falls back to scalar \texttt{PTLF16} code.
+Both integer kernels follow the same steps:
+\begin{enumerate}
+  \item Split each row of both operands into blocks of 32 elements along the inner dimension.
+  \item For each block, take the largest magnitude code as the block scale (\texttt{p16\_max\_r\_vec}).
+  \item Quantize each element to one of 127 log-spaced levels below the scale (\texttt{m32\_quant\_elem} with $B = 7$). The level spacing is 16 codes, a relative step of $3.88\%$. An element more than $126.5$ levels below the scale, a ratio of $1/124$, becomes zero.
+  \item Map the level to a signed 8-bit linear value and compute block dot products in 8-bit integer arithmetic. The AMX path stores one operand as unsigned bytes with an offset of 128 and removes the offset with a per-block sum of the other operand.
+  \item Combine the block results with the two block scales in the log domain, accumulate across blocks, encode once, and multiply by $(128/127)^2$.
+\end{enumerate}
+The operands are re-quantized on every call; no quantized copy of the weights is kept between steps on the CPU path.
+
+\subsection{Normalisation, Attention, and Activation}
+RMSNorm squares the inputs with \texttt{p16\_mul}, sums them with \texttt{p16\_sum\_n}, divides by the width, adds epsilon, and takes \texttt{p16\_rsqrt}; the reciprocal root is saved per token for the backward pass (\texttt{ptlf\_p16\_rmsnorm\_fwd\_save}).
+Causal attention computes each score as a scaled dot product, applies a softmax over the visible positions, and saves the probabilities for all heads (\texttt{ptlf\_p16\_causal\_attn\_fwd}).
+Rotary position embedding computes its angles in \texttt{PTLF16}: the inverse frequency is \texttt{p16\_exp} of a scaled \texttt{p16\_ln}, and sine and cosine are fifth- and fourth-order polynomials on the angle reduced to $[-\pi, \pi]$ (\texttt{p16\_sincos}).
+The feed-forward block is SwiGLU with the gate and up projections saved.
+
+% =====================================================================
+\section{Loss}
+\label{sec:loss}
+
+\texttt{ptlf\_p16\_cross\_entropy\_grad} computes the loss and its gradient with respect to the logits.
+For each token it finds the largest logit $m$, computes $e_v = \exp(z_v - m)$ for every vocabulary entry with \texttt{p16\_exp}, sums them to $S$, and divides to get the probabilities.
+The loss for target $y$ is $\ln S - (z_y - m)$ and the gradient is the probability vector with one subtracted at $y$.
+Loss and gradient are multiplied by $1/n$ for $n$ tokens.
+
+The returned loss is itself a \texttt{PTLF16} code.
+One code step is $0.238\%$ of the loss value: 0.0069 nats at a loss of 2.88, 0.0094 at 3.94, and 0.0106 at 4.46 (computed).
+The step-1 training losses logged for \texttt{Llama-3.1-8B-Instruct} are 3.3830, 3.1573, and 3.3669 nats, which are codes 16896, 16867, and 16894 (measured).
+
+% =====================================================================
+\section{Backward Pass}
+\label{sec:bwd}
+
+\subsection{Gradients of a Projection}
+For $Y = X W^\top$ with upstream gradient $dY$, the trainer needs $dX = dY\, W$ and $dW = dY^\top X$.
+Both are computed with the same 8-bit kernel as the forward pass:
+\begin{itemize}
+  \item \texttt{ptlf\_p16\_gemm\_bwd\_x} builds a transposed copy of $W$ and calls the kernel with $dY$ and $W^\top$. The transposed copy is allocated and freed inside the call.
+  \item \texttt{ptlf\_p16\_gemm\_bwd\_w} transposes $dY$ and $X$ so that the inner dimension is the token axis, then calls the kernel. The 32-element blocks therefore run along tokens: with 64 tokens per step each weight gradient is the combination of two blocks.
+\end{itemize}
+The quantization of Section~\ref{sec:fwd} applies to both.
+In $dW$, a per-token contribution more than a factor of 124 below the largest contribution in its 32-token block is quantized to zero.
+
+\subsection{Other Operators}
+RMSNorm backward recomputes the normalised input from the saved reciprocal root, forms the gradient of the gain as a running \texttt{p16\_add}, and subtracts the projection onto the normalised input (\texttt{ptlf\_p16\_rmsnorm\_bwd}).
+The rotary backward applies the transposed rotation with the same angle table (\texttt{ptlf\_p16\_rope\_bwd}).
+SwiGLU backward evaluates the sigmoid and the SiLU derivative in \texttt{PTLF16} (\texttt{ptlf\_p16\_swiglu\_bwd}).
+Attention backward uses the saved probabilities (\texttt{ptlf\_p16\_causal\_attn\_bwd}).
+
+\subsection{Fused Update and Memory}
+The trainer does not store a gradient for the whole model.
+It walks the layers from last to first, and for each projection it:
+\begin{enumerate}
+  \item computes $dX$ from the weights as they stand;
+  \item computes $dW$ into one shared buffer, \texttt{grad\_scratch};
+  \item applies the optimizer step to that projection at once (\texttt{ptlf\_train\_param\_step}).
+\end{enumerate}
+\texttt{grad\_scratch} holds one \texttt{PTLF16} value per element of the largest tensor.
+The gradient passed to earlier layers is computed before the weights of the current projection change.
+The moment arrays for a tensor are allocated the first time that tensor is stepped.
+
+% =====================================================================
+\section{Optimizer}
+\label{sec:opt}
+
+\subsection{AdamW in Codes}
+\texttt{ptlf\_p16\_adamw\_step\_m7} applies, for each element with gradient $g$, weight $w$, and moments $m$, $v$:
+\begin{align}
+  m &\leftarrow \beta_1 m + (1 - \beta_1)\, g, \\
+  v &\leftarrow \beta_2 v + (1 - \beta_2)\, g^2, \\
+  \hat m &= m / (1 - \beta_1^t), \qquad \hat v = v / (1 - \beta_2^t), \\
+  u &= \hat m \cdot \mathrm{rsqrt}(\hat v + \epsilon) + \lambda w, \\
+  w &\leftarrow w - \eta\, u .
+\end{align}
+Every product is \texttt{p16\_mul}, every sum is \texttt{p16\_add} or \texttt{p16\_sub}, and the reciprocal root is \texttt{p16\_rsqrt}.
+The powers $\beta^t$ are kept as running products, which in codes is a subtraction of a constant per step and is exact.
+Weight decay $\lambda$ is passed for projections and is zero for normalisation gains and biases.
+On the CUDA path, tensors of 4096 or more elements are stepped by a GPU kernel (\texttt{ptlf\_cuda\_adamw\_m7\_run}); that kernel was not read for this paper.
+
+\subsection{Constants}
+The constants are \texttt{PTLF16} codes fixed in \texttt{ptlf\_train\_step}.
+Table~\ref{tab:consts} gives each code and its decoded value.
+Two differ from the usual AdamW defaults~\cite{kingma2015adam,loshchilov2019adamw}:
+\begin{itemize}
+  \item $\beta_2$ is code 16383, one code below 1.0, which decodes to $0.99762$. The grid has no code between this value and 1.0, so $0.999$ is not representable. The averaging horizon $1/(1 - \beta_2)$ is 421 steps against 1000.
+  \item $\epsilon$ is code 10580, which decodes to $1.0 \times 10^{-6}$, and it is added inside the square root. Its effect on the denominator is that of $10^{-3}$ added outside the root, against the usual $10^{-8}$.
+\end{itemize}
+
+\subsection{Moment Storage}
+The first and second moments are not stored as 16-bit codes.
+After each step the 32 moments of a block are quantized to the 127-level format of Section~\ref{sec:fwd}: one 16-bit scale equal to the largest magnitude in the block, and one byte per element (\texttt{m32\_quant\_elem}, \texttt{m32\_pack\_u8}).
+Before the next step they are expanded back to codes (\texttt{m32\_dequant\_elem}).
+The stored moment therefore has a relative step of $3.88\%$, and a moment more than a factor of 124 below the largest in its block is stored as zero.
+Storage is $1 + 2/32$ bytes per element per moment.
+SGD with momentum uses the same storage for its single moment (\texttt{ptlf\_p16\_sgd\_step\_m7}).
+
+% =====================================================================
+\section{Effects of the Log Grid on Training}
+\label{sec:effects}
+
+This section derives effects from the mechanisms above. All figures here are computed.
+
+\subsection{Update Threshold}
+The update $w \leftarrow w - \eta u$ is a \texttt{p16\_sub}, so its result is a code.
+If $|\eta u|$ is less than half a code step of $w$, a relative size of $0.119\%$, the nearest code to the exact result is the code of $w$.
+The addition table drops the smaller operand outright when the ratio is below $1.14 \times 10^{-3}$.
+In both cases the weight is unchanged, and the lost update is not carried to the next step.
+A weight that does change moves by at least one code, a relative change of $0.238\%$.
+
+On the first step $\hat m = g$ and $\hat v = g^2$, so $|u| = |g| / \sqrt{g^2 + \epsilon}$, which is at most 1 and close to 1 when $|g| \gg 10^{-3}$.
+A weight then changes only if
+\begin{equation}
+  |w| \;<\; \frac{\eta\, |u|}{1.19 \times 10^{-3}} .
+\end{equation}
+Table~\ref{tab:thresh} evaluates this bound for $|u| = 1$ at three learning rates and compares it with the same bound for other weight formats.
+At $\eta = 10^{-5}$ the bound is $8.4 \times 10^{-3}$ for \texttt{PTLF16}.
+For \texttt{FP32} master weights the bound is 168, above the magnitude of the weights of these models.
+
+Two properties follow.
+The threshold is relative: it scales with $|w|$, so small weights register updates that large weights do not.
+And the smallest registered change is a fixed fraction of the weight, so the applied change to a weight just below the bound is about twice the requested $\eta |u|$.
+
+\subsection{Small Gradients}
+Because $\epsilon$ acts as $10^{-3}$, an element with $|g| \ll 10^{-3}$ on the first step has $|u| \approx |g| / 10^{-3}$, below 1.
+The bound of Table~\ref{tab:thresh} scales down by the same factor for that element.
+
+\subsection{Moments}
+Quantizing a moment to a $3.88\%$ grid after every step changes its stored value by up to $1.9\%$ per step.
+An element whose second moment is more than a factor of 124 below the block maximum has $v$ stored as zero; its next update uses $\hat v = (1 - \beta_2) g^2 / (1 - \beta_2^t)$ from the current gradient alone.
+With $\beta_2 = 0.99762$ the second moment follows recent gradients more closely than with $0.999$.
+
+\subsection{Accumulation}
+In the 8-bit kernels the accumulation across the 32 elements of a block is exact integer arithmetic; the rounding is in the per-element quantization before it and in the single encode after it.
+In the scalar fallback and in the running sums of the normalisation backward pass, each \texttt{p16\_add} rounds to the grid, and a term more than 11.125 powers of $T$ below the running total is dropped.
+
+\subsection{Determinism}
+All operations are integer operations.
+The three seeds of each model in the T4 runs log the same initial held-out loss: 4.4639, 3.9367, and 2.8769 (measured).
+
+% =====================================================================
+\section{Measured Behaviour}
+\label{sec:measured}
+
+Table~\ref{tab:runs} lists the logged runs.
+All use AdamW with the constants of Table~\ref{tab:consts}, a constant learning rate, and one sequence per step.
+Listing~\ref{lst:run} gives the command for the 8B run.
+
+\begin{lstlisting}[caption={AMX-INT8 training run of \texttt{Llama-3.1-8B-Instruct}.},label={lst:run}]
+ptlf-train -m Llama-3.1-8B-Instruct-PTLF16.gguf -f c4_train.txt \
+  --eval-file c4_val.txt --eval-every 1 --eval-batches 2 \
+  --steps 3 --seq 64 --lr 1e-5 --opt adamw --mllog -t 8
+\end{lstlisting}
+
+At learning rate $10^{-5}$ and 64 tokens per step, held-out loss decreased in all ten runs between the first and last evaluation: by 0.10 to 0.17 nats on \texttt{Qwen3-0.6B} and \texttt{Qwen3-1.7B} over 3 to 6 steps, by 0.012 to 0.018 nats on \texttt{SmolLM2-1.7B} over 12 steps, and by 0.056 nats on \texttt{Llama-3.1-8B-Instruct} over 3 steps.
+In \texttt{SmolLM2-1.7B} seed 137 the loss at step 6 (2.8780) was above the initial value (2.8769).
+At learning rate $3 \times 10^{-5}$ and 8 tokens per step on \texttt{Llama-3.1-8B-Instruct}, held-out loss rose from 6.2779 to 8.2361 nats over 10 steps.
+The trainer has no learning-rate warmup and no gradient clipping.
+
+Each held-out loss is computed on 256 tokens (128 for the 8B run).
+\texttt{llama-perplexity} on a 256-token context of the same held-out file reports a standard error across tokens equal to 0.16 to 0.23 nats for the three T4 models.
+
+A published continued-pretraining run of \texttt{Qwen-2.5} 1.5B and 3B with Adam at learning rate $10^{-5}$, 10 warmup steps, and 32 sequences of 4096 tokens per step reports a held-out loss decrease of about 0.0009 to 0.0010 nats per step over its first 200 steps, read from its Figure 8~\cite{hogan2025qfinetune}.
+The \texttt{ptlf-train} runs on the two Qwen3 models report 0.020 to 0.037 nats per step.
+The two sets of runs differ in data, starting loss, tokens per step, and run length.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+Training in \texttt{PTLF16} replaces rounded products and exact-format sums with exact products and grid-rounded sums.
+The trainer quantizes projection operands and optimizer moments to 127 log levels per 32-element block, and writes weights back to a grid with a $0.238\%$ step.
+The computed consequences are an update threshold proportional to the weight, a second-moment decay fixed at $0.99762$, and an effective epsilon of $10^{-3}$.
+The logged runs show loss decreases at learning rate $10^{-5}$ and a loss increase at $3 \times 10^{-5}$ with 8-token steps.
+
+% Tables
+\begin{landscape}
+\begin{table}[p]
+\centering
+\caption{Primitive operations on \texttt{PTLF16} codes (\texttt{ptlf\_lemmas.h}). $r$ is the magnitude code and $B = 16384$.}
+\label{tab:ops}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Operation & Function & Computation on codes & Rounding \\
+\midrule
+Multiply & \texttt{p16\_mul} & $r_1 + r_2 - B$, clamp to $[1, 32767]$ & none; saturates \\
+Divide & \texttt{p16\_div} & $r_1 - r_2 + B$, clamp to $[1, 32767]$ & none; saturates \\
+Square root & \texttt{p16\_sqrt} & $B + \lfloor (r - B)/2 \rfloor$ & up to half a code ($0.119\%$) \\
+Reciprocal square root & \texttt{p16\_rsqrt} & $B - \lfloor (r - B)/2 \rfloor$ & up to half a code ($0.119\%$) \\
+Add, subtract & \texttt{p16\_add}, \texttt{p16\_sub} & larger code plus or minus a table entry indexed by the code difference & to one code; smaller operand dropped at a difference of 2848 codes (ratio $1.14 \times 10^{-3}$) \\
+Sum of $n$ & \texttt{p16\_sum\_n} & Q11 mantissas aligned to the block maximum, summed in \texttt{int32\_t}, encoded once & one encode per 256-block; terms below $T^{-14}$ of the maximum ($1.97 \times 10^{-4}$) dropped \\
+Exponential, logarithm & \texttt{p16\_exp}, \texttt{p16\_ln} & scaling by stored constants 16592 and 18922 & constants have relative error $0.020\%$ and $0.09\%$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Optimizer constants in \texttt{ptlf\_train\_step}. Decoded values are $T^{(r - 16384)/256}$ (computed). The learning-rate code is produced from the command-line value at start-up.}
+\label{tab:consts}
+\begin{tabular}{@{}llrll@{}}
+\toprule
+Constant & Role & Code & Decoded value & Usual AdamW default \\
+\midrule
+$\beta_1$ & first-moment decay & 16340 & 0.90056 & 0.9 \\
+$\beta_2$ & second-moment decay & 16383 & 0.99762 & 0.999 \\
+$\epsilon$ & added inside the square root & 10580 & $1.0 \times 10^{-6}$ (acts as $10^{-3}$ outside the root) & $10^{-8}$ outside the root \\
+$\eta = 10^{-5}$ & learning rate & 11547 & $9.990 \times 10^{-6}$ & --- \\
+$\eta = 3 \times 10^{-5}$ & learning rate & 12009 & $3.0004 \times 10^{-5}$ & --- \\
+$\eta = 10^{-4}$ & learning rate & 12515 & $1.0006 \times 10^{-4}$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Largest weight magnitude that changes under an update of absolute size $\eta$ (that is, $|u| = 1$), for weights stored in each format (computed). The bound is $\eta$ divided by half the relative step of the format; for the IEEE formats the relative step at the bottom of a binade is used.}
+\label{tab:thresh}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Weight format & Half relative step & $\eta = 10^{-5}$ & $\eta = 3 \times 10^{-5}$ & $\eta = 10^{-4}$ \\
+\midrule
+\texttt{BF16} (7-bit mantissa)  & $3.91 \times 10^{-3}$ & $2.6 \times 10^{-3}$ & $7.7 \times 10^{-3}$ & $2.6 \times 10^{-2}$ \\
+\texttt{PTLF16}                 & $1.19 \times 10^{-3}$ & $8.4 \times 10^{-3}$ & $2.5 \times 10^{-2}$ & $8.4 \times 10^{-2}$ \\
+\texttt{FP16} (10-bit mantissa) & $4.88 \times 10^{-4}$ & $2.0 \times 10^{-2}$ & $6.1 \times 10^{-2}$ & $2.0 \times 10^{-1}$ \\
+\texttt{FP32} (23-bit mantissa) & $5.96 \times 10^{-8}$ & $1.7 \times 10^{2}$  & $5.0 \times 10^{2}$  & $1.7 \times 10^{3}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Logged \texttt{ptlf-train} runs (measured). Held-out loss is on 256 tokens (128 for the 8B runs). The T4 runs stop at the first evaluation at or below the initial loss minus 0.1 nats, or at the step limit.}
+\label{tab:runs}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lllrrrrrr@{}}
+\toprule
+Model & Hardware & Seed & Learning rate & Tokens / step & Steps & Initial loss & Final loss & Nats / step \\
+\midrule
+Qwen3-0.6B   & T4 & 42   & $10^{-5}$ & 64 & 6  & 4.4639 & 4.2962 & 0.0280 \\
+Qwen3-0.6B   & T4 & 137  & $10^{-5}$ & 64 & 3  & 4.4639 & 4.3624 & 0.0338 \\
+Qwen3-0.6B   & T4 & 2026 & $10^{-5}$ & 64 & 6  & 4.4639 & 4.2947 & 0.0282 \\
+Qwen3-1.7B   & T4 & 42   & $10^{-5}$ & 64 & 3  & 3.9367 & 3.8322 & 0.0348 \\
+Qwen3-1.7B   & T4 & 137  & $10^{-5}$ & 64 & 6  & 3.9367 & 3.8150 & 0.0203 \\
+Qwen3-1.7B   & T4 & 2026 & $10^{-5}$ & 64 & 3  & 3.9367 & 3.8267 & 0.0367 \\
+SmolLM2-1.7B & T4 & 42   & $10^{-5}$ & 64 & 12 & 2.8769 & 2.8599 & 0.0014 \\
+SmolLM2-1.7B & T4 & 137  & $10^{-5}$ & 64 & 12 & 2.8769 & 2.8648 & 0.0010 \\
+SmolLM2-1.7B & T4 & 2026 & $10^{-5}$ & 64 & 12 & 2.8769 & 2.8585 & 0.0015 \\
+Llama-3.1-8B & \texttt{r7i.4xlarge} & --- & $10^{-5}$ & 64 & 3 & 2.5184 & 2.4621 & 0.0188 \\
+Llama-3.1-8B & \texttt{r7i.4xlarge} & --- & $3 \times 10^{-5}$ & 8 & 10 & 6.2779 & 8.2361 & $-0.1958$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\end{landscape}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
