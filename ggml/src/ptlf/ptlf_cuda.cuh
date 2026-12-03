@@ -48,6 +48,15 @@ __device__ __forceinline__ uint16_t ptlf_d_div(uint16_t c1, uint16_t c2) {
     uint16_t r = ((uint16_t)(((r_raw < 1) ? 1 : ((r_raw > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : r_raw))));
     return (neg ? ((uint16_t)((PTLF_SIGN16 | r))) : r);
 }
+__device__ __forceinline__ uint16_t ptlf_d_shift_rung(int32_t dq, uint16_t c) {
+    uint16_t r = ptlf_d_code_r(c);
+    if ((r == 0)) {
+        return 0;
+    }
+    int32_t r2 = (((int32_t)(r)) + (dq * PTLF_RUNGS16));
+    uint16_t rc = ((uint16_t)(((r2 < 1) ? 1 : ((r2 > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : r2))));
+    return (ptlf_d_code_neg(c) ? ((uint16_t)((PTLF_SIGN16 | rc))) : rc);
+}
 __device__ __forceinline__ uint16_t ptlf_d_sqrt(uint16_t c) {
     uint16_t r = ptlf_d_code_r(c);
     if (((r == 0) || ptlf_d_code_neg(c))) {
@@ -706,5 +715,222 @@ __global__ void ptlf_cuda_adamw_m7_kernel(uint16_t * w, uint16_t * m_scales, uin
         uint32_t pos = (off + i);
         m_qs[pos] = ptlf_d_m7_quant(ms_out, mb[i]);
         v_qs[pos] = ptlf_d_m7_quant(vs_out, vb[i]);
+    }
+}
+__global__ void ptlf_cuda_max_r_kernel(uint32_t * out_max, const uint16_t * data, size_t n) {
+    size_t idx = ((((size_t)(blockIdx.x)) * ((size_t)(blockDim.x))) + ((size_t)(threadIdx.x)));
+    size_t stride = (((size_t)(gridDim.x)) * ((size_t)(blockDim.x)));
+    uint32_t mx = 0u;
+    for (size_t i = idx; (i < n); i += stride) {
+        uint32_t rv = ((uint32_t)(ptlf_d_code_r(data[i])));
+        if ((rv > mx)) {
+            mx = rv;
+        }
+    }
+    for (int d = 16; (d >= 1); d >>= 1) {
+        uint32_t p = __shfl_xor_sync(4294967295u, mx, d);
+        if ((p > mx)) {
+            mx = p;
+        }
+    }
+    if (((threadIdx.x & 31u) == 0u)) {
+        atomicMax(out_max, mx);
+    }
+}
+__global__ void ptlf_cuda_pack_weights_kernel(int8_t * dst_i8, uint16_t * dst_scales, uint16_t * dst_row_scales, const uint16_t * src, const uint16_t * gamma, const int8_t * level_i8, uint16_t s_T, uint32_t n_rows, uint32_t n_cols, uint32_t nb, int B) {
+    uint32_t r = blockIdx.x;
+    if ((r >= n_rows)) {
+        return;
+    }
+    uint32_t tid = threadIdx.x;
+    uint32_t warp = (tid >> 5u);
+    uint32_t lane = (tid & 31u);
+    size_t row_off = (((size_t)(r)) * ((size_t)(n_cols)));
+    __shared__ uint32_t smax[8];
+    __shared__ uint16_t s_r_sh[1];
+    uint32_t rmax = 0u;
+    for (uint32_t c = tid; (c < n_cols); c += 256u) {
+        uint16_t v = src[(row_off + ((size_t)(c)))];
+        if ((gamma != NULL)) {
+            v = ptlf_d_mul(v, gamma[c]);
+        }
+        v = ptlf_d_div(v, s_T);
+        uint32_t rv = ((uint32_t)(ptlf_d_code_r(v)));
+        if ((rv > rmax)) {
+            rmax = rv;
+        }
+    }
+    for (int d = 16; (d >= 1); d >>= 1) {
+        uint32_t p = __shfl_xor_sync(4294967295u, rmax, d);
+        if ((p > rmax)) {
+            rmax = p;
+        }
+    }
+    if ((lane == 0u)) {
+        smax[warp] = rmax;
+    }
+    __syncthreads();
+    if ((tid == 0u)) {
+        uint32_t bm = 0u;
+        for (int w = 0; (w < 8); (++w)) {
+            if ((smax[w] > bm)) {
+                bm = smax[w];
+            }
+        }
+        uint16_t sr = ptlf_d_add(((uint16_t)(bm)), PTLF_ONE16);
+        dst_row_scales[r] = sr;
+        s_r_sh[0] = sr;
+    }
+    __syncthreads();
+    uint16_t s_r = s_r_sh[0];
+    int32_t stride = (16 * (1 << (7 - B)));
+    int32_t lvls = ((1 << B) - 1);
+    int32_t half_stride = (stride >> 1);
+    size_t row_blk = (((size_t)(r)) * ((size_t)(nb)));
+    for (uint32_t b = warp; (b < nb); b += 8u) {
+        uint32_t off = (b * 32u);
+        uint32_t rem = (n_cols - off);
+        uint32_t len = ((rem < 32u) ? rem : 32u);
+        uint32_t si = lane;
+        if ((len < 32u)) {
+            uint32_t period = (2u * len);
+            uint32_t m = (lane % period);
+            si = ((m < len) ? m : ((period - 1u) - m));
+        }
+        uint32_t col = (off + si);
+        uint16_t v = src[(row_off + ((size_t)(col)))];
+        if ((gamma != NULL)) {
+            v = ptlf_d_mul(v, gamma[col]);
+        }
+        v = ptlf_d_div(ptlf_d_div(v, s_T), s_r);
+        if ((((2272753800u >> lane) & 1u) != 0u)) {
+            v = ptlf_d_neg(v);
+        }
+        for (int d = 1; (d < 32); d = (d << 1)) {
+            uint16_t partner = ((uint16_t)(__shfl_xor_sync(4294967295u, ((uint32_t)(v)), d)));
+            v = (((lane & ((uint32_t)(d))) == 0u) ? ptlf_d_add(v, partner) : ptlf_d_sub(partner, v));
+        }
+        v = ptlf_d_shift_rung(-3, v);
+        if ((len < 32u)) {
+            uint16_t ts = ptlf_d_sqrt(ptlf_d_div(ptlf_d_of_pos_int(((int32_t)(len))), ptlf_d_of_pos_int(32)));
+            v = ptlf_d_mul(v, ts);
+        }
+        uint32_t sc32 = ((uint32_t)(ptlf_d_code_r(v)));
+        for (int d = 16; (d >= 1); d >>= 1) {
+            uint32_t p = __shfl_xor_sync(4294967295u, sc32, d);
+            if ((p > sc32)) {
+                sc32 = p;
+            }
+        }
+        uint16_t sc = ((uint16_t)(sc32));
+        if ((lane == 0u)) {
+            dst_scales[(row_blk + ((size_t)(b)))] = sc;
+        }
+        uint16_t rv = ptlf_d_code_r(v);
+        int8_t v8 = 0;
+        if (((sc != 0) && (rv != 0))) {
+            int32_t delta = ((sc <= rv) ? 0 : ((int32_t)((sc - rv))));
+            int32_t idx = ((delta + half_stride) / stride);
+            if ((idx < lvls)) {
+                int8_t mag = level_i8[(lvls - idx)];
+                v8 = (ptlf_d_code_neg(v) ? ((int8_t)((-mag))) : mag);
+            }
+        }
+        dst_i8[(((row_blk + ((size_t)(b))) * ((size_t)(32u))) + ((size_t)(lane)))] = v8;
+    }
+}
+__global__ void ptlf_cuda_flash_attn_kernel(uint16_t * dst, const uint16_t * q, const uint16_t * k, const uint16_t * v, const uint32_t * c_start, const uint32_t * c_len, const uint16_t * attn_sinks, uint16_t attn_scale, uint32_t n_tokens, uint32_t n_head, uint32_t n_head_kv, uint32_t hd) {
+    uint32_t h = blockIdx.x;
+    uint32_t t = blockIdx.y;
+    if (((h >= n_head) || (t >= n_tokens))) {
+        return;
+    }
+    uint32_t lane = threadIdx.x;
+    uint32_t kv_group = (n_head / n_head_kv);
+    uint32_t kh = (h / kv_group);
+    uint32_t q_dim = (n_head * hd);
+    uint32_t kv_dim = (n_head_kv * hd);
+    uint32_t cs = c_start[t];
+    uint32_t n_ctx = c_len[t];
+    uint32_t n_regs = ((hd + 31u) / 32u);
+    __shared__ uint16_t s_scores[32];
+    __shared__ uint16_t s_probs[32];
+    uint16_t q_reg[8];
+    uint16_t o_reg[8];
+    size_t q_base = ((((size_t)(t)) * ((size_t)(q_dim))) + (((size_t)(h)) * ((size_t)(hd))));
+    for (uint32_t ri = 0u; (ri < n_regs); (++ri)) {
+        uint32_t d = ((ri * 32u) + lane);
+        q_reg[ri] = ((d < hd) ? q[(q_base + ((size_t)(d)))] : 0);
+        o_reg[ri] = 0;
+    }
+    int has_m = 0;
+    uint16_t m_cur = 0;
+    uint16_t l_cur = 0;
+    if ((attn_sinks != NULL)) {
+        has_m = 1;
+        m_cur = attn_sinks[h];
+        l_cur = PTLF_ONE16;
+    }
+    for (uint32_t c0 = 0u; (c0 < n_ctx); c0 += 32u) {
+        uint32_t rem = (n_ctx - c0);
+        uint32_t tile_n = ((rem < 32u) ? rem : 32u);
+        for (uint32_t j = 0u; (j < tile_n); (++j)) {
+            size_t k_base = ((((size_t)(((cs + c0) + j))) * ((size_t)(kv_dim))) + (((size_t)(kh)) * ((size_t)(hd))));
+            int32_t dsum = 0;
+            int32_t dq = 0;
+            for (uint32_t ri = 0u; (ri < n_regs); (++ri)) {
+                uint32_t d = ((ri * 32u) + lane);
+                if ((d < hd)) {
+                    uint16_t kv = k[(k_base + ((size_t)(d)))];
+                    ptlf_d_add_to_acc((&dsum), (&dq), ptlf_d_mul(q_reg[ri], kv));
+                }
+            }
+            ptlf_d_warp_reduce_acc((&dsum), (&dq));
+            if ((lane == 0u)) {
+                s_scores[j] = ptlf_d_mul(attn_scale, ptlf_d_acc_finish(dsum, dq));
+            }
+        }
+        __syncwarp(4294967295u);
+        uint16_t m_tile = s_scores[0];
+        for (uint32_t j = 1u; (j < tile_n); (++j)) {
+            if (ptlf_d_gt(s_scores[j], m_tile)) {
+                m_tile = s_scores[j];
+            }
+        }
+        uint16_t m_new = (((has_m == 0) || ptlf_d_gt(m_tile, m_cur)) ? m_tile : m_cur);
+        uint16_t alpha = (has_m ? ptlf_d_exp(ptlf_d_sub(m_cur, m_new)) : 0);
+        uint16_t p_lane = ((lane < tile_n) ? ptlf_d_exp(ptlf_d_sub(s_scores[lane], m_new)) : 0);
+        s_probs[lane] = p_lane;
+        __syncwarp(4294967295u);
+        int32_t lsum = 0;
+        int32_t lq = 0;
+        ptlf_d_add_to_acc((&lsum), (&lq), p_lane);
+        ptlf_d_warp_reduce_acc((&lsum), (&lq));
+        uint16_t l_tile = ptlf_d_acc_finish(lsum, lq);
+        uint16_t l_new = (has_m ? ptlf_d_add(ptlf_d_mul(l_cur, alpha), l_tile) : l_tile);
+        for (uint32_t ri = 0u; (ri < n_regs); (++ri)) {
+            uint32_t d = ((ri * 32u) + lane);
+            if ((d < hd)) {
+                int32_t osum = 0;
+                int32_t oq = 0;
+                if (has_m) {
+                    ptlf_d_add_to_acc((&osum), (&oq), ptlf_d_mul(o_reg[ri], alpha));
+                }
+                for (uint32_t j = 0u; (j < tile_n); (++j)) {
+                    size_t v_idx = (((((size_t)(((cs + c0) + j))) * ((size_t)(kv_dim))) + (((size_t)(kh)) * ((size_t)(hd)))) + ((size_t)(d)));
+                    ptlf_d_add_to_acc((&osum), (&oq), ptlf_d_mul(s_probs[j], v[v_idx]));
+                }
+                o_reg[ri] = ptlf_d_acc_finish(osum, oq);
+            }
+        }
+        m_cur = m_new;
+        l_cur = l_new;
+        has_m = 1;
+    }
+    for (uint32_t ri = 0u; (ri < n_regs); (++ri)) {
+        uint32_t d = ((ri * 32u) + lane);
+        if ((d < hd)) {
+            dst[(q_base + ((size_t)(d)))] = ptlf_d_div(o_reg[ri], l_cur);
+        }
     }
 }

@@ -876,7 +876,7 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
     const uint16_t p127 = p16_of_pos_int(127);
     const uint16_t had5_scale = p16_mul(had_trib_corr_c(5), p16_div(p16_mul(p128, p128), p16_mul(p127, p127)));
 #if defined(PTLF_HAVE_CUDA)
-    if (((!is_u4) && ((W->qs_i8 != NULL) && ((s_rms == NULL) && ptlf_cuda_enabled())))) {
+    if (((!is_u4) && ((W->qs_i8 != NULL) && ptlf_cuda_enabled()))) {
         if ((ith > 0)) {
             return;
         }
@@ -898,6 +898,15 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
             free(x_i8_cu);
             free(x_sc_cu);
             if (cu_ok) {
+                if ((s_rms != NULL)) {
+                    for (size_t tc = 0; (tc < nt_sz); (++tc)) {
+                        uint16_t * drow_c = (((uint16_t *)(dst->data)) + (tc * ((size_t)(n_rows))));
+                        const uint16_t sr_c = s_rms[tc];
+                        for (size_t rc = 0; (rc < ((size_t)(n_rows))); (++rc)) {
+                            drow_c[rc] = p16_mul(sr_c, drow_c[rc]);
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -1486,6 +1495,70 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
     const int hd = ly->head_dim;
     const int64_t q_dim = q_rope->ne[0];
     const int64_t n_tokens = q_rope->ne[1];
+#if defined(PTLF_HAVE_CUDA)
+    if (((n_tokens > 0) && ((hd <= 256) && ptlf_cuda_enabled()))) {
+        if ((ith > 0)) {
+            return;
+        }
+        const int nhkv_c = ly->n_head_kv;
+        const size_t nkv_c = (&ly->kv_heads[0])->seq_len;
+        if ((nkv_c > 0)) {
+            const size_t kv_dim_c = (((size_t)(nhkv_c)) * ((size_t)(hd)));
+            const size_t q_tot_c = (((size_t)(n_tokens)) * ((size_t)(q_dim)));
+            uint16_t * q_cu = ((uint16_t *)(malloc((q_tot_c * sizeof(uint16_t)))));
+            uint16_t * k_cu = ((uint16_t *)(malloc(((nkv_c * kv_dim_c) * sizeof(uint16_t)))));
+            uint16_t * v_cu = ((uint16_t *)(malloc(((nkv_c * kv_dim_c) * sizeof(uint16_t)))));
+            uint32_t * cs_cu = ((uint32_t *)(malloc((((size_t)(n_tokens)) * sizeof(uint32_t)))));
+            uint32_t * cl_cu = ((uint32_t *)(malloc((((size_t)(n_tokens)) * sizeof(uint32_t)))));
+            if ((q_cu && (k_cu && (v_cu && (cs_cu && cl_cu))))) {
+                const size_t nb_hd = ((((size_t)(hd)) + 31) / 32);
+                for (int64_t tc_q = 0; (tc_q < n_tokens); (++tc_q)) {
+                    for (int hq_i = 0; (hq_i < n_head); (++hq_i)) {
+                        const uint16_t * qs_p = ((((const uint16_t *)(q_rope->data)) + (((size_t)(tc_q)) * ((size_t)(q_dim)))) + (((size_t)(hq_i)) * ((size_t)(hd))));
+                        uint16_t * qd_p = ((q_cu + (((size_t)(tc_q)) * ((size_t)(q_dim)))) + (((size_t)(hq_i)) * ((size_t)(hd))));
+                        for (size_t qb = 0; (qb < nb_hd); (++qb)) {
+                            const size_t qoff = (qb * 32);
+                            const size_t qlen = (((((size_t)(hd)) - qoff) < 32) ? (((size_t)(hd)) - qoff) : 32);
+                            p16_pad_rot32((qd_p + qoff), (qs_p + qoff), qlen);
+                        }
+                    }
+                }
+                for (int kh_i = 0; (kh_i < nhkv_c); (++kh_i)) {
+                    const ptlf_radix_m7_head_t * kh_c = (&ly->kv_heads[kh_i]);
+                    for (size_t ci = 0; (ci < nkv_c); (++ci)) {
+                        const ptlf_m7_vec_t * kv_k = (&kh_c->seq[ci]->k);
+                        const ptlf_m7_vec_t * kv_v = (&kh_c->seq[ci]->v);
+                        uint16_t * dk = ((k_cu + (ci * kv_dim_c)) + (((size_t)(kh_i)) * ((size_t)(hd))));
+                        uint16_t * dv = ((v_cu + (ci * kv_dim_c)) + (((size_t)(kh_i)) * ((size_t)(hd))));
+                        for (int di = 0; (di < hd); (++di)) {
+                            const size_t bi_blk = (((size_t)(di)) / 32);
+                            const size_t bi_in = (((size_t)(di)) % 32);
+                            dk[di] = m32_dequant_elem(7, kv_k->blocks[bi_blk].scale, m32_unpack_u8(kv_k->blocks[bi_blk].qs[bi_in]));
+                            dv[di] = m32_dequant_elem(7, kv_v->blocks[bi_blk].scale, m32_unpack_u8(kv_v->blocks[bi_blk].qs[bi_in]));
+                        }
+                    }
+                }
+                const ptlf_radix_m7_head_t * kh0_c = (&ly->kv_heads[0]);
+                for (int64_t tc = 0; (tc < n_tokens); (++tc)) {
+                    const size_t cs0 = kh0_c->batch_start[tc];
+                    const size_t ce0 = kh0_c->batch_pos[tc];
+                    cs_cu[tc] = ((uint32_t)(cs0));
+                    cl_cu[tc] = ((uint32_t)(((ce0 >= cs0) ? ((ce0 - cs0) + 1) : 1)));
+                }
+                const uint16_t fa_scale = p16_mul(ly->attn_scale, had_trib_corr_c(5));
+                int fa_ok = ptlf_cuda_flash_attn_run(((uint16_t *)(dst->data)), q_cu, k_cu, v_cu, cs_cu, cl_cu, ly->attn_sinks, fa_scale, ((uint32_t)(n_tokens)), ((uint32_t)(nkv_c)), ((uint32_t)(n_head)), ((uint32_t)(nhkv_c)), ((uint32_t)(hd)));
+                free(q_cu);
+                free(k_cu);
+                free(v_cu);
+                free(cs_cu);
+                free(cl_cu);
+                if (fa_ok) {
+                    return;
+                }
+            }
+        }
+    }
+#endif
     const int64_t total = (n_tokens * n_head);
     const int64_t j0 = ((total * ith) / nth);
     const int64_t j1 = ((total * (ith + 1)) / nth);
@@ -2373,6 +2446,48 @@ static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, con
     const int hd = ly->head_dim;
     const int64_t q_dim = q_rope->ne[0];
     const int64_t n_tokens = q_rope->ne[1];
+#if defined(PTLF_HAVE_CUDA)
+    if (((n_tokens > 0) && ((hd <= 256) && ptlf_cuda_enabled()))) {
+        if ((ith > 0)) {
+            return;
+        }
+        const int nhkv_c = ly->n_head_kv;
+        const size_t nkv_c = (&ly->kv_heads_p16[0])->seq_len;
+        if ((nkv_c > 0)) {
+            const size_t kv_dim_c = (((size_t)(nhkv_c)) * ((size_t)(hd)));
+            uint16_t * k_cu = ((uint16_t *)(malloc(((nkv_c * kv_dim_c) * sizeof(uint16_t)))));
+            uint16_t * v_cu = ((uint16_t *)(malloc(((nkv_c * kv_dim_c) * sizeof(uint16_t)))));
+            uint32_t * cs_cu = ((uint32_t *)(malloc((((size_t)(n_tokens)) * sizeof(uint32_t)))));
+            uint32_t * cl_cu = ((uint32_t *)(malloc((((size_t)(n_tokens)) * sizeof(uint32_t)))));
+            if ((k_cu && (v_cu && (cs_cu && cl_cu)))) {
+                for (int kh_i = 0; (kh_i < nhkv_c); (++kh_i)) {
+                    const ptlf_radix_p16_head_t * kh_c = (&ly->kv_heads_p16[kh_i]);
+                    for (size_t ci = 0; (ci < nkv_c); (++ci)) {
+                        uint16_t * dk = ((k_cu + (ci * kv_dim_c)) + (((size_t)(kh_i)) * ((size_t)(hd))));
+                        uint16_t * dv = ((v_cu + (ci * kv_dim_c)) + (((size_t)(kh_i)) * ((size_t)(hd))));
+                        memcpy(dk, kh_c->seq[ci]->k, (((size_t)(hd)) * sizeof(uint16_t)));
+                        memcpy(dv, kh_c->seq[ci]->v, (((size_t)(hd)) * sizeof(uint16_t)));
+                    }
+                }
+                const ptlf_radix_p16_head_t * kh0_c = (&ly->kv_heads_p16[0]);
+                for (int64_t tc = 0; (tc < n_tokens); (++tc)) {
+                    const size_t cs0 = kh0_c->batch_start[tc];
+                    const size_t ce0 = kh0_c->batch_pos[tc];
+                    cs_cu[tc] = ((uint32_t)(cs0));
+                    cl_cu[tc] = ((uint32_t)(((ce0 >= cs0) ? ((ce0 - cs0) + 1) : 1)));
+                }
+                int fa_ok = ptlf_cuda_flash_attn_run(((uint16_t *)(dst->data)), ((const uint16_t *)(q_rope->data)), k_cu, v_cu, cs_cu, cl_cu, ly->attn_sinks, ly->attn_scale, ((uint32_t)(n_tokens)), ((uint32_t)(nkv_c)), ((uint32_t)(n_head)), ((uint32_t)(nhkv_c)), ((uint32_t)(hd)));
+                free(k_cu);
+                free(v_cu);
+                free(cs_cu);
+                free(cl_cu);
+                if (fa_ok) {
+                    return;
+                }
+            }
+        }
+    }
+#endif
     const int64_t total = (n_tokens * n_head);
     const int64_t j0 = ((total * ith) / nth);
     const int64_t j1 = ((total * (ith + 1)) / nth);

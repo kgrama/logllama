@@ -830,6 +830,266 @@ Definition fn_k_adamw_m7 : cdecl :=
     ]
   ].
 
+Definition fn_d_shift_rung : cdecl :=
+  CD_DeviceInlineFn CT_U16 "ptlf_d_shift_rung" [(CT_I32, "dq"); (CT_U16, "c")] [
+    clet CT_U16 "r" (ccall "ptlf_d_code_r" [cv "c"]);
+    cif (ceq (cv "r") (ci 0)) [cret (ci 0)];
+    clet CT_I32 "r2" (cadd (ccast CT_I32 (cv "r")) (cmul (cv "dq") (cv "PTLF_RUNGS16")));
+    clet CT_U16 "rc" (ccast CT_U16 (ctern (clt (cv "r2") (ci 1)) (ci 1)
+                                          (ctern (cgt (cv "r2") (cv "PTLF_CODE_MAX16")) (cv "PTLF_CODE_MAX16") (cv "r2"))));
+    cret (ctern (ccall "ptlf_d_code_neg" [cv "c"]) (ccast CT_U16 (cor (cv "PTLF_SIGN16") (cv "rc"))) (cv "rc"))
+  ].
+
+Definition fn_k_max_r : cdecl :=
+  CD_GlobalFn "ptlf_cuda_max_r_kernel" [
+    (CT_Ptr false CT_U32, "out_max");
+    (cp_u16, "data");
+    (CT_Size, "n")
+  ] [
+    clet CT_Size "idx" (cadd (cmul (ccast CT_Size (cfield (cv "blockIdx") "x")) (ccast CT_Size (cfield (cv "blockDim") "x")))
+                              (ccast CT_Size (cfield (cv "threadIdx") "x")));
+    clet CT_Size "stride" (cmul (ccast CT_Size (cfield (cv "gridDim") "x")) (ccast CT_Size (cfield (cv "blockDim") "x")));
+    clet CT_U32 "mx" (cu 0);
+    CS_For (clet CT_Size "i" (cv "idx")) (clt (cv "i") (cv "n")) (caddset (cv "i") (cv "stride")) [
+      clet CT_U32 "rv" (ccast CT_U32 (ccall "ptlf_d_code_r" [cidx (cv "data") (cv "i")]));
+      cif (cgt (cv "rv") (cv "mx")) [cset (cv "mx") (cv "rv")]
+    ];
+    CS_For (clet CT_Int "d" (ci 16)) (cge (cv "d") (ci 1)) (cshrset (cv "d") (ci 1)) [
+      clet CT_U32 "p" (ccall "__shfl_xor_sync" [full_warp_mask; cv "mx"; cv "d"]);
+      cif (cgt (cv "p") (cv "mx")) [cset (cv "mx") (cv "p")]
+    ];
+    cif (ceq (cand (cfield (cv "threadIdx") "x") (cu 31)) (cu 0)) [
+      CS_Expr (ccall "atomicMax" [cv "out_max"; cv "mx"])
+    ]
+  ].
+
+Definition fn_k_pack_weights : cdecl :=
+  CD_GlobalFn "ptlf_cuda_pack_weights_kernel" [
+    (CT_Ptr false CT_I8, "dst_i8");
+    (p_u16, "dst_scales");
+    (p_u16, "dst_row_scales");
+    (cp_u16, "src");
+    (cp_u16, "gamma");
+    (cp_i8, "level_i8");
+    (CT_U16, "s_T");
+    (CT_U32, "n_rows");
+    (CT_U32, "n_cols");
+    (CT_U32, "nb");
+    (CT_Int, "B")
+  ] [
+    clet CT_U32 "r" (cfield (cv "blockIdx") "x");
+    cif (cge (cv "r") (cv "n_rows")) [cret0];
+    clet CT_U32 "tid" (cfield (cv "threadIdx") "x");
+    clet CT_U32 "warp" (cshr (cv "tid") (cu 5));
+    clet CT_U32 "lane" (cand (cv "tid") (cu 31));
+    clet CT_Size "row_off" (cmul (ccast CT_Size (cv "r")) (ccast CT_Size (cv "n_cols")));
+    CS_SharedArr CT_U32 "smax" [8%nat];
+    CS_SharedArr CT_U16 "s_r_sh" [1%nat];
+    clet CT_U32 "rmax" (cu 0);
+    CS_For (clet CT_U32 "c" (cv "tid")) (clt (cv "c") (cv "n_cols")) (caddset (cv "c") (cu 256)) [
+      clet CT_U16 "v" (cidx (cv "src") (cadd (cv "row_off") (ccast CT_Size (cv "c"))));
+      cif (cne (cv "gamma") (cv "NULL")) [
+        cset (cv "v") (ccall "ptlf_d_mul" [cv "v"; cidx (cv "gamma") (cv "c")])
+      ];
+      cset (cv "v") (ccall "ptlf_d_div" [cv "v"; cv "s_T"]);
+      clet CT_U32 "rv" (ccast CT_U32 (ccall "ptlf_d_code_r" [cv "v"]));
+      cif (cgt (cv "rv") (cv "rmax")) [cset (cv "rmax") (cv "rv")]
+    ];
+    CS_For (clet CT_Int "d" (ci 16)) (cge (cv "d") (ci 1)) (cshrset (cv "d") (ci 1)) [
+      clet CT_U32 "p" (ccall "__shfl_xor_sync" [full_warp_mask; cv "rmax"; cv "d"]);
+      cif (cgt (cv "p") (cv "rmax")) [cset (cv "rmax") (cv "p")]
+    ];
+    cif (ceq (cv "lane") (cu 0)) [
+      cset (cidx (cv "smax") (cv "warp")) (cv "rmax")
+    ];
+    CS_Expr (ccall "__syncthreads" []);
+    cif (ceq (cv "tid") (cu 0)) [
+      clet CT_U32 "bm" (cu 0);
+      CS_For (clet CT_Int "w" (ci 0)) (clt (cv "w") (ci 8)) (CS_Expr (cpreinc (cv "w"))) [
+        cif (cgt (cidx (cv "smax") (cv "w")) (cv "bm")) [
+          cset (cv "bm") (cidx (cv "smax") (cv "w"))
+        ]
+      ];
+      clet CT_U16 "sr" (ccall "ptlf_d_add" [ccast CT_U16 (cv "bm"); cv "PTLF_ONE16"]);
+      cset (cidx (cv "dst_row_scales") (cv "r")) (cv "sr");
+      cset (cidx (cv "s_r_sh") (ci 0)) (cv "sr")
+    ];
+    CS_Expr (ccall "__syncthreads" []);
+    clet CT_U16 "s_r" (cidx (cv "s_r_sh") (ci 0));
+    clet CT_I32 "stride" (cmul (ci 16) (cshl (ci 1) (csub (ci 7) (cv "B"))));
+    clet CT_I32 "lvls" (csub (cshl (ci 1) (cv "B")) (ci 1));
+    clet CT_I32 "half_stride" (cshr (cv "stride") (ci 1));
+    clet CT_Size "row_blk" (cmul (ccast CT_Size (cv "r")) (ccast CT_Size (cv "nb")));
+    CS_For (clet CT_U32 "b" (cv "warp")) (clt (cv "b") (cv "nb")) (caddset (cv "b") (cu 8)) [
+      clet CT_U32 "off" (cmul (cv "b") (cu 32));
+      clet CT_U32 "rem" (csub (cv "n_cols") (cv "off"));
+      clet CT_U32 "len" (ctern (clt (cv "rem") (cu 32)) (cv "rem") (cu 32));
+      clet CT_U32 "si" (cv "lane");
+      cif (clt (cv "len") (cu 32)) [
+        clet CT_U32 "period" (cmul (cu 2) (cv "len"));
+        clet CT_U32 "m" (cmod (cv "lane") (cv "period"));
+        cset (cv "si") (ctern (clt (cv "m") (cv "len")) (cv "m") (csub (csub (cv "period") (cu 1)) (cv "m")))
+      ];
+      clet CT_U32 "col" (cadd (cv "off") (cv "si"));
+      clet CT_U16 "v" (cidx (cv "src") (cadd (cv "row_off") (ccast CT_Size (cv "col"))));
+      cif (cne (cv "gamma") (cv "NULL")) [
+        cset (cv "v") (ccall "ptlf_d_mul" [cv "v"; cidx (cv "gamma") (cv "col")])
+      ];
+      cset (cv "v") (ccall "ptlf_d_div" [ccall "ptlf_d_div" [cv "v"; cv "s_T"]; cv "s_r"]);
+      cif (cne (cand (cshr (cu 2272753800) (cv "lane")) (cu 1)) (cu 0)) [
+        cset (cv "v") (ccall "ptlf_d_neg" [cv "v"])
+      ];
+      CS_For (clet CT_Int "d" (ci 1)) (clt (cv "d") (ci 32)) (cset (cv "d") (cshl (cv "d") (ci 1))) [
+        clet CT_U16 "partner" (ccast CT_U16 (ccall "__shfl_xor_sync" [full_warp_mask; ccast CT_U32 (cv "v"); cv "d"]));
+        cset (cv "v") (ctern (ceq (cand (cv "lane") (ccast CT_U32 (cv "d"))) (cu 0))
+                             (ccall "ptlf_d_add" [cv "v"; cv "partner"])
+                             (ccall "ptlf_d_sub" [cv "partner"; cv "v"]))
+      ];
+      cset (cv "v") (ccall "ptlf_d_shift_rung" [ci (-3); cv "v"]);
+      cif (clt (cv "len") (cu 32)) [
+        clet CT_U16 "ts" (ccall "ptlf_d_sqrt" [ccall "ptlf_d_div" [ccall "ptlf_d_of_pos_int" [ccast CT_I32 (cv "len")];
+                                                                   ccall "ptlf_d_of_pos_int" [ci 32]]]);
+        cset (cv "v") (ccall "ptlf_d_mul" [cv "v"; cv "ts"])
+      ];
+      clet CT_U32 "sc32" (ccast CT_U32 (ccall "ptlf_d_code_r" [cv "v"]));
+      CS_For (clet CT_Int "d" (ci 16)) (cge (cv "d") (ci 1)) (cshrset (cv "d") (ci 1)) [
+        clet CT_U32 "p" (ccall "__shfl_xor_sync" [full_warp_mask; cv "sc32"; cv "d"]);
+        cif (cgt (cv "p") (cv "sc32")) [cset (cv "sc32") (cv "p")]
+      ];
+      clet CT_U16 "sc" (ccast CT_U16 (cv "sc32"));
+      cif (ceq (cv "lane") (cu 0)) [
+        cset (cidx (cv "dst_scales") (cadd (cv "row_blk") (ccast CT_Size (cv "b")))) (cv "sc")
+      ];
+      clet CT_U16 "rv" (ccall "ptlf_d_code_r" [cv "v"]);
+      clet CT_I8 "v8" (ci 0);
+      cif (cland (cne (cv "sc") (ci 0)) (cne (cv "rv") (ci 0))) [
+        clet CT_I32 "delta" (ctern (cle (cv "sc") (cv "rv")) (ci 0) (ccast CT_I32 (csub (cv "sc") (cv "rv"))));
+        clet CT_I32 "idx" (cdiv (cadd (cv "delta") (cv "half_stride")) (cv "stride"));
+        cif (clt (cv "idx") (cv "lvls")) [
+          clet CT_I8 "mag" (cidx (cv "level_i8") (csub (cv "lvls") (cv "idx")));
+          cset (cv "v8") (ctern (ccall "ptlf_d_code_neg" [cv "v"]) (ccast CT_I8 (cneg (cv "mag"))) (cv "mag"))
+        ]
+      ];
+      cset (cidx (cv "dst_i8") (cadd (cmul (cadd (cv "row_blk") (ccast CT_Size (cv "b"))) (ccast CT_Size (cu 32))) (ccast CT_Size (cv "lane")))) (cv "v8")
+    ]
+  ].
+
+(* Pure-integer FlashAttention: tiled online-softmax (B_c = 32, O(1) shared memory). *)
+(* Grid: (n_head, n_tokens), Block: 32 (1 warp per (token, head)), supports hd <= 256. *)
+Definition fn_k_flash_attn : cdecl :=
+  CD_GlobalFn "ptlf_cuda_flash_attn_kernel" [
+    (p_u16, "dst");
+    (cp_u16, "q");
+    (cp_u16, "k");
+    (cp_u16, "v");
+    (cp_u32, "c_start");
+    (cp_u32, "c_len");
+    (cp_u16, "attn_sinks");
+    (CT_U16, "attn_scale");
+    (CT_U32, "n_tokens");
+    (CT_U32, "n_head");
+    (CT_U32, "n_head_kv");
+    (CT_U32, "hd")
+  ] [
+    clet CT_U32 "h" (cfield (cv "blockIdx") "x");
+    clet CT_U32 "t" (cfield (cv "blockIdx") "y");
+    cif (clor (cge (cv "h") (cv "n_head")) (cge (cv "t") (cv "n_tokens"))) [cret0];
+    clet CT_U32 "lane" (cfield (cv "threadIdx") "x");
+    clet CT_U32 "kv_group" (cdiv (cv "n_head") (cv "n_head_kv"));
+    clet CT_U32 "kh" (cdiv (cv "h") (cv "kv_group"));
+    clet CT_U32 "q_dim" (cmul (cv "n_head") (cv "hd"));
+    clet CT_U32 "kv_dim" (cmul (cv "n_head_kv") (cv "hd"));
+    clet CT_U32 "cs" (cidx (cv "c_start") (cv "t"));
+    clet CT_U32 "n_ctx" (cidx (cv "c_len") (cv "t"));
+    clet CT_U32 "n_regs" (cdiv (cadd (cv "hd") (cu 31)) (cu 32));
+    CS_SharedArr CT_U16 "s_scores" [32%nat];
+    CS_SharedArr CT_U16 "s_probs"  [32%nat];
+    CS_DeclArr false false CT_U16 "q_reg" [8%nat] None;
+    CS_DeclArr false false CT_U16 "o_reg" [8%nat] None;
+    clet CT_Size "q_base" (cadd (cmul (ccast CT_Size (cv "t")) (ccast CT_Size (cv "q_dim")))
+                                (cmul (ccast CT_Size (cv "h")) (ccast CT_Size (cv "hd"))));
+    CS_For (clet CT_U32 "ri" (cu 0)) (clt (cv "ri") (cv "n_regs")) (CS_Expr (cpreinc (cv "ri"))) [
+      clet CT_U32 "d" (cadd (cmul (cv "ri") (cu 32)) (cv "lane"));
+      cset (cidx (cv "q_reg") (cv "ri")) (ctern (clt (cv "d") (cv "hd")) (cidx (cv "q") (cadd (cv "q_base") (ccast CT_Size (cv "d")))) (ci 0));
+      cset (cidx (cv "o_reg") (cv "ri")) (ci 0)
+    ];
+    clet CT_Int "has_m" (ci 0);
+    clet CT_U16 "m_cur" (ci 0);
+    clet CT_U16 "l_cur" (ci 0);
+    cif (cne (cv "attn_sinks") (cv "NULL")) [
+      cset (cv "has_m") (ci 1);
+      cset (cv "m_cur") (cidx (cv "attn_sinks") (cv "h"));
+      cset (cv "l_cur") (cv "PTLF_ONE16")
+    ];
+    CS_For (clet CT_U32 "c0" (cu 0)) (clt (cv "c0") (cv "n_ctx")) (caddset (cv "c0") (cu 32)) [
+      clet CT_U32 "rem" (csub (cv "n_ctx") (cv "c0"));
+      clet CT_U32 "tile_n" (ctern (clt (cv "rem") (cu 32)) (cv "rem") (cu 32));
+      CS_For (clet CT_U32 "j" (cu 0)) (clt (cv "j") (cv "tile_n")) (CS_Expr (cpreinc (cv "j"))) [
+        clet CT_Size "k_base" (cadd (cmul (ccast CT_Size (cadd (cadd (cv "cs") (cv "c0")) (cv "j"))) (ccast CT_Size (cv "kv_dim")))
+                                    (cmul (ccast CT_Size (cv "kh")) (ccast CT_Size (cv "hd"))));
+        clet CT_I32 "dsum" (ci 0);
+        clet CT_I32 "dq" (ci 0);
+        CS_For (clet CT_U32 "ri" (cu 0)) (clt (cv "ri") (cv "n_regs")) (CS_Expr (cpreinc (cv "ri"))) [
+          clet CT_U32 "d" (cadd (cmul (cv "ri") (cu 32)) (cv "lane"));
+          cif (clt (cv "d") (cv "hd")) [
+            clet CT_U16 "kv" (cidx (cv "k") (cadd (cv "k_base") (ccast CT_Size (cv "d"))));
+            CS_Expr (ccall "ptlf_d_add_to_acc" [caddr (cv "dsum"); caddr (cv "dq"); ccall "ptlf_d_mul" [cidx (cv "q_reg") (cv "ri"); cv "kv"]])
+          ]
+        ];
+        CS_Expr (ccall "ptlf_d_warp_reduce_acc" [caddr (cv "dsum"); caddr (cv "dq")]);
+        cif (ceq (cv "lane") (cu 0)) [
+          cset (cidx (cv "s_scores") (cv "j")) (ccall "ptlf_d_mul" [cv "attn_scale"; ccall "ptlf_d_acc_finish" [cv "dsum"; cv "dq"]])
+        ]
+      ];
+      CS_Expr (ccall "__syncwarp" [full_warp_mask]);
+      clet CT_U16 "m_tile" (cidx (cv "s_scores") (ci 0));
+      CS_For (clet CT_U32 "j" (cu 1)) (clt (cv "j") (cv "tile_n")) (CS_Expr (cpreinc (cv "j"))) [
+        cif (ccall "ptlf_d_gt" [cidx (cv "s_scores") (cv "j"); cv "m_tile"]) [
+          cset (cv "m_tile") (cidx (cv "s_scores") (cv "j"))
+        ]
+      ];
+      clet CT_U16 "m_new" (ctern (clor (ceq (cv "has_m") (ci 0)) (ccall "ptlf_d_gt" [cv "m_tile"; cv "m_cur"])) (cv "m_tile") (cv "m_cur"));
+      clet CT_U16 "alpha" (ctern (cv "has_m") (ccall "ptlf_d_exp" [ccall "ptlf_d_sub" [cv "m_cur"; cv "m_new"]]) (ci 0));
+      clet CT_U16 "p_lane" (ctern (clt (cv "lane") (cv "tile_n"))
+                                  (ccall "ptlf_d_exp" [ccall "ptlf_d_sub" [cidx (cv "s_scores") (cv "lane"); cv "m_new"]])
+                                  (ci 0));
+      cset (cidx (cv "s_probs") (cv "lane")) (cv "p_lane");
+      CS_Expr (ccall "__syncwarp" [full_warp_mask]);
+      clet CT_I32 "lsum" (ci 0);
+      clet CT_I32 "lq" (ci 0);
+      CS_Expr (ccall "ptlf_d_add_to_acc" [caddr (cv "lsum"); caddr (cv "lq"); cv "p_lane"]);
+      CS_Expr (ccall "ptlf_d_warp_reduce_acc" [caddr (cv "lsum"); caddr (cv "lq")]);
+      clet CT_U16 "l_tile" (ccall "ptlf_d_acc_finish" [cv "lsum"; cv "lq"]);
+      clet CT_U16 "l_new" (ctern (cv "has_m") (ccall "ptlf_d_add" [ccall "ptlf_d_mul" [cv "l_cur"; cv "alpha"]; cv "l_tile"]) (cv "l_tile"));
+      CS_For (clet CT_U32 "ri" (cu 0)) (clt (cv "ri") (cv "n_regs")) (CS_Expr (cpreinc (cv "ri"))) [
+        clet CT_U32 "d" (cadd (cmul (cv "ri") (cu 32)) (cv "lane"));
+        cif (clt (cv "d") (cv "hd")) [
+          clet CT_I32 "osum" (ci 0);
+          clet CT_I32 "oq" (ci 0);
+          cif (cv "has_m") [
+            CS_Expr (ccall "ptlf_d_add_to_acc" [caddr (cv "osum"); caddr (cv "oq"); ccall "ptlf_d_mul" [cidx (cv "o_reg") (cv "ri"); cv "alpha"]])
+          ];
+          CS_For (clet CT_U32 "j" (cu 0)) (clt (cv "j") (cv "tile_n")) (CS_Expr (cpreinc (cv "j"))) [
+            clet CT_Size "v_idx" (cadd (cadd (cmul (ccast CT_Size (cadd (cadd (cv "cs") (cv "c0")) (cv "j"))) (ccast CT_Size (cv "kv_dim")))
+                                             (cmul (ccast CT_Size (cv "kh")) (ccast CT_Size (cv "hd"))))
+                                       (ccast CT_Size (cv "d")));
+            CS_Expr (ccall "ptlf_d_add_to_acc" [caddr (cv "osum"); caddr (cv "oq"); ccall "ptlf_d_mul" [cidx (cv "s_probs") (cv "j"); cidx (cv "v") (cv "v_idx")]])
+          ];
+          cset (cidx (cv "o_reg") (cv "ri")) (ccall "ptlf_d_acc_finish" [cv "osum"; cv "oq"])
+        ]
+      ];
+      cset (cv "m_cur") (cv "m_new");
+      cset (cv "l_cur") (cv "l_new");
+      cset (cv "has_m") (ci 1)
+    ];
+    CS_For (clet CT_U32 "ri" (cu 0)) (clt (cv "ri") (cv "n_regs")) (CS_Expr (cpreinc (cv "ri"))) [
+      clet CT_U32 "d" (cadd (cmul (cv "ri") (cu 32)) (cv "lane"));
+      cif (clt (cv "d") (cv "hd")) [
+        cset (cidx (cv "dst") (cadd (cv "q_base") (ccast CT_Size (cv "d")))) (ccall "ptlf_d_div" [cidx (cv "o_reg") (cv "ri"); cv "l_cur"])
+      ]
+    ]
+  ].
+
 (* --------------------------------------------------------------------- *)
 (* 4. Complete CUDA Header AST and Machine-Checked Purity Proofs         *)
 (* --------------------------------------------------------------------- *)
@@ -859,6 +1119,7 @@ Definition ptlf_cuda_ast : list cdecl := [
   fn_d_neg;
   fn_d_mul;
   fn_d_div;
+  fn_d_shift_rung;
   fn_d_sqrt;
   fn_d_rsqrt;
   fn_d_mant_poly3;
@@ -891,7 +1152,10 @@ Definition ptlf_cuda_ast : list cdecl := [
   fn_k_m_gemm_dp4a;
   fn_k_m_gemm_wmma;
   fn_k_softmax;
-  fn_k_adamw_m7
+  fn_k_adamw_m7;
+  fn_k_max_r;
+  fn_k_pack_weights;
+  fn_k_flash_attn
 ].
 
 Theorem ptlf_cuda_pure_int : decls_pure_int ptlf_cuda_ast = true.

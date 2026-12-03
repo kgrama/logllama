@@ -411,6 +411,25 @@ Definition fn_gemm_bwd_x : cdecl :=
   CD_StaticInlineFn CT_Void "ptlf_p16_gemm_bwd_x"
     [(u16p, "dX"); (cu16p, "dY"); (cu16p, "W");
      (CT_Size, "n_tokens"); (CT_Size, "n_rows"); (CT_Size, "n_cols")] [
+    CS_IfDef "defined(PTLF_HAVE_CUDA)" [
+      CS_If (bin CB_LAnd (bin CB_Gt (v "n_tokens") (zi 0))
+               (bin CB_LAnd (bin CB_Gt (v "n_rows") (zi 0))
+                  (bin CB_LAnd (bin CB_Gt (v "n_cols") (zi 0)) (call "ptlf_cuda_enabled" [])))) [
+        decl u16p "W_T" (malloc_u16 (bin CB_Mul (v "n_cols") (v "n_rows")));
+        CS_If (v "W_T") [
+          omp_for;
+          for_sz "c" (zi 0) (v "n_cols") [
+            decl u16p "wt_row" (bin CB_Add (v "W_T") (bin CB_Mul (v "c") (v "n_rows")));
+            for_sz "r" (zi 0) (v "n_rows") [
+              set (idx (v "wt_row") (v "r")) (idx (v "W") (bin CB_Add (bin CB_Mul (v "r") (v "n_cols")) (v "c")))
+            ]
+          ];
+          decl CT_Int "ok" (call "ptlf_train_amx_gemm" [v "dX"; v "dY"; v "W_T"; v "n_tokens"; v "n_cols"; v "n_rows"]);
+          stmt_call "free" [v "W_T"];
+          CS_If (v "ok") [CS_Return None] []
+        ] []
+      ] []
+    ] [];
     CS_IfDef amx_cond [
       CS_If (bin CB_LAnd (bin CB_Gt (v "n_tokens") (zi 0))
                (bin CB_LAnd (bin CB_Gt (v "n_rows") (zi 0))
@@ -462,6 +481,37 @@ Definition fn_gemm_bwd_w : cdecl :=
   CD_StaticInlineFn CT_Void "ptlf_p16_gemm_bwd_w"
     [(u16p, "dW"); (cu16p, "dY"); (cu16p, "X");
      (CT_Size, "n_tokens"); (CT_Size, "n_rows"); (CT_Size, "n_cols")] [
+    CS_IfDef "defined(PTLF_HAVE_CUDA)" [
+      CS_If (bin CB_LAnd (bin CB_Gt (v "n_tokens") (zi 0))
+               (bin CB_LAnd (bin CB_Gt (v "n_rows") (zi 0))
+                  (bin CB_LAnd (bin CB_Gt (v "n_cols") (zi 0)) (call "ptlf_cuda_enabled" [])))) [
+        decl u16p "dY_T" (malloc_u16 (bin CB_Mul (v "n_rows") (v "n_tokens")));
+        decl u16p "X_T" (malloc_u16 (bin CB_Mul (v "n_cols") (v "n_tokens")));
+        CS_If (bin CB_LAnd (v "dY_T") (v "X_T")) [
+          omp_for;
+          for_sz "r" (zi 0) (v "n_rows") [
+            decl u16p "dy_tr" (bin CB_Add (v "dY_T") (bin CB_Mul (v "r") (v "n_tokens")));
+            for_sz "t" (zi 0) (v "n_tokens") [
+              set (idx (v "dy_tr") (v "t")) (idx (v "dY") (bin CB_Add (bin CB_Mul (v "t") (v "n_rows")) (v "r")))
+            ]
+          ];
+          omp_for;
+          for_sz "c" (zi 0) (v "n_cols") [
+            decl u16p "x_tc" (bin CB_Add (v "X_T") (bin CB_Mul (v "c") (v "n_tokens")));
+            for_sz "t" (zi 0) (v "n_tokens") [
+              set (idx (v "x_tc") (v "t")) (idx (v "X") (bin CB_Add (bin CB_Mul (v "t") (v "n_cols")) (v "c")))
+            ]
+          ];
+          decl CT_Int "ok" (call "ptlf_train_amx_gemm" [v "dW"; v "dY_T"; v "X_T"; v "n_rows"; v "n_cols"; v "n_tokens"]);
+          stmt_call "free" [v "dY_T"];
+          stmt_call "free" [v "X_T"];
+          CS_If (v "ok") [CS_Return None] []
+        ] [
+          stmt_call "free" [v "dY_T"];
+          stmt_call "free" [v "X_T"]
+        ]
+      ] []
+    ] [];
     CS_IfDef amx_cond [
       CS_If (bin CB_LAnd (bin CB_Gt (v "n_tokens") (zi 0))
                (bin CB_LAnd (bin CB_Gt (v "n_rows") (zi 0))
@@ -1374,6 +1424,13 @@ Definition fn_adamw_step_m7 : cdecl :=
      (CT_U16, "lr"); (CT_U16, "b1"); (CT_U16, "b2");
      (CT_U16, "inv_1mb1t"); (CT_U16, "inv_1mb2t");
      (CT_U16, "eps"); (CT_U16, "wd"); (CT_Size, "n"); (CT_Size, "n_blocks")] [
+    CS_IfDef "defined(PTLF_HAVE_CUDA)" [
+      CS_If (bin CB_LAnd (bin CB_Ge (v "n") (zi 4096))
+              (call "ptlf_cuda_adamw_m7_run"
+                [v "w"; v "g"; v "lr"; v "b1"; v "b2"; v "inv_1mb1t"; v "inv_1mb2t"; v "eps"; v "wd"; v "n"; v "n_blocks"])) [
+        CS_Return None
+      ] []
+    ] [];
     cdecl_v CT_U16 "omb1" (call "p16_sub" [v "PTLF_ONE16"; v "b1"]);
     cdecl_v CT_U16 "omb2" (call "p16_sub" [v "PTLF_ONE16"; v "b2"]);
     omp_for;

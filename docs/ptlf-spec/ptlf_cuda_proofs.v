@@ -191,3 +191,110 @@ Proof.
   - apply amx_dot_bound; [rewrite length_app; lia | exact Ha | exact Hb].
   - apply mant_poly3_range; exact Hk.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 5. Warp-Level 32-Point FWHT & Weight Quantizer Bounds                 *)
+(* --------------------------------------------------------------------- *)
+
+Theorem cuda_fwht32_warp_partner_involution : forall lane d,
+  0 <= lane < 32 ->
+  (d = 1 \/ d = 2 \/ d = 4 \/ d = 8 \/ d = 16) ->
+  Z.lxor (Z.lxor lane d) d = lane /\ 0 <= Z.lxor lane d < 32.
+Proof.
+  intros lane d Hlane Hd.
+  split.
+  - rewrite Z.lxor_assoc, Z.lxor_nilpotent, Z.lxor_0_r. reflexivity.
+  - assert (Hcheck : forall x, 0 <= x < 32 ->
+      0 <= Z.lxor x 1 < 32 /\ 0 <= Z.lxor x 2 < 32 /\
+      0 <= Z.lxor x 4 < 32 /\ 0 <= Z.lxor x 8 < 32 /\ 0 <= Z.lxor x 16 < 32).
+    { intros x Hx.
+      destruct (Z.eq_dec x 0); [subst; repeat split; vm_compute; congruence |].
+      assert (Hcases : x = 1 \/ x = 2 \/ x = 3 \/ x = 4 \/ x = 5 \/ x = 6 \/ x = 7 \/
+                       x = 8 \/ x = 9 \/ x = 10 \/ x = 11 \/ x = 12 \/ x = 13 \/ x = 14 \/ x = 15 \/
+                       x = 16 \/ x = 17 \/ x = 18 \/ x = 19 \/ x = 20 \/ x = 21 \/ x = 22 \/ x = 23 \/
+                       x = 24 \/ x = 25 \/ x = 26 \/ x = 27 \/ x = 28 \/ x = 29 \/ x = 30 \/ x = 31) by lia.
+      repeat (destruct Hcases as [-> | Hcases]; [repeat split; vm_compute; congruence |]);
+      subst; repeat split; vm_compute; congruence. }
+    specialize (Hcheck lane Hlane).
+    destruct Hd as [-> | [-> | [-> | [-> | ->]]]]; lia.
+Qed.
+
+Theorem cuda_m_quant_index_bound : forall B idx,
+  2 <= B <= 7 ->
+  let lvls := Z.pow 2 B - 1 in
+  0 <= idx < lvls ->
+  1 <= lvls - idx <= 127.
+Proof.
+  intros B idx HB lvls Hidx.
+  assert (Hpow : Z.pow 2 B <= 128).
+  { assert (HBc : B = 2 \/ B = 3 \/ B = 4 \/ B = 5 \/ B = 6 \/ B = 7) by lia.
+    repeat (destruct HBc as [-> | HBc]; [vm_compute; congruence |]);
+    subst; vm_compute; congruence. }
+  subst lvls. lia.
+Qed.
+
+Theorem cuda_m_quant_div_rnd_nonneg : forall delta stride,
+  0 <= delta ->
+  0 < stride ->
+  0 <= (delta + stride / 2) / stride.
+Proof.
+  intros delta stride Hd Hs.
+  apply Z.div_pos; [| lia].
+  assert (0 <= stride / 2) by (apply Z.div_pos; lia).
+  lia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 6. Pure-Integer FlashAttention Tiled Online-Softmax Invariants        *)
+(* --------------------------------------------------------------------- *)
+
+(* Tiling n_ctx keys into B_c=32 blocks covers every key c in [0, n_ctx) uniquely *)
+Theorem flash_attn_tile_partition : forall n_ctx c,
+  0 <= c < n_ctx ->
+  let tile := c / 32 in
+  let lane := c mod 32 in
+  0 <= tile /\ 0 <= lane < 32 /\ tile * 32 + lane = c.
+Proof.
+  intros n_ctx c Hc.
+  cbv zeta.
+  repeat split.
+  - apply Z.div_pos; lia.
+  - apply Z.mod_pos_bound; lia.
+  - apply Z.mod_pos_bound; lia.
+  - pose proof (Z.div_mod c 32 ltac:(lia)). lia.
+Qed.
+
+(* Online running-maximum associativity across tiles *)
+Theorem flash_attn_online_max_assoc : forall m_old m_t1 m_t2,
+  Z.max (Z.max m_old m_t1) m_t2 = Z.max m_old (Z.max m_t1 m_t2).
+Proof.
+  intros. symmetry. apply Z.max_assoc.
+Qed.
+
+(* Online softmax two-tile algebraic rescaling identity:
+   rescaling prior (l1, o1) by alpha and adding tile (l2, o2) preserves
+   exact numerator/denominator linearity for any shared scale factor s. *)
+Theorem flash_attn_online_rescale_exact : forall l1 o1 l2 o2 alpha beta,
+  (l1 * alpha + l2) * beta = l1 * (alpha * beta) + l2 * beta /\
+  (o1 * alpha + o2) * beta = o1 * (alpha * beta) + o2 * beta.
+Proof.
+  intros. split; ring.
+Qed.
+
+(* Head dimension striding across 32 warp lanes covers d in [0, hd) with <= 8 regs for hd <= 256 *)
+Theorem flash_attn_hd_register_bound : forall hd d,
+  0 < hd <= 256 ->
+  0 <= d < hd ->
+  let k := d / 32 in
+  let lane := d mod 32 in
+  0 <= k < 8 /\ 0 <= lane < 32 /\ k * 32 + lane = d.
+Proof.
+  intros hd d Hhd Hd.
+  cbv zeta.
+  repeat split.
+  - apply Z.div_pos; lia.
+  - apply Z.div_lt_upper_bound; lia.
+  - apply Z.mod_pos_bound; lia.
+  - apply Z.mod_pos_bound; lia.
+  - pose proof (Z.div_mod d 32 ltac:(lia)). lia.
+Qed.

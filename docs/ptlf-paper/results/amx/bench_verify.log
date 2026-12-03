@@ -1,0 +1,64 @@
+============================================================
+[18:36:04] VERIFY: Qwen/Qwen3.8-27B
+============================================================
+--- F16 BASE (Qwen/Qwen3.8-27B) ---
+0.48.474.761 I perplexity: 10.03 seconds per pass - ETA 0.00 minutes
+0.48.494.092 I Final estimate: PPL = 4.5416 +/- 1.24944
+--- PTLF p16 (Qwen/Qwen3.8-27B) ---
+3.48.855.800 I kl_divergence: 57.01 seconds per pass - ETA 0.05 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       9.7382 ±    3.1455       0.76278 ±    0.17957       0.68100 ±    0.09257    27.944 ±  3.067 %    74.603 ±  5.528 %
+
+
+--- PTLF m7 AMX -t 8 (Qwen/Qwen3.8-27B) ---
+6.28.026.440 I kl_divergence: 33.28 seconds per pass - ETA 0.03 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      10.0602 ±    3.2847       0.79531 ±    0.18162       0.69316 ±    0.09421    28.508 ±  3.066 %    73.016 ±  5.637 %
+
+
+[19:01:48] DONE VERIFY: Qwen/Qwen3.8-27B
+============================================================
+[19:01:48] VERIFY: meta-llama/Llama-3.1-8B-Instruct
+============================================================
+--- F16 BASE (meta-llama/Llama-3.1-8B-Instruct) ---
+0.10.836.078 I perplexity: 2.69 seconds per pass - ETA 0.00 minutes
+0.10.846.926 I Final estimate: PPL = 5.7266 +/- 1.59210
+--- PTLF p16 (meta-llama/Llama-3.1-8B-Instruct) ---
+0.17.551.227 I kl_divergence: 15.51 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       6.9353 ±    1.7685       0.19151 ±    0.04433       0.14390 ±    0.00833    15.957 ±  1.282 %    92.063 ±  3.433 %
+
+
+--- PTLF m7 AMX -t 8 (meta-llama/Llama-3.1-8B-Instruct) ---
+1.37.029.455 I kl_divergence: 8.71 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       6.8976 ±    1.7555       0.18605 ±    0.04658       0.13766 ±    0.00814    15.497 ±  1.166 %    92.063 ±  3.433 %
+
+
+[19:07:32] DONE VERIFY: meta-llama/Llama-3.1-8B-Instruct
+============================================================
+[19:07:32] VERIFY: openai/gpt-oss-20b
+============================================================
+--- F16 BASE (openai/gpt-oss-20b) ---
+0.09.731.253 I perplexity: 1.84 seconds per pass - ETA 0.00 minutes
+0.09.765.919 I Final estimate: PPL = 213.5469 +/- 83.64129
+--- PTLF p16 (openai/gpt-oss-20b) ---
+1.13.549.833 I kl_divergence: 71.55 seconds per pass - ETA 0.07 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1     122.1814 ±   47.4347      -0.55835 ±    0.07886       0.20272 ±    0.01984     7.811 ±  1.772 %    60.317 ±  6.213 %
+
+
+--- PTLF m7 AMX -t 8 (openai/gpt-oss-20b) ---
+4.15.898.713 I kl_divergence: 12.00 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1     156.6755 ±   59.8467      -0.30968 ±    0.09251       0.25234 ±    0.02778     7.087 ±  1.901 %    50.794 ±  6.349 %
+
+
+[19:24:24] DONE VERIFY: openai/gpt-oss-20b
+ALL VERIFY FINISHED

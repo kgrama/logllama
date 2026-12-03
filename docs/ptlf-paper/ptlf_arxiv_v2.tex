@@ -1,0 +1,708 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{multirow}
+\usepackage{pdflscape}
+\usepackage{adjustbox}
+\usepackage{listings}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  frame=single,
+  framesep=4pt,
+  backgroundcolor=\color{black!4},
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  showstringspaces=false,
+  captionpos=b
+}
+
+\newtheorem{theorem}{Theorem}
+
+\title{\textbf{LogLLaMA: Convert Once, Train in Integers, Serve at Any Width}\\[4pt]
+\large A Formally Verified Tribonacci Logarithmic Workflow for Large Language Models}
+
+\author{
+  Keshava Grama \\
+  \url{https://github.com/kgrama/logllama}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A typical LLM lifecycle keeps \texttt{FP32} training weights, a 16-bit export, and one quantized file per deployment width.
+We propose a workflow built around one file, \texttt{model-PTLF16.gguf}: convert an existing GGUF to \texttt{PTLF16}, a 16-bit Tribonacci logarithmic format; train all parameters in \texttt{PTLF16} with integer arithmetic; and serve the same file at 16, 8, 6, or 4 bits per weight, chosen at load time.
+The implementation is integrated into \texttt{llama.cpp}, and its arithmetic headers are emitted from 35 Rocq modules.
+
+On an NVIDIA Tesla T4 (\$0.526/hr), training to a held-out loss target of $-0.1$ nats reached the target in 3 of 3 seeds on \texttt{Qwen3-0.6B} (mean cost \$0.0203) and \texttt{Qwen3-1.7B} (\$0.0346), and in 0 of 3 seeds on \texttt{SmolLM2-1.7B} within 12 steps.
+On an 8-core Sapphire Rapids CPU, AMX-INT8 training of \texttt{Llama-3.1-8B-Instruct} took 110.8 s per 64-token step.
+\texttt{Qwen3-14B} served from one file gave KL divergence against \texttt{F16} of 0.0164, 0.0136, 0.0236, and 0.524 at 16, 8, 6, and 4 bits on a 63-token sample.
+
+Against a standard mixed-precision process, computed and not measured, the workflow holds 4.1 bytes of training state per parameter against 16 to 18 and stores one 16 GB file for an 8B model against five files totalling 68 GB.
+Its measured cost per training token is 59 to 2,400 times the computed lower bound of the standard process; mixed-precision training of the 1.7B and 8B models does not fit in the memory of the instances used here.
+All measurements use small samples; Section~\ref{sec:limits} lists the conditions and open items.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Standard practice separates the numeric formats used for training, export, and deployment.
+Mixed-precision training keeps \texttt{FP32} master weights and \texttt{FP32} optimizer moments next to \texttt{FP16}/\texttt{BF16} working copies.
+Deployment then runs one post-training quantization pass per target width (\texttt{Q8\_0}, \texttt{Q4\_K\_M}, and so on), some of which need calibration data.
+Each artifact is a separate file with a separate numeric contract.
+
+This paper describes a workflow in which one file and one number system cover all three stages:
+\begin{enumerate}
+  \item \textbf{Convert.} Encode an existing \texttt{F16}/\texttt{BF16} GGUF into \texttt{PTLF16} (Section~\ref{sec:convert}).
+  \item \textbf{Train.} Run full-parameter training on the \texttt{PTLF16} file with integer arithmetic and export a \texttt{PTLF16} checkpoint (Section~\ref{sec:train}).
+  \item \textbf{Serve.} Load the checkpoint at \texttt{p16}, \texttt{m7}, \texttt{m5}, or \texttt{m3}; lower widths are packed from the \texttt{PTLF16} weights at load time (Section~\ref{sec:serve}).
+\end{enumerate}
+
+Two properties of a logarithmic number system (LNS) make this arrangement possible.
+First, multiplication, division, square root, and reciprocal square root are integer add, subtract, and shift on log codes, so the model graph needs no floating-point unit.
+Second, the relative step is constant across the whole range, so a single 16-bit code serves as both the training representation and the source for low-bit packing.
+\texttt{PTLF16} uses base $T \approx 1.8393$, the Tribonacci constant, with 256 codes per factor of $T$.
+
+The contributions are organized by workflow step:
+\begin{itemize}
+  \item A 16-bit Tribonacci LNS format with a deterministic encoder from IEEE-754 GGUF files (Section~\ref{sec:convert}).
+  \item \texttt{ptlf-train}, a trainer whose forward pass, loss, backward pass, and AdamW update contain no \texttt{float} and no \texttt{int64\_t} operations, with AMX-INT8 and CUDA INT8 backends (Section~\ref{sec:train}).
+  \item Walsh-Hadamard rotated low-bit formats (\texttt{m7}, \texttt{m5}, \texttt{m3}) packed at load time and executed on AMX-INT8, AVX512-VNNI, CUDA \texttt{\_\_dp4a}, and INT8 Tensor Cores (Section~\ref{sec:serve}).
+  \item A computed comparison with standard mixed-precision training and per-width quantization: stored artifacts, training state, smallest instance, and cost per token (Section~\ref{sec:baseline}).
+  \item A Rocq development of 35 modules from which the five C/CUDA headers are emitted, with machine-checked purity and overflow properties (Section~\ref{sec:rocq}).
+  \item End-to-end runs of the three steps on a Tesla T4 for three models with cost accounting, plus CPU training and inference measurements on further open-weight models (Sections~\ref{sec:train} and \ref{sec:serve}).
+\end{itemize}
+
+% =====================================================================
+\section{The Workflow}
+\label{sec:workflow}
+
+Table~\ref{tab:workflow} lists the three steps, the tool for each, and its input and output.
+Listing~\ref{lst:workflow} runs the workflow on one model.
+
+\begin{lstlisting}[caption={The three workflow steps on one model.},label={lst:workflow}]
+# Step 1: F16 GGUF -> PTLF16 GGUF
+python convert_hf_to_gguf.py <hf_dir> --outtype f16 --outfile model-F16.gguf
+python scripts/f16_to_ptlf16.py model-F16.gguf model-PTLF16.gguf
+
+# Step 2: full-parameter integer training, export a PTLF16 checkpoint
+ptlf-train -m model-PTLF16.gguf -f c4_train.txt --eval-file c4_val.txt \
+  --eval-every 1 --eval-batches 2 --steps 3 --seq 64 --lr 1e-5 \
+  --opt adamw --mllog --save-out trained-PTLF16.gguf -t 8
+
+# Step 3: serve the same file at a chosen width
+PTLF_BPW=7 llama-perplexity -m trained-PTLF16.gguf -f wiki.test.raw -t 8
+PTLF_BPW=3 llama-perplexity -m trained-PTLF16.gguf -f wiki.test.raw -t 8
+\end{lstlisting}
+
+\paragraph{Hardware and protocol.}
+CPU measurements were taken on AWS EC2 \texttt{r7i.4xlarge} (8 physical Intel Xeon Sapphire Rapids cores, 16 vCPUs, AVX-512BW, AVX512-VNNI, AMX-INT8, 128 GB RAM).
+GPU measurements were taken on AWS EC2 \texttt{g4dn.xlarge} (NVIDIA Tesla T4, 15,360 MiB VRAM, \texttt{sm\_75}, \$0.526/hr on demand).
+Inference accuracy is measured with \texttt{llama-perplexity} on WikiText-2 with the command in Listing~\ref{lst:ppl}, which scores 63 tokens per run.
+\begin{lstlisting}[caption={Inference accuracy measurement.},label={lst:ppl}]
+PTLF_BPW=<0|7|5|3> llama-perplexity -m model-PTLF16.gguf \
+  -f wiki.test.raw --chunks 1 -c 128 -t <threads>
+\end{lstlisting}
+We report perplexity (PPL), KL divergence (KLD) against the \texttt{F16} logits of the same model, top-1 agreement with \texttt{F16}, and seconds per pass; $\pm$ values are the standard errors printed by \texttt{llama-perplexity}.
+Training uses non-repeating English C4 (202,220 train tokens, 38,552 held-out tokens) unless stated.
+
+% =====================================================================
+\section{Step 1: Convert to \texttt{PTLF16}}
+\label{sec:convert}
+
+\subsection{Format}
+Let $T \approx 1.8392867552$ be the real root of $T^3 = T^2 + T + 1$.
+A \texttt{PTLF16} value is an unsigned 16-bit integer $c$ with sign $s = \lfloor c / 32768 \rfloor$ and 15-bit magnitude code $r = c \bmod 32768$.
+Code $r = 0$ is exact zero.
+For $r \ge 1$,
+\begin{equation}
+  \mathrm{val}(s, r) = (-1)^s \cdot T^{(r - B)/256}, \qquad B = 16384.
+\end{equation}
+The positive range is $[T^{-16383/256},\, T^{16383/256}] \approx [1.16 \times 10^{-17},\; 8.64 \times 10^{16}]$.
+The relative step is $T^{1/256} - 1 \approx 0.2383\%$ at every magnitude.
+Table~\ref{tab:formats} places this next to the two IEEE-754 16-bit formats.
+
+\subsection{Conversion}
+The encoder (\texttt{scripts/f16\_to\_ptlf16.py}) reads each \texttt{F16}, \texttt{BF16}, or \texttt{F32} tensor, maps every element to the nearest \texttt{PTLF16} code, and writes the result with the GGUF metadata unchanged.
+Other tensor types are copied as is.
+The pass is deterministic and uses no calibration data.
+The output file is the only model artifact used in the rest of the workflow.
+
+\subsection{Integer Operations on Codes}
+For non-zero codes $(s_1, r_1)$ and $(s_2, r_2)$:
+\begin{align}
+  \mathrm{p16\_mul}  &= (s_1 \oplus s_2,\; \mathrm{clamp}_{[1,32767]}(r_1 + r_2 - B)), \\
+  \mathrm{p16\_div}  &= (s_1 \oplus s_2,\; \mathrm{clamp}_{[1,32767]}(r_1 - r_2 + B)), \\
+  \mathrm{p16\_sqrt}(0, r)  &= (0,\; \mathrm{clamp}_{[1,32767]}(B + \lfloor (r - B)/2 \rfloor)), \\
+  \mathrm{p16\_rsqrt}(0, r) &= (0,\; \mathrm{clamp}_{[1,32767]}(B - \lfloor (r - B)/2 \rfloor)).
+\end{align}
+All four saturate; no code represents NaN or infinity.
+Addition and dot-product accumulation convert the low 8 bits of $r$ to a Q11 mantissa and align by the high bits:
+\begin{equation}
+  \mathrm{mant}[k] = \mathrm{round}(2048 \cdot T^{k/256}), \qquad
+  \mathrm{inv\_q}[d] = \mathrm{round}(2048 \cdot T^{-d}).
+\end{equation}
+Since $2048 \cdot T^{-14} \approx 0.404 < 0.5$, terms that differ by 14 or more whole powers of $T$ contribute zero in Q11.
+
+Exponential and logarithm use two constants stored as \texttt{PTLF16} codes (\texttt{ptlf\_exp\_consts.v}): $\mathtt{PTLF\_INV\_LN\_T16} = 16592$ for $1/\ln T$ (relative error $0.020\%$) and $18922$ for $256/\ln T$ (relative error $0.09\%$).
+Softplus, sigmoid, SiLU, $\tanh$, GELU, GeGLU, clamped SwiGLU, and logit softcapping are composed from these primitives.
+
+% =====================================================================
+\section{Step 2: Train in \texttt{PTLF16}}
+\label{sec:train}
+
+\subsection{Trainer}
+\texttt{ptlf-train} (\texttt{tools/ptlf-train/ptlf-train.cpp}, kernels in the Rocq-emitted \texttt{ptlf\_train.h}) loads \texttt{model-PTLF16.gguf} and updates every weight in place in the \texttt{PTLF16} domain.
+Three design choices set its memory footprint:
+\begin{itemize}
+  \item There is no second, wider copy of the weights. The \texttt{PTLF16} codes are the master weights.
+  \item AdamW first and second moments for 2D projections are stored in the Hadamard basis as \texttt{m7} blocks of 32 elements (8 bits per element plus one 16-bit scale per block), allocated on first use.
+  \item Backward and optimizer update are fused per layer and share one \texttt{grad\_scratch} buffer.
+\end{itemize}
+Linear projections in the forward and backward pass run on AMX-INT8 tiles on CPU, or on signed \texttt{\_\_dp4a} and INT8 Tensor Core kernels on GPU (\texttt{PTLF\_CUDA=1}).
+The trainer emits MLPerf-style \texttt{:::MLLOG} events~\cite{reddi2020mlperf}, supports a held-out stream, a stopping target, and checkpoint export; Listing~\ref{lst:switches} gives the switches.
+\begin{lstlisting}[caption={\texttt{ptlf-train} switches for evaluation, stopping, and export.},label={lst:switches}]
+--eval-file <path>     held-out token stream
+--eval-every <N>       evaluate every N steps
+--eval-batches <N>     held-out batches per evaluation
+--target-loss <float>  stop when held-out loss is at or below this value
+--mllog                emit :::MLLOG events
+--save-out <path>      write the trained PTLF16 GGUF checkpoint
+\end{lstlisting}
+The exported checkpoint is a \texttt{PTLF16} GGUF and is a valid input to Step 3 without further processing.
+
+\subsection{Memory}
+With these choices the computed training state is 4.125 bytes per parameter for 2D projections: 2 for the \texttt{PTLF16} weight and $1 + 2/32$ for each of the two \texttt{m7} moments.
+Section~\ref{sec:baseline} compares this with standard configurations.
+
+\subsection{CPU Training: \texttt{Llama-3.1-8B-Instruct} on AMX-INT8}
+The run uses non-repeating C4 with the command in Listing~\ref{lst:amx_train}.
+\begin{lstlisting}[caption={AMX-INT8 training run of \texttt{Llama-3.1-8B-Instruct}.},label={lst:amx_train}]
+ptlf-train -m Llama-3.1-8B-Instruct-PTLF16.gguf -f c4_train.txt \
+  --eval-file c4_val.txt --eval-every 1 --eval-batches 2 \
+  --steps 3 --seq 64 --lr 1e-5 --opt adamw --mllog -t 8
+\end{lstlisting}
+Table~\ref{tab:amx_train} lists each step.
+Step time is the interval between consecutive \texttt{eval\_accuracy} MLLOG timestamps minus the 25.9 s evaluation time.
+Mean step time is 110.8 s.
+Held-out loss changes by $-0.0563$ nats over the 3 steps (PPL $12.41 \to 11.73$), measured on 2 batches of 64 tokens.
+
+A second run with 16 threads, learning rate $10^{-4}$, and 4 eval batches printed step-1 train loss $3.3749$ (code 16895), one code below the 16896 of the run above.
+That run was terminated after step 1.
+The two runs differ in learning rate, thread count, and eval batches.
+
+A third run with the switches in Listing~\ref{lst:seq8} (one 8-token sequence per step, constant learning rate) completed all steps; train loss ranged from 4.62 to 12.50 nats and held-out loss moved from 6.2779 to 8.2361 nats.
+\texttt{ptlf-train} does not yet implement learning-rate warmup or gradient clipping.
+\begin{lstlisting}[caption={Switches of the third 8B run.},label={lst:seq8}]
+--seq 8 --steps 10 --lr 3e-5 --eval-every 2
+\end{lstlisting}
+
+\subsection{GPU Training: Cost to a Loss Target on Tesla T4}
+\label{sec:t4}
+This experiment runs all three workflow steps on one \$0.526/hr instance, for three models: \texttt{Qwen3-0.6B}, \texttt{Qwen3-1.7B}, and \texttt{SmolLM2-1.7B}.
+Each model is converted to \texttt{PTLF16} and trained with all kernels on the T4 (forward, $dX$, $dW$, and \texttt{m7} AdamW), learning rate $10^{-5}$, one 64-token sequence per step, evaluation every 3 steps on 4 held-out batches.
+Training stops when held-out loss is at or below the initial loss minus $0.1$ nats, or at the step limit (15 steps for \texttt{Qwen3-0.6B}, 12 for the two 1.7B models).
+Each run saves a \texttt{PTLF16} checkpoint.
+Listing~\ref{lst:t4} gives the switches that correspond to the logged run configuration.
+\begin{lstlisting}[caption={T4 training run switches, reconstructed from the configuration recorded in the result files.},label={lst:t4}]
+PTLF_CUDA=1 ptlf-train -m model-PTLF16.gguf -f c4_train.txt \
+  --eval-file c4_val.txt --eval-every 3 --eval-batches 4 \
+  --steps <15|12> --seq 64 --lr 1e-5 --opt adamw \
+  --target-loss <initial loss - 0.1> --seed <42|137|2026> \
+  --mllog --save-out trained-PTLF16.gguf
+\end{lstlisting}
+GPU power is sampled with \texttt{nvidia-smi}.
+Cost is wall-clock hours times the instance price.
+Table~\ref{tab:t4_cost} gives the results for three seeds per model.
+
+\texttt{Qwen3-0.6B} reached its target in 3 of 3 seeds at step 3 or 6, at a mean cost of \$0.0203.
+\texttt{Qwen3-1.7B} reached its target in 3 of 3 seeds at step 3 or 6, at a mean cost of \$0.0346.
+\texttt{SmolLM2-1.7B} did not reach its target in any seed within 12 steps; held-out loss changed by $-0.0170$, $-0.0121$, and $-0.0184$ nats, at \$0.0888 per run.
+In \texttt{SmolLM2-1.7B} seed 137 the held-out loss at step 6 ($2.8780$) was above the initial value ($2.8769$).
+
+% =====================================================================
+\section{Step 3: Serve at Any Width}
+\label{sec:serve}
+
+\subsection{Width Selection}
+The serving width is chosen when the model is loaded, with \texttt{PTLF\_BPW}:
+unset or \texttt{0} runs native \texttt{p16} (16 bits per weight); \texttt{7}, \texttt{5}, and \texttt{3} pack the 2D projection weights into \texttt{m7} (8-bit), \texttt{m5} (6-bit), or \texttt{m3} (4-bit) elements.
+Packing reads the \texttt{PTLF16} tensors and needs no calibration data and no separate quantized file.
+Activations, norms, attention scores, and the residual stream stay in \texttt{PTLF16} at every width.
+
+\subsection{Rotated \texttt{m}-Formats}
+Each weight row is split into blocks of 32 elements.
+Each block is rotated by $Q_{32} = \frac{1}{\sqrt{32}} H_{32} D$, where $H_{32}$ is the 32-point Walsh-Hadamard matrix and $D$ is a sign diagonal given by the mask
+\begin{equation}
+  \mathtt{PTLF\_HAD32\_SIGN\_MASK} = \mathtt{0x87777888U}.
+\end{equation}
+The mask has 16 set bits, so its Walsh-Hadamard coefficient at index 0 is zero.
+Its spectrum has 16 coefficients equal to 0 and 16 with magnitude 8 (\texttt{ptlf\_hadamard.v}).
+A rotation without the sign diagonal sends the block mean to a single coordinate~\cite{ashkboos2024quarot}; with this mask the DC coefficient of the sign pattern is zero.
+
+A rotated block is stored as 32 signed integers with 7, 5, or 3 magnitude bits and one 16-bit \texttt{PTLF16} scale.
+Two further mechanisms apply:
+\begin{itemize}
+  \item Residual correction: a cross-block fast Walsh-Hadamard transform is applied to the quantization residual and the top $K$ modes by energy are kept at \texttt{m7} precision ($K = 1$ for \texttt{m7} and \texttt{m5}, $K = 4$ for \texttt{m3}).
+  \item \texttt{m3} storage: values are stored as \texttt{int8\_t} in AMX panel layout and passed to \texttt{\_tile\_dpbusd} without unpacking. On \texttt{Qwen3-14B} the \texttt{m3} time per pass was 131.98 s before this change and 16.93 s after it (runs A and B in Table~\ref{tab:results}).
+\end{itemize}
+
+\subsection{CPU Kernel: AMX-INT8 with a Register-Arithmetic Epilogue}
+Block dot products run on AMX-INT8 tiles.
+The per-block results must then be scaled and summed in the log domain.
+A table-based implementation of that step uses \texttt{vpgatherdd}.
+LogLLaMA replaces the tables with integer polynomials evaluated in AVX-512 registers; the kernel is \texttt{ptlf\_amx\_merge\_16x16\_k32}.
+
+\begin{theorem}[\texttt{ptlf\_amx\_epilogue.v}]
+\label{thm:amx}
+\begin{enumerate}
+  \item For all $k \in [0, 255]$, with $t_1 = \lfloor 87k/256 \rfloor + 388$ and $t_2 = \lfloor t_1 k / 256 \rfloor + 1244$,
+  \begin{equation}
+    \mathrm{mant\_poly3}(k) = 2048 + \left\lfloor \frac{t_2 k + 128}{256} \right\rfloor
+  \end{equation}
+  differs from $\mathrm{mant}[k]$ by at most 1 Q11 LSB.
+  \item For all $d \in [0, 13]$, 4-bit binary exponentiation with constants $(1113, 605, 179, 16)$ differs from $\mathrm{inv\_q}[d]$ by at most 1 Q11 LSB; $d \ge 14$ is masked to zero.
+  \item The normalization $((s \gg 1) \cdot 1113) \gg 10$ does not overflow \texttt{int32\_t} for $|s| \le 2^{21} - 1$.
+\end{enumerate}
+\end{theorem}
+
+Each physical Sapphire Rapids core has one AMX TMUL unit shared by its two SMT siblings.
+AMX runs use one thread per physical core, which is 8 threads on this host.
+
+\subsection{GPU Kernels}
+The CUDA kernels (\texttt{ggml/src/ptlf/ptlf\_cuda.cuh}, emitted from \texttt{ptlf\_ccuda.v}) use the same polynomial epilogue.
+\texttt{\_\_dp4a} multiplies signed \texttt{int8} pairs, so no $+128$ offset correction is needed.
+For batches of 16 or more tokens, each warp computes a $16 \times 16$ output tile with two $16 \times 16 \times 16$ signed-\texttt{int8} \texttt{wmma::mma\_sync} calls per 32-element block.
+RMSNorm, softmax, RoPE, a tiled online-softmax attention kernel, and the \texttt{m7} AdamW update also run on GPU.
+
+\subsection{Architecture Coverage}
+\texttt{ptlf\_graph.h} and \texttt{src/ptlf\_load.cpp} select operators from GGUF tensor presence and shape, not from an architecture identifier.
+The graph covers dense grouped-query attention with optional QK-norm, query gating, and attention sinks; sparse mixture-of-experts with a top-$k$ router; Gated DeltaNet recurrent layers~\cite{yang2024gated}; and AltUp, Laurel, per-layer embeddings, GeGLU, and logit softcapping.
+RoPE uses a 32-bit binary angular measurement: each frequency is a \texttt{uint32\_t} phase step, position times step wraps modulo $2^{32}$, the top two bits select the quadrant, and the rest index a 1025-entry quarter-wave \texttt{PTLF16} sine table.
+
+\subsection{Serving Results: One File, Four Widths}
+Table~\ref{tab:results} reports each model served from its single \texttt{PTLF16} file at every width.
+Every row is taken from one run; the Run column identifies it.
+Runs A and B are two builds of the code on the same models: A is the earlier AVX512-VNNI build, B is the AMX-INT8 build.
+
+Three readings of the table relate to the workflow.
+
+\paragraph{Width versus KLD from one file.}
+Within run A, \texttt{Qwen3-8B} KLD is 0.00541 at \texttt{p16}, 0.01817 at \texttt{m7}, 0.03435 at \texttt{m5}, and 0.41318 at \texttt{m3}.
+\texttt{Qwen3-14B} is 0.01640, 0.01361, 0.02356, and 0.52439.
+Within run D, \texttt{Llama-3.1-8B-Instruct} is 0.10550 at \texttt{p16}, 0.09985 at \texttt{m7}, and 0.12921 at \texttt{m5}.
+
+\paragraph{Width versus latency.}
+In run B, \texttt{Qwen3-8B} takes 16.19 s per pass at \texttt{p16} and 9.01 s at \texttt{m7}; \texttt{F16} takes 2.63 s.
+\texttt{Qwen3-14B} takes 29.80 s at \texttt{p16}, 15.38 s at \texttt{m7}, 15.47 s at \texttt{m5}, and 16.93 s at \texttt{m3}; \texttt{F16} takes 5.22 s.
+The same \texttt{m7} format took 27.88 s (8B) and 49.25 s (14.8B) on the AVX512-VNNI build of run A.
+
+\paragraph{Run A versus run B.}
+On both Qwen models, run B records higher KLD than run A at every width, including \texttt{p16} (\texttt{Qwen3-8B}: 0.21171 vs.\ 0.00541; \texttt{Qwen3-14B}: 0.12743 vs.\ 0.01640).
+The cause has not been isolated (Section~\ref{sec:limits}).
+
+\subsection{Serving the Trained Checkpoints}
+The checkpoints saved in Section~\ref{sec:t4} close the loop.
+Each was loaded by \texttt{llama-perplexity} at \texttt{m7} and at \texttt{m3} with no intermediate step and evaluated on held-out C4 with the command in Listing~\ref{lst:serve}.
+\begin{lstlisting}[caption={Serving a trained checkpoint at a chosen width.},label={lst:serve}]
+PTLF_CUDA=1 PTLF_BPW=<7|3> llama-perplexity -m trained-PTLF16.gguf \
+  -f c4_val.txt -c 256 --chunks 1
+\end{lstlisting}
+Table~\ref{tab:t4_serve} gives the perplexities next to the untrained \texttt{PTLF16} file at the same widths.
+Evaluation took 9 to 30 s per checkpoint at \texttt{m7} and 74 to 199 s at \texttt{m3}.
+
+% =====================================================================
+\section{Comparison with the Standard Process}
+\label{sec:baseline}
+
+This section compares the workflow with the standard process: mixed-precision AdamW training~\cite{micikevicius2018mixed} followed by one post-training quantization pass per serving width.
+No standard-process run was made for this paper.
+Every standard-process figure below is computed from parameter counts, vendor peak throughput, and AWS list prices; every LogLLaMA figure is taken from the measurements in Sections~\ref{sec:train} and \ref{sec:serve} unless marked computed.
+Parameter counts are $0.596$, $1.721$, $1.711$, and $8.030 \times 10^9$ for \texttt{Qwen3-0.6B}, \texttt{Qwen3-1.7B}, \texttt{SmolLM2-1.7B}, and \texttt{Llama-3.1-8B-Instruct}, computed from the published layer dimensions with tied input and output embeddings counted once.
+
+\subsection{Process and Artifacts}
+Table~\ref{tab:process} lists the stages of each process for one model served at 16, 8, 6, and 4 bits.
+The standard process keeps an \texttt{FP32} checkpoint, an \texttt{F16} export, and one quantized file per width; calibration-based methods such as GPTQ~\cite{frantar2023gptq}, AWQ~\cite{lin2024awq}, and \texttt{llama.cpp} importance matrices add a calibration pass per model.
+For an 8B model the standard files total 68 GB at \texttt{llama.cpp} bit rates (\texttt{FP32} 32 GB, \texttt{F16} 16 GB, \texttt{Q8\_0} 8.5 GB at 8.50 bpw, \texttt{Q6\_K} 6.6 GB at 6.56 bpw, \texttt{Q4\_K\_M} 4.9 GB at 4.89 bpw).
+The workflow keeps one 16 GB file.
+Its packing cost is paid at load time: on \texttt{Llama-3.1-8B-Instruct} with 8 threads, the time from process start to thread-pool start was 0.5 s at \texttt{p16} and 87.8 s at \texttt{m7}.
+
+\subsection{Training State and Smallest Instance}
+Training state is the memory held for weights, gradients, and optimizer moments; activations are excluded on both sides.
+Three standard configurations are counted: \texttt{FP32} AdamW at 16 bytes per parameter (weights 4, gradients 4, $m$ 4, $v$ 4); mixed precision with an \texttt{FP16} working copy at 18 bytes per parameter; and all-\texttt{BF16} weights, gradients, and moments at 8 bytes per parameter.
+For \texttt{ptlf-train} the count is 2 bytes for the \texttt{PTLF16} weight plus two \texttt{m7} moments at $1 + 2/32$ bytes each, which is 4.125 bytes per parameter, plus one reused gradient buffer.
+Table~\ref{tab:state} gives the totals and the smallest AWS instance of the kind used in this paper whose device memory exceeds the mixed-precision total.
+
+Training also needs the saved activations, so Table~\ref{tab:fit} compares state plus activations with the memory of the device, at the configuration of the runs in this paper (one 64-token sequence per step).
+Activations are counted per layer as $8sd + 4sd_{\mathrm{ff}} + hs^2$ elements plus $2sV$ for logits and probabilities ($s$ tokens, width $d$, feed-forward width $d_{\mathrm{ff}}$, $h$ heads, vocabulary $V$), at 4 bytes for \texttt{FP32} and 2 bytes otherwise.
+The \texttt{PTLF16} column also includes the gradient buffer, which is 2 bytes times the largest tensor (\texttt{ptlf\_train.h}, \texttt{grad\_scratch}).
+A configuration is marked ``no'' when this total exceeds the device memory.
+On the T4 (15,360 MiB, 16.1 GB), \texttt{FP32} and mixed-precision training of the two 1.7B models does not fit (27.7 to 31.2 GB). All-\texttt{BF16} training totals 13.9 to 14.0 GB at 64 tokens per step; with the same count it exceeds 16.1 GB above about 660 tokens per step for \texttt{Qwen3-1.7B}.
+For the 8B model on a 32 GiB host (34.4 GB) no configuration fits: the smallest standard total is 64.7 GB and the \texttt{ptlf-train} total is 34.6 GB (33.1 state, 1.05 gradient buffer, 0.41 activations).
+On the 128 GiB host used for Table~\ref{tab:amx_train}, the mixed-precision total of 145.0 GB does not fit.
+
+\subsection{Cost per Training Token}
+Standard training compute is estimated with the rule of $6N$ floating-point operations per token for a model of $N$ parameters (forward $2N$, backward $4N$)~\cite{kaplan2020scaling}.
+Dividing by the vendor single-precision peak throughput of the device gives a lower bound on step time, and multiplying by the instance price gives a lower bound on cost.
+Peak figures used: T4 8.1 TFLOPS and L40S 91.6 TFLOPS (NVIDIA datasheet single-precision values); \texttt{r7i.8xlarge} 3.28 TFLOPS, computed as 16 cores at the 3.2 GHz all-core turbo listed by AWS, 16 single-precision lanes, and an assumed two AVX-512 FMA units per core.
+Real utilization is below peak, so real standard cost is above the bound.
+The datasheet mixed-precision peaks are 65 TFLOPS for the T4 and 362 TFLOPS (\texttt{FP16}, dense) for the L40S; using them would divide the two GPU bounds by 8.0 and 4.0.
+Table~\ref{tab:tokcost} sets these bounds next to the measured \texttt{ptlf-train} figures.
+
+The \texttt{ptlf-train} step times for the T4 rows are wall-clock seconds divided by steps, taken from Table~\ref{tab:t4_cost}.
+The 8B figure is $110.8$ s $\times$ \$1.0584/hr $/$ 64 tokens.
+The ratio column is the measured \texttt{ptlf-train} cost divided by the computed standard lower bound.
+
+Read together, Tables~\ref{tab:state} and \ref{tab:tokcost} separate two costs.
+The hourly price of the smallest instance that holds the training state is \$0.526 against \$1.861 at 1.7B parameters and \$1.058 against \$2.117 at 8B.
+The cost per token processed is 59 to 2,400 times the standard lower bound.
+Only the \texttt{Qwen3-0.6B} row (ratio 1,000) compares the two processes on the same instance; in the other three rows mixed-precision training does not fit in the memory of the instance \texttt{ptlf-train} used.
+
+% =====================================================================
+\section{Verification}
+\label{sec:rocq}
+
+The workflow depends on one arithmetic contract holding across conversion, training, and every serving width.
+That contract is specified in Rocq~\cite{rocq2025}: 35 modules in \texttt{docs/ptlf-spec/} with no \texttt{Admitted} lemmas, built by the command in Listing~\ref{lst:rocq}.
+\begin{lstlisting}[caption={Compile the Rocq modules and regenerate the headers.},label={lst:rocq}]
+sh docs/ptlf-spec/emit_lemmas.sh
+\end{lstlisting}
+
+\subsection{Generated Headers}
+\begin{sloppypar}
+The five headers \texttt{ptlf\_lemmas.h}, \texttt{ptlf\_simd.h}, \texttt{ptlf\_graph.h}, \texttt{ptlf\_train.h}, and \texttt{ptlf\_cuda.cuh} are not written by hand.
+Each is a typed abstract syntax tree (\texttt{list cdecl}, defined in \texttt{ptlf\_cast.v}) printed by \texttt{print\_header}.
+Two kinds of property are proved on the trees:
+\begin{itemize}
+  \item Purity. The decidable predicate \texttt{decls\_pure\_int} forbids \texttt{float}, \texttt{double}, and \texttt{int64\_t}. It is proved for the lemma, SIMD, training, and CUDA headers (\texttt{ptlf\_lemmas\_pure\_int},\allowbreak{} \texttt{ptlf\_simd\_pure\_int},\allowbreak{} \texttt{ptlf\_train\_pure\_int},\allowbreak{} \texttt{ptlf\_cuda\_pure\_int}). For the graph header, \texttt{ptlf\_graph\_core\_no\_float} forbids \texttt{float} and \texttt{double} in all operators; three codec functions at the \texttt{llama.cpp} API boundary (\texttt{ptlf16\_decode\_f32\_once},\allowbreak{} \texttt{ptlf\_encode\_f64},\allowbreak{} \texttt{ptlf\_graph\_decode\_f32\_op}) are excluded.
+  \item Semantic equivalence. An evaluator for the AST (\texttt{ceval\_expr}, \texttt{ceval\_fn}) runs emitted functions inside Rocq. Equivalence with the mathematical specification is proved for \texttt{p16\_mul}, \texttt{p16\_div}, \texttt{p16\_neg}, \texttt{p16\_ln}, and the code accessors.
+\end{itemize}
+\end{sloppypar}
+
+\subsection{Modules by Workflow Step}
+Table~\ref{tab:rocq} groups the main modules by the step they support.
+
+\subsection{Defects Found During Proof}
+Three defects in hand-written kernels were found while proving bounds:
+\begin{itemize}
+  \item AMX normalization: $2097151 \times 1113 > 2^{31} - 1$ overflows \texttt{int32\_t}. The two-step form in Theorem~\ref{thm:amx} replaced it.
+  \item Vectorized \texttt{p16\_mul} and \texttt{p16\_div}: the 16-bit saturating instruction order disagreed with the scalar reference on random pairs; the order proved in \texttt{ptlf\_simd\_isa.v} replaced it.
+  \item \texttt{p16\_exp} and \texttt{p16\_ln}: scaling constants did not match the code grid; \texttt{ptlf\_exp\_consts.v} fixes them at 16592 and 18922.
+\end{itemize}
+
+\subsection{Scope}
+The proofs cover integer arithmetic: value ranges, saturation, instruction order, and indexing.
+They do not cover the learned weights, the accuracy of a converted or trained model, or the host-side code outside the generated headers.
+
+% =====================================================================
+\section{Limitations and Open Items}
+\label{sec:limits}
+
+\begin{enumerate}
+  \item \textbf{Sample sizes.} Inference rows score 63 tokens. Table~\ref{tab:amx_train} evaluates on 128 tokens and trains on 192. Table~\ref{tab:t4_cost} trains on 192 to 768 tokens and evaluates on 256. In Table~\ref{tab:t4_serve} the absolute differences between checkpoint and baseline PPL are 0.03 to 0.69 at \texttt{m7} against standard errors of 1.5 to 5.5, and 0.76 to 9.33 at \texttt{m3} against standard errors of 11.8 to 35.7; in each of the 18 cells the difference is smaller than the standard error.
+  \item \textbf{Run A versus run B.} KLD on the Qwen models differs between the two builds at every width (Table~\ref{tab:results}). The AMX latency figures come from run B. A single build has not yet been measured for both the lower KLD and the AMX latency on these models.
+  \item \textbf{Loss target on \texttt{SmolLM2-1.7B}.} The $-0.1$ nat target was not reached in 12 steps in any of 3 seeds; the largest change was $-0.0184$ nats. Longer runs were not made.
+  \item \textbf{Training baselines.} No IEEE-754 training run was made. All standard-process figures in Section~\ref{sec:baseline} are computed; the cost figures are lower bounds at 100\% of vendor peak throughput and depend on the list prices quoted there.
+  \item \textbf{Training on MoE and DeltaNet models.} In the benchmark runs, \texttt{ptlf-train} exited with a segmentation fault on \texttt{gpt-oss-20b}, \texttt{Qwen3.8-27B}, and \texttt{Gemma-4-26B-A4B-it}. All training results in this paper are on dense models.
+  \item \textbf{Optimizer schedule.} There is no learning-rate warmup or gradient clipping. In the 10-step run with 8-token sequences, held-out loss rose from 6.2779 to 8.2361 nats.
+  \item \textbf{Training latency.} $W$ and $W^\top$ AMX panels are re-packed every step and the CPU \texttt{m7} AdamW update is scalar.
+  \item \textbf{\texttt{Llama-3.1} RoPE.} Per-dimension frequency scaling (\texttt{rope\_freqs}) is not wired into the integer RoPE table; \texttt{p16} KLD is 0.10550.
+  \item \textbf{\texttt{gpt-oss-20b}.} Alternating sliding-window attention and YaRN RoPE scaling are not implemented; \texttt{p16} KLD is 0.20272.
+  \item \textbf{\texttt{Qwen3.8-27B}.} \texttt{p16} KLD is 0.68100. The measurement predates the \texttt{p16\_ln} divisor of 18922 in the DeltaNet decay gate and has not been repeated.
+  \item \textbf{\texttt{Gemma-4-26B-A4B-it}.} The upstream \texttt{BF16} baseline gives PPL 91,701 on this model. PTLF \texttt{m7} and \texttt{m5} give KLD 37.1 and 34.7 against it with 0\% top-1 agreement. Time per pass is 2.24 s for \texttt{BF16} and 3.97 s for \texttt{m7} and \texttt{m5}. Accuracy on this model is not established and it is omitted from Table~\ref{tab:results}.
+\end{enumerate}
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+The workflow keeps one \texttt{PTLF16} GGUF per model.
+The file is produced by a deterministic conversion, updated in place by an integer trainer, and loaded at 16, 8, 6, or 4 bits per weight without a separate quantization pass.
+The T4 experiment ran all three steps on three models: the $-0.1$ nat held-out target was reached at a mean of \$0.0203 per run on \texttt{Qwen3-0.6B} and \$0.0346 on \texttt{Qwen3-1.7B}, and was not reached within 12 steps (\$0.0888 per run) on \texttt{SmolLM2-1.7B}.
+The 8B CPU experiment trained all parameters on a 128 GB host at 110.8 s per step.
+Compared with a computed standard mixed-precision process, the smallest instance that holds the training state costs \$0.526/hr against \$1.861/hr at 1.7B parameters and \$1.058/hr against \$2.117/hr at 8B, and the measured cost per training token is 59 to 2,400 times the computed standard lower bound.
+Mixed-precision training does not fit in the memory of the instance \texttt{ptlf-train} used for the 1.7B and 8B models.
+The open items in Section~\ref{sec:limits} define the measurements still needed: larger evaluation samples, a single build measured for both accuracy and AMX latency, an IEEE-754 training baseline, and training on MoE and DeltaNet models.
+
+% Tables
+\begin{landscape}
+\begin{table}[p]
+\centering
+\caption{The three workflow steps. One file, \texttt{model-PTLF16.gguf}, is the output of steps 1 and 2 and the input of steps 2 and 3.}
+\label{tab:workflow}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Step & Tool & Input & Output \\
+\midrule
+1. Convert & \texttt{scripts/f16\_to\_ptlf16.py} (one pass, no calibration data) & \texttt{model-F16.gguf} or \texttt{model-BF16.gguf} & \texttt{model-PTLF16.gguf} \\
+2. Train   & \texttt{ptlf-train} (AMX-INT8 CPU or CUDA INT8) & \texttt{model-PTLF16.gguf}, token stream & trained \texttt{model-PTLF16.gguf} \\
+3. Serve   & any \texttt{llama.cpp} tool, \texttt{PTLF\_BPW} $\in \{0, 7, 5, 3\}$ & \texttt{model-PTLF16.gguf} & logits at \texttt{p16} / \texttt{m7} / \texttt{m5} / \texttt{m3} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{16-bit formats. Relative step is the spacing between adjacent representable values; for the IEEE formats it is the value at the bottom of each binade.}
+\label{tab:formats}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Format & Relative step & Max rel.\ rounding error & Positive range \\
+\midrule
+\texttt{BF16} (7-bit mantissa)  & $0.781\%$ ($2^{-7}$)        & $0.391\%$ & $[1.18 \times 10^{-38},\; 3.39 \times 10^{38}]$ \\
+\texttt{PTLF16} (256 codes per $T$) & $0.238\%$ ($T^{1/256}-1$) & $0.119\%$ & $[1.16 \times 10^{-17},\; 8.64 \times 10^{16}]$ \\
+\texttt{FP16} (10-bit mantissa) & $0.098\%$ ($2^{-10}$)       & $0.049\%$ & $[6.10 \times 10^{-5},\; 6.55 \times 10^{4}]$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{AMX-INT8 full-parameter training of \texttt{Llama-3.1-8B-Instruct} on \texttt{r7i.4xlarge} (8 threads, 64-token sequences, learning rate $10^{-5}$; Listing~\ref{lst:amx_train}). Train loss is on one 64-token sequence per step; eval loss is on 128 held-out tokens.}
+\label{tab:amx_train}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Step & Train loss (nats) & Loss code & Eval loss (nats) & Step time (s) \\
+\midrule
+0 & ---    & ---   & 2.5184 & --- \\
+1 & 3.3830 & 16896 & 2.5183 & 101.1 \\
+2 & 3.1573 & 16867 & 2.4797 & 115.0 \\
+3 & 3.3669 & 16894 & 2.4621 & 116.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Full-parameter \texttt{PTLF16} training to a held-out loss target (initial loss minus $0.1$ nats) on Tesla T4. Non-repeating C4, 64-token sequences, learning rate $10^{-5}$, AdamW, 64 tokens per step, evaluation on 256 held-out tokens every 3 steps. Cost is for the whole run at \$0.526/hr.}
+\label{tab:t4_cost}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lrrrrrrrrlrr@{}}
+\toprule
+Model & Seed & Steps & Tokens & Time (s) & Power (W) & Energy (kWh) & Initial loss & Final loss & Target reached & Cost (USD) & USD / Mtok \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{Qwen3-0.6B\\target $\le 4.3639$}}
+  & 42   & 6 & 384 & 163.61 & 32.77 & 0.00149 & 4.4639 & 4.2962 & yes & 0.0239 & 62.25 \\
+  & 137  & 3 & 192 & 89.59  & 32.52 & 0.00081 & 4.4639 & 4.3624 & yes & 0.0131 & 68.18 \\
+  & 2026 & 6 & 384 & 163.38 & 33.08 & 0.00150 & 4.4639 & 4.2947 & yes & 0.0239 & 62.17 \\
+  & mean & 5 & 320 & 138.86 & 32.79 & 0.00127 & 4.4639 & 4.3178 & 3 / 3 & 0.0203 & 64.20 \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{Qwen3-1.7B\\target $\le 3.8367$}}
+  & 42   & 3 & 192 & 187.28 & 32.40 & 0.00169 & 3.9367 & 3.8322 & yes & 0.0274 & 142.52 \\
+  & 137  & 6 & 384 & 336.37 & 32.83 & 0.00307 & 3.9367 & 3.8150 & yes & 0.0491 & 127.99 \\
+  & 2026 & 3 & 192 & 186.03 & 32.29 & 0.00167 & 3.9367 & 3.8267 & yes & 0.0272 & 141.57 \\
+  & mean & 4 & 256 & 236.56 & 32.51 & 0.00214 & 3.9367 & 3.8246 & 3 / 3 & 0.0346 & 137.36 \\
+\midrule
+\multirow{4}{*}{\shortstack[l]{SmolLM2-1.7B\\target $\le 2.7769$}}
+  & 42   & 12 & 768 & 607.40 & 34.38 & 0.00580 & 2.8769 & 2.8599 & no & 0.0887 & 115.56 \\
+  & 137  & 12 & 768 & 608.12 & 33.30 & 0.00562 & 2.8769 & 2.8648 & no & 0.0889 & 115.69 \\
+  & 2026 & 12 & 768 & 607.14 & 34.17 & 0.00576 & 2.8769 & 2.8585 & no & 0.0887 & 115.51 \\
+  & mean & 12 & 768 & 607.55 & 33.95 & 0.00573 & 2.8769 & 2.8611 & 0 / 3 & 0.0888 & 115.59 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{WikiText-2 inference (Listing~\ref{lst:ppl}, 63 scored tokens) on \texttt{r7i.4xlarge}. KLD and top-1 are against the \texttt{F16} logits of the same model. Runs: A = AVX512-VNNI build, 16 threads; B = AMX-INT8 build, 8 threads for \texttt{m7}/\texttt{m5} and 16 threads for \texttt{p16}/\texttt{m3}; C and D = later AMX-INT8 builds, 8 threads for \texttt{m7}/\texttt{m5}.}
+\label{tab:results}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lllrrrr@{}}
+\toprule
+Model & Format & Run & PPL & KLD vs F16 & Top-1 (\%) & Time/pass (s) \\
+\midrule
+\multirow{9}{*}{Qwen3-8B (dense, 8B)}
+  & \texttt{F16} & B & $5.0010 \pm 1.74$ & ---                   & ---   & 2.63 \\
+  & \texttt{p16} & A & $5.0566 \pm 1.79$ & $0.00541 \pm 0.00164$ & 95.24 & --- \\
+  & \texttt{m7}  & A & $5.0744 \pm 1.80$ & $0.01817 \pm 0.00533$ & 90.48 & 27.88 \\
+  & \texttt{m5}  & A & $4.8099 \pm 1.68$ & $0.03435 \pm 0.00991$ & 92.06 & 27.96 \\
+  & \texttt{m3}  & A & $7.8107 \pm 3.11$ & $0.41318 \pm 0.11119$ & 77.78 & 69.30 \\
+  & \texttt{p16} & B & $6.0212 \pm 1.84$ & $0.21171 \pm 0.01715$ & 88.89 & 16.19 \\
+  & \texttt{m7}  & B & $6.0001 \pm 1.85$ & $0.20186 \pm 0.01512$ & 92.06 & 9.01 \\
+  & \texttt{m5}  & B & $5.5580 \pm 1.67$ & $0.18239 \pm 0.01401$ & 93.65 & 9.00 \\
+  & \texttt{m3}  & B & $8.7855 \pm 2.93$ & $0.57614 \pm 0.08385$ & 80.95 & 61.24 \\
+\midrule
+\multirow{9}{*}{Qwen3-14B (dense, 14.8B)}
+  & \texttt{F16} & B & $4.8569 \pm 1.64$ & ---                   & ---   & 5.22 \\
+  & \texttt{p16} & A & $4.6900 \pm 1.58$ & $0.01640 \pm 0.00299$ & 95.24 & 28.71 \\
+  & \texttt{m7}  & A & $4.7086 \pm 1.60$ & $0.01361 \pm 0.00340$ & 96.83 & 49.25 \\
+  & \texttt{m5}  & A & $4.5269 \pm 1.46$ & $0.02356 \pm 0.00552$ & 95.24 & 49.51 \\
+  & \texttt{m3}  & A & $7.6981 \pm 2.89$ & $0.52439 \pm 0.14783$ & 71.43 & 131.98 \\
+  & \texttt{p16} & B & $4.9641 \pm 1.45$ & $0.12743 \pm 0.01179$ & 95.24 & 29.80 \\
+  & \texttt{m7}  & B & $5.0084 \pm 1.49$ & $0.12200 \pm 0.01144$ & 96.83 & 15.38 \\
+  & \texttt{m5}  & B & $4.9060 \pm 1.41$ & $0.13539 \pm 0.01270$ & 95.24 & 15.47 \\
+  & \texttt{m3}  & B & $8.1287 \pm 2.72$ & $0.60430 \pm 0.13996$ & 71.43 & 16.93 \\
+\midrule
+\multirow{5}{*}{Llama-3.1-8B-Instruct (dense, 8B)}
+  & \texttt{F16} & B & $5.7266 \pm 1.59$ & ---                   & ---   & 2.68 \\
+  & \texttt{p16} & D & $6.7226 \pm 1.74$ & $0.10550 \pm 0.00665$ & 93.65 & 15.55 \\
+  & \texttt{m7}  & D & $6.5966 \pm 1.70$ & $0.09985 \pm 0.00619$ & 92.06 & 8.70 \\
+  & \texttt{m5}  & D & $6.6686 \pm 1.71$ & $0.12921 \pm 0.01081$ & 93.65 & 8.73 \\
+  & \texttt{m3}  & B & $12.9473 \pm 3.60$ & $0.82310 \pm 0.10186$ & 71.43 & 62.58 \\
+\midrule
+\multirow{4}{*}{Qwen3.8-27B (Gated DeltaNet, 27B)}
+  & \texttt{F16} & B & $4.5416 \pm 1.25$ & ---                   & ---   & 10.16 \\
+  & \texttt{p16} & C & $9.7382 \pm 3.15$ & $0.68100 \pm 0.09257$ & 74.60 & 57.01 \\
+  & \texttt{m7}  & C & $10.0602 \pm 3.28$ & $0.69316 \pm 0.09421$ & 73.02 & 33.28 \\
+  & \texttt{m3}  & B & $24.8986 \pm 9.63$ & $1.68777 \pm 0.19594$ & 49.21 & 35.49 \\
+\midrule
+\multirow{3}{*}{gpt-oss-20b (MoE, 21B)}
+  & \texttt{F16} & C & $213.55 \pm 83.6$ & ---                   & ---   & 1.84 \\
+  & \texttt{p16} & C & $122.18 \pm 47.4$ & $0.20272 \pm 0.01984$ & 60.32 & 71.55 \\
+  & \texttt{m7}  & C & $156.68 \pm 59.8$ & $0.25234 \pm 0.02778$ & 50.79 & 12.00 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{\texttt{PTLF16} checkpoints from Table~\ref{tab:t4_cost}, served at two widths on Tesla T4. Held-out C4, command in Listing~\ref{lst:serve}. Baseline is the converted file before training. Values are PPL $\pm$ standard error.}
+\label{tab:t4_serve}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Model & Width & Baseline & Seed 42 & Seed 137 & Seed 2026 \\
+\midrule
+\multirow{2}{*}{Qwen3-0.6B}
+  & \texttt{m7} (8-bit) & $24.3044 \pm 5.49$ & $24.9933 \pm 5.47$ & $24.0753 \pm 5.34$ & $24.3307 \pm 5.23$ \\
+  & \texttt{m3} (4-bit) & $117.3840 \pm 34.20$ & $121.4462 \pm 35.12$ & $124.4418 \pm 35.70$ & $114.8124 \pm 33.53$ \\
+\midrule
+\multirow{2}{*}{Qwen3-1.7B}
+  & \texttt{m7} (8-bit) & $14.2246 \pm 3.02$ & $14.3946 \pm 2.97$ & $14.7923 \pm 3.01$ & $14.0506 \pm 2.92$ \\
+  & \texttt{m3} (4-bit) & $48.9864 \pm 13.26$ & $48.2222 \pm 12.86$ & $47.2628 \pm 11.76$ & $54.5731 \pm 15.43$ \\
+\midrule
+\multirow{2}{*}{SmolLM2-1.7B}
+  & \texttt{m7} (8-bit) & $9.3145 \pm 1.51$ & $9.2006 \pm 1.50$ & $9.2071 \pm 1.49$ & $9.2129 \pm 1.51$ \\
+  & \texttt{m3} (4-bit) & $70.4252 \pm 17.07$ & $69.1673 \pm 17.24$ & $66.2754 \pm 16.02$ & $79.7567 \pm 20.69$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Stages and stored artifacts for one model served at four widths. Standard-process sizes are computed for $8.03 \times 10^9$ parameters.}
+\label{tab:process}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+Stage & Standard process & LogLLaMA workflow \\
+\midrule
+Training weights & \texttt{FP32} master plus \texttt{FP16}/\texttt{BF16} working copy & \texttt{PTLF16} codes only \\
+Optimizer state & \texttt{FP32} $m$, $v$ & \texttt{m7} $m$, $v$ in Hadamard basis \\
+Loss scaling & dynamic scaler for \texttt{FP16} & none \\
+Export & \texttt{FP32} checkpoint to \texttt{F16} GGUF & none (the trainer writes a \texttt{PTLF16} GGUF) \\
+Quantization passes & one per width (3 for 8, 6, 4 bit) & none; packed at load \\
+Calibration data & needed for GPTQ, AWQ, imatrix & none \\
+Stored files & 5 (\texttt{FP32}, \texttt{F16}, \texttt{Q8\_0}, \texttt{Q6\_K}, \texttt{Q4\_K\_M}) & 1 \\
+Stored bytes, 8B model & 68 GB & 16 GB \\
+Load time, 8B, 8-bit & file read & 87.8 s measured (\texttt{m7} packing, 8 threads) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Computed training state in GB (weights, gradients, AdamW moments; activations excluded) and instance prices. Prices are AWS \texttt{us-east-1} Linux on-demand list prices, December 2026. The last column is the instance the \texttt{ptlf-train} runs in this paper used.}
+\label{tab:state}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lrrrrll@{}}
+\toprule
+Model, parameters & \texttt{FP32} (16 B) & Mixed (18 B) & \texttt{BF16} (8 B) & \texttt{PTLF16}+\texttt{m7} (4.125 B) & Smallest instance for mixed precision & \texttt{ptlf-train} instance used \\
+\midrule
+Qwen3-0.6B, $0.596 \times 10^9$   & 9.5   & 10.7  & 4.8  & 2.5  & \texttt{g4dn.xlarge}, T4 16 GB, \$0.526/hr & \texttt{g4dn.xlarge}, \$0.526/hr \\
+Qwen3-1.7B, $1.721 \times 10^9$   & 27.5  & 31.0  & 13.8 & 7.1  & \texttt{g6e.xlarge}, L40S 48 GB, \$1.861/hr & \texttt{g4dn.xlarge}, \$0.526/hr \\
+SmolLM2-1.7B, $1.711 \times 10^9$ & 27.4  & 30.8  & 13.7 & 7.1  & \texttt{g6e.xlarge}, L40S 48 GB, \$1.861/hr & \texttt{g4dn.xlarge}, \$0.526/hr \\
+Llama-3.1-8B, $8.030 \times 10^9$ & 128.5 & 144.5 & 64.2 & 33.1 & \texttt{r7i.8xlarge}, 256 GB RAM, \$2.117/hr & \texttt{r7i.4xlarge}, 128 GB RAM, \$1.058/hr \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Whether training fits in device memory at one 64-token sequence per step. Values are computed state plus activations in GB (plus the gradient buffer for \texttt{PTLF16}). ``no'' means the total exceeds the memory of the device. Framework, driver, and operating-system memory are not counted.}
+\label{tab:fit}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Device, memory & Model & \texttt{FP32} & Mixed & \texttt{BF16} & \texttt{PTLF16}+\texttt{m7} \\
+\midrule
+T4, 16.1 GB & Qwen3-0.6B   & fits (9.8)  & fits (10.8) & fits (4.9)  & fits (2.9), run completed \\
+T4, 16.1 GB & Qwen3-1.7B   & no (27.9)   & no (31.2)   & fits (14.0) & fits (7.9), run completed \\
+T4, 16.1 GB & SmolLM2-1.7B & no (27.7)   & no (31.0)   & fits (13.9) & fits (7.4), run completed \\
+32 GiB host, 34.4 GB   & Llama-3.1-8B & no (129.3)   & no (145.0) & no (64.7)   & no (34.6) \\
+128 GiB host, 137.4 GB & Llama-3.1-8B & fits (129.3) & no (145.0) & fits (64.7) & fits (34.6), run completed \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Cost per million training tokens at one 64-token sequence per step. Standard-process columns are computed lower bounds ($6N$ FLOPs per token at 100\% of vendor single-precision peak). \texttt{ptlf-train} columns are measured; the T4 figures include evaluation time, the 8B figure excludes it. The last column states whether mixed-precision training fits in the memory of the instance \texttt{ptlf-train} used (Table~\ref{tab:fit}); where it does not, the standard bound is for a larger instance and the ratio compares two different instances.}
+\label{tab:tokcost}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}llrrrlrrrl@{}}
+\toprule
+ & \multicolumn{4}{c}{Standard process (computed lower bound)} & \multicolumn{3}{c}{\texttt{ptlf-train} (measured)} & & \\
+\cmidrule(lr){2-5} \cmidrule(lr){6-8}
+Model & Instance & FLOPs / step & s / step & USD / Mtok & Instance & s / step & USD / Mtok & Ratio & Mixed precision on \texttt{ptlf-train} instance \\
+\midrule
+Qwen3-0.6B   & \texttt{g4dn.xlarge} & $2.29 \times 10^{11}$ & 0.028  & 0.065 & \texttt{g4dn.xlarge} & 27.2 to 29.9 & 64.20  & 1,000 & fits (10.8 of 16.1 GB) \\
+Qwen3-1.7B   & \texttt{g6e.xlarge}  & $6.61 \times 10^{11}$ & 0.0072 & 0.058 & \texttt{g4dn.xlarge} & 56.1 to 62.4 & 137.36 & 2,400 & does not fit (31.2 of 16.1 GB) \\
+SmolLM2-1.7B & \texttt{g6e.xlarge}  & $6.57 \times 10^{11}$ & 0.0072 & 0.058 & \texttt{g4dn.xlarge} & 50.6 to 50.7 & 115.59 & 2,000 & does not fit (31.0 of 16.1 GB) \\
+Llama-3.1-8B & \texttt{r7i.8xlarge} & $3.08 \times 10^{12}$ & 0.94   & 8.6   & \texttt{r7i.4xlarge} & 110.8        & 509    & 59 & does not fit (145.0 of 137.4 GB) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[p]
+\centering
+\caption{Main Rocq modules in \texttt{docs/ptlf-spec/}, grouped by workflow step.}
+\label{tab:rocq}
+\adjustbox{max width=\linewidth, max totalheight=0.8\textheight}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+Step & Module & Properties \\
+\midrule
+All & \texttt{ptlf\_cast.v} & Typed C/CUDA AST, \texttt{decls\_pure\_int}, \texttt{decls\_no\_float}, \texttt{ceval\_fn} \\
+Convert & \texttt{ptlf\_exp\_consts.v} & Constants \texttt{PTLF\_INV\_LN\_T16 = 16592}, \texttt{p16\_ln} divisor 18922 \\
+Convert & \texttt{ptlf\_simd\_isa.v} & 16-bit unsigned saturating instruction order for \texttt{p16\_mul}/\texttt{p16\_div} \\
+Train & \texttt{ptlf\_train\_amx\_moe\_ssm.v} & AMX scale recovery $(128/127)^2$, MoE router backward, DeltaNet BPTT adjoint \\
+Train, Serve & \texttt{ptlf\_amx\_epilogue.v} & Theorem~\ref{thm:amx} \\
+Train, Serve & \texttt{ptlf\_cuda\_proofs.v}, \texttt{ptlf\_ccuda.v} & Signed DP4A, WMMA $16 \times 16 \times 32$ split, warp reduce, \texttt{ptlf\_cuda\_pure\_int} \\
+Serve & \texttt{ptlf\_hadamard.v} & Sign mask \texttt{0x87777888U}: $WH[0] = 0$, $\max |WH| = 8$ \\
+Serve & \texttt{ptlf\_m3\_top4.v} & \texttt{m3} direct \texttt{int8} storage equivalence, Top-4 mode monotonicity \\
+Serve & \texttt{ptlf\_rope\_partial.v} & 32-bit BAM quarter-wave reduction, partial \texttt{n\_rot}, norm preservation \\
+Serve & \texttt{ptlf\_attn\_sinks\_glu.v} & Sink softmax partition, clamped SwiGLU bounds, expert bias indexing \\
+Serve & \texttt{ptlf\_moe.v}, \texttt{ptlf\_moe\_proofs.v} & 3D expert indexing bijection, CSR routing partition, thread row slicing \\
+Serve & \texttt{ptlf\_deltanet.v} & Softplus without overflow, decay in $(0, 1]$, state indexing bijection \\
+Serve & \texttt{ptlf\_altup\_ple.v}, \texttt{ptlf\_gemma4.v} & AltUp predict/correct, PLE, softcap bound $|y| < c$, GeGLU zero preservation \\
+\bottomrule
+\end{tabular}}
+\end{table}
+\end{landscape}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

@@ -40,6 +40,51 @@ int ptlf_cuda_train_gemm_run(
     uint32_t         N,
     uint32_t         nb);
 
+// Pack a PTLF16 weight matrix into rotated mB (B in [2..7]) format on CUDA GPU,
+// caching (d_w_i8, d_w_scales, d_row_scales) directly in VRAM keyed by cache_key.
+// Returns 1 on success (sets *out_s_T), 0 to fall back to CPU packing.
+int ptlf_cuda_pack_weights_gpu(
+    const void     * cache_key,
+    const uint16_t * data,
+    const uint16_t * gamma,
+    const int8_t   * level_i8_128,
+    size_t           n_rows,
+    size_t           n_cols,
+    int              B,
+    uint16_t       * out_s_T);
+
+// Run pure-integer tiled online-softmax FlashAttention on CUDA GPU (B_c = 32, O(1) shared memory).
+// Returns 1 on success, 0 to fall back to CPU.
+int ptlf_cuda_flash_attn_run(
+    uint16_t       * dst,
+    const uint16_t * q,
+    const uint16_t * k,
+    const uint16_t * v,
+    const uint32_t * c_start,
+    const uint32_t * c_len,
+    const uint16_t * attn_sinks,
+    uint16_t         attn_scale,
+    uint32_t         n_tokens,
+    uint32_t         n_kv,
+    uint32_t         n_head,
+    uint32_t         n_head_kv,
+    uint32_t         hd);
+
+// Run pure-integer m7-state AdamW update on CUDA GPU with VRAM-resident m/v states keyed by w.
+// Returns 1 on success, 0 to fall back to CPU.
+int ptlf_cuda_adamw_m7_run(
+    uint16_t       * w,
+    const uint16_t * g,
+    uint16_t         lr,
+    uint16_t         b1,
+    uint16_t         b2,
+    uint16_t         inv_1mb1t,
+    uint16_t         inv_1mb2t,
+    uint16_t         eps,
+    uint16_t         wd,
+    size_t           n,
+    size_t           n_blocks);
+
 #ifdef __cplusplus
 }
 #endif

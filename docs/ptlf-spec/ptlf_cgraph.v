@@ -994,7 +994,7 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
         CS_IfDef "defined(PTLF_HAVE_CUDA)"
           [ IF1 (LAND (NOT (V "is_u4"))
                      (LAND (NE (ARR (V "W") "qs_i8") (V "NULL"))
-                           (LAND (EQ (V "s_rms") (V "NULL")) (CALL "ptlf_cuda_enabled" []))))
+                           (CALL "ptlf_cuda_enabled" [])))
               [ IF1 (GT (V "ith") (ZI 0)) [RETV];
                 CDECL CT_Size "nt_sz" (CAST CT_Size (V "n_tokens"));
                 DECL p_i8 "x_i8_cu" (CAST p_i8 (CALL "malloc" [MUL (MUL (V "nt_sz") (V "nb")) (ZI 32)]));
@@ -1015,7 +1015,14 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
                           V "had5_scale"; CAST CT_U32 (V "n_rows"); CAST CT_U32 (V "n_tokens"); CAST CT_U32 (V "nb") ]);
                     EX (CALL "free" [V "x_i8_cu"]);
                     EX (CALL "free" [V "x_sc_cu"]);
-                    IF1 (V "cu_ok") [RETV] ];
+                    IF1 (V "cu_ok")
+                      [ IF1 (NE (V "s_rms") (V "NULL"))
+                          [ FOR_INC CT_Size "tc" (ZI 0) (V "nt_sz")
+                              [ DECL p_u16 "drow_c" (ADD (CAST p_u16 (ARR (V "dst") "data")) (MUL (V "tc") (CAST CT_Size (V "n_rows"))));
+                                CDECL CT_U16 "sr_c" (IDX (V "s_rms") (V "tc"));
+                                FOR_INC CT_Size "rc" (ZI 0) (CAST CT_Size (V "n_rows"))
+                                  [ SET (IDX (V "drow_c") (V "rc")) (CALL "p16_mul" [V "sr_c"; IDX (V "drow_c") (V "rc")]) ] ] ];
+                        RETV ] ];
                 EX (CALL "free" [V "x_i8_cu"]);
                 EX (CALL "free" [V "x_sc_cu"]) ] ] [];
         CDECL cp_i32 "mant" (CALL "p16_mant_table" []);
@@ -1504,6 +1511,58 @@ Definition ptlf_graph_radix_ast : list cdecl :=
         CDECL CT_Int "hd" (ARR (V "ly") "head_dim");
         CDECL CT_I64 "q_dim" (IDX (ARR (V "q_rope") "ne") (ZI 0));
         CDECL CT_I64 "n_tokens" (IDX (ARR (V "q_rope") "ne") (ZI 1));
+        CS_IfDef "defined(PTLF_HAVE_CUDA)"
+          [ IF1 (LAND (GT (V "n_tokens") (ZI 0)) (LAND (LE (V "hd") (ZI 256)) (CALL "ptlf_cuda_enabled" [])))
+              [ IF1 (GT (V "ith") (ZI 0)) [RETV];
+                CDECL CT_Int "nhkv_c" (ARR (V "ly") "n_head_kv");
+                CDECL CT_Size "nkv_c" (ARR (ADR (IDX (ARR (V "ly") "kv_heads") (ZI 0))) "seq_len");
+                IF1 (GT (V "nkv_c") (ZI 0))
+                  [ CDECL CT_Size "kv_dim_c" (MUL (CAST CT_Size (V "nhkv_c")) (CAST CT_Size (V "hd")));
+                    CDECL CT_Size "q_tot_c" (MUL (CAST CT_Size (V "n_tokens")) (CAST CT_Size (V "q_dim")));
+                    DECL p_u16 "q_cu" (CAST p_u16 (CALL "malloc" [MUL (V "q_tot_c") (SZ CT_U16)]));
+                    DECL p_u16 "k_cu" (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nkv_c") (V "kv_dim_c")) (SZ CT_U16)]));
+                    DECL p_u16 "v_cu" (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nkv_c") (V "kv_dim_c")) (SZ CT_U16)]));
+                    DECL (P CT_U32) "cs_cu" (CAST (P CT_U32) (CALL "malloc" [MUL (CAST CT_Size (V "n_tokens")) (SZ CT_U32)]));
+                    DECL (P CT_U32) "cl_cu" (CAST (P CT_U32) (CALL "malloc" [MUL (CAST CT_Size (V "n_tokens")) (SZ CT_U32)]));
+                    IF1 (LAND (V "q_cu") (LAND (V "k_cu") (LAND (V "v_cu") (LAND (V "cs_cu") (V "cl_cu")))))
+                      [ CDECL CT_Size "nb_hd" (DIV (ADD (CAST CT_Size (V "hd")) (ZI 31)) (ZI 32));
+                        FOR_INC CT_I64 "tc_q" (ZI 0) (V "n_tokens")
+                          [ FOR_INC CT_Int "hq_i" (ZI 0) (V "n_head")
+                              [ CDECL cp_u16 "qs_p" (ADD (ADD (CAST cp_u16 (ARR (V "q_rope") "data")) (MUL (CAST CT_Size (V "tc_q")) (CAST CT_Size (V "q_dim")))) (MUL (CAST CT_Size (V "hq_i")) (CAST CT_Size (V "hd"))));
+                                DECL p_u16 "qd_p" (ADD (ADD (V "q_cu") (MUL (CAST CT_Size (V "tc_q")) (CAST CT_Size (V "q_dim")))) (MUL (CAST CT_Size (V "hq_i")) (CAST CT_Size (V "hd"))));
+                                FOR_INC CT_Size "qb" (ZI 0) (V "nb_hd")
+                                  [ CDECL CT_Size "qoff" (MUL (V "qb") (ZI 32));
+                                    CDECL CT_Size "qlen" (TERN (LT (SUB (CAST CT_Size (V "hd")) (V "qoff")) (ZI 32)) (SUB (CAST CT_Size (V "hd")) (V "qoff")) (ZI 32));
+                                    EX (CALL "p16_pad_rot32" [ADD (V "qd_p") (V "qoff"); ADD (V "qs_p") (V "qoff"); V "qlen"]) ] ] ];
+                        FOR_INC CT_Int "kh_i" (ZI 0) (V "nhkv_c")
+                          [ CDECL (CP ty_rm7h) "kh_c" (ADR (IDX (ARR (V "ly") "kv_heads") (V "kh_i")));
+                            FOR_INC CT_Size "ci" (ZI 0) (V "nkv_c")
+                              [ CDECL (CP ty_m7v) "kv_k" (ADR (ARR (IDX (ARR (V "kh_c") "seq") (V "ci")) "k"));
+                                CDECL (CP ty_m7v) "kv_v" (ADR (ARR (IDX (ARR (V "kh_c") "seq") (V "ci")) "v"));
+                                DECL p_u16 "dk" (ADD (ADD (V "k_cu") (MUL (V "ci") (V "kv_dim_c"))) (MUL (CAST CT_Size (V "kh_i")) (CAST CT_Size (V "hd"))));
+                                DECL p_u16 "dv" (ADD (ADD (V "v_cu") (MUL (V "ci") (V "kv_dim_c"))) (MUL (CAST CT_Size (V "kh_i")) (CAST CT_Size (V "hd"))));
+                                FOR_INC CT_Int "di" (ZI 0) (V "hd")
+                                  [ CDECL CT_Size "bi_blk" (DIV (CAST CT_Size (V "di")) (ZI 32));
+                                    CDECL CT_Size "bi_in"  (MOD (CAST CT_Size (V "di")) (ZI 32));
+                                    SET (IDX (V "dk") (V "di")) (CALL "m32_dequant_elem" [ZI 7; FLD (IDX (ARR (V "kv_k") "blocks") (V "bi_blk")) "scale"; CALL "m32_unpack_u8" [IDX (FLD (IDX (ARR (V "kv_k") "blocks") (V "bi_blk")) "qs") (V "bi_in")]]);
+                                    SET (IDX (V "dv") (V "di")) (CALL "m32_dequant_elem" [ZI 7; FLD (IDX (ARR (V "kv_v") "blocks") (V "bi_blk")) "scale"; CALL "m32_unpack_u8" [IDX (FLD (IDX (ARR (V "kv_v") "blocks") (V "bi_blk")) "qs") (V "bi_in")]]) ] ] ];
+                        CDECL (CP ty_rm7h) "kh0_c" (ADR (IDX (ARR (V "ly") "kv_heads") (ZI 0)));
+                        FOR_INC CT_I64 "tc" (ZI 0) (V "n_tokens")
+                          [ CDECL CT_Size "cs0" (IDX (ARR (V "kh0_c") "batch_start") (V "tc"));
+                            CDECL CT_Size "ce0" (IDX (ARR (V "kh0_c") "batch_pos") (V "tc"));
+                            SET (IDX (V "cs_cu") (V "tc")) (CAST CT_U32 (V "cs0"));
+                            SET (IDX (V "cl_cu") (V "tc")) (CAST CT_U32 (TERN (GE (V "ce0") (V "cs0")) (ADD (SUB (V "ce0") (V "cs0")) (ZI 1)) (ZI 1))) ];
+                        CDECL CT_U16 "fa_scale" (CALL "p16_mul" [ARR (V "ly") "attn_scale"; CALL "had_trib_corr_c" [ZI 5]]);
+                        DECL CT_Int "fa_ok" (CALL "ptlf_cuda_flash_attn_run"
+                          [ CAST p_u16 (ARR (V "dst") "data"); V "q_cu";
+                            V "k_cu"; V "v_cu"; V "cs_cu"; V "cl_cu"; ARR (V "ly") "attn_sinks"; V "fa_scale";
+                            CAST CT_U32 (V "n_tokens"); CAST CT_U32 (V "nkv_c"); CAST CT_U32 (V "n_head"); CAST CT_U32 (V "nhkv_c"); CAST CT_U32 (V "hd") ]);
+                        EX (CALL "free" [V "q_cu"]);
+                        EX (CALL "free" [V "k_cu"]);
+                        EX (CALL "free" [V "v_cu"]);
+                        EX (CALL "free" [V "cs_cu"]);
+                        EX (CALL "free" [V "cl_cu"]);
+                        IF1 (V "fa_ok") [RETV] ] ] ] ] [];
         CDECL CT_I64 "total" (MUL (V "n_tokens") (V "n_head"));
         CDECL CT_I64 "j0" (DIV (MUL (V "total") (V "ith")) (V "nth"));
         CDECL CT_I64 "j1" (DIV (MUL (V "total") (ADD (V "ith") (ZI 1))) (V "nth"));
@@ -2287,6 +2346,40 @@ Definition ptlf_graph_native_ast : list cdecl :=
         CDECL CT_Int "hd" (ARR (V "ly") "head_dim");
         CDECL CT_I64 "q_dim" (IDX (ARR (V "q_rope") "ne") (ZI 0));
         CDECL CT_I64 "n_tokens" (IDX (ARR (V "q_rope") "ne") (ZI 1));
+        CS_IfDef "defined(PTLF_HAVE_CUDA)"
+          [ IF1 (LAND (GT (V "n_tokens") (ZI 0)) (LAND (LE (V "hd") (ZI 256)) (CALL "ptlf_cuda_enabled" [])))
+              [ IF1 (GT (V "ith") (ZI 0)) [RETV];
+                CDECL CT_Int "nhkv_c" (ARR (V "ly") "n_head_kv");
+                CDECL CT_Size "nkv_c" (ARR (ADR (IDX (ARR (V "ly") "kv_heads_p16") (ZI 0))) "seq_len");
+                IF1 (GT (V "nkv_c") (ZI 0))
+                  [ CDECL CT_Size "kv_dim_c" (MUL (CAST CT_Size (V "nhkv_c")) (CAST CT_Size (V "hd")));
+                    DECL p_u16 "k_cu" (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nkv_c") (V "kv_dim_c")) (SZ CT_U16)]));
+                    DECL p_u16 "v_cu" (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nkv_c") (V "kv_dim_c")) (SZ CT_U16)]));
+                    DECL (P CT_U32) "cs_cu" (CAST (P CT_U32) (CALL "malloc" [MUL (CAST CT_Size (V "n_tokens")) (SZ CT_U32)]));
+                    DECL (P CT_U32) "cl_cu" (CAST (P CT_U32) (CALL "malloc" [MUL (CAST CT_Size (V "n_tokens")) (SZ CT_U32)]));
+                    IF1 (LAND (V "k_cu") (LAND (V "v_cu") (LAND (V "cs_cu") (V "cl_cu"))))
+                      [ FOR_INC CT_Int "kh_i" (ZI 0) (V "nhkv_c")
+                          [ CDECL (CP ty_rp16h) "kh_c" (ADR (IDX (ARR (V "ly") "kv_heads_p16") (V "kh_i")));
+                            FOR_INC CT_Size "ci" (ZI 0) (V "nkv_c")
+                              [ DECL p_u16 "dk" (ADD (ADD (V "k_cu") (MUL (V "ci") (V "kv_dim_c"))) (MUL (CAST CT_Size (V "kh_i")) (CAST CT_Size (V "hd"))));
+                                DECL p_u16 "dv" (ADD (ADD (V "v_cu") (MUL (V "ci") (V "kv_dim_c"))) (MUL (CAST CT_Size (V "kh_i")) (CAST CT_Size (V "hd"))));
+                                EX (CALL "memcpy" [V "dk"; ARR (IDX (ARR (V "kh_c") "seq") (V "ci")) "k"; MUL (CAST CT_Size (V "hd")) (SZ CT_U16)]);
+                                EX (CALL "memcpy" [V "dv"; ARR (IDX (ARR (V "kh_c") "seq") (V "ci")) "v"; MUL (CAST CT_Size (V "hd")) (SZ CT_U16)]) ] ];
+                        CDECL (CP ty_rp16h) "kh0_c" (ADR (IDX (ARR (V "ly") "kv_heads_p16") (ZI 0)));
+                        FOR_INC CT_I64 "tc" (ZI 0) (V "n_tokens")
+                          [ CDECL CT_Size "cs0" (IDX (ARR (V "kh0_c") "batch_start") (V "tc"));
+                            CDECL CT_Size "ce0" (IDX (ARR (V "kh0_c") "batch_pos") (V "tc"));
+                            SET (IDX (V "cs_cu") (V "tc")) (CAST CT_U32 (V "cs0"));
+                            SET (IDX (V "cl_cu") (V "tc")) (CAST CT_U32 (TERN (GE (V "ce0") (V "cs0")) (ADD (SUB (V "ce0") (V "cs0")) (ZI 1)) (ZI 1))) ];
+                        DECL CT_Int "fa_ok" (CALL "ptlf_cuda_flash_attn_run"
+                          [ CAST p_u16 (ARR (V "dst") "data"); CAST cp_u16 (ARR (V "q_rope") "data");
+                            V "k_cu"; V "v_cu"; V "cs_cu"; V "cl_cu"; ARR (V "ly") "attn_sinks"; ARR (V "ly") "attn_scale";
+                            CAST CT_U32 (V "n_tokens"); CAST CT_U32 (V "nkv_c"); CAST CT_U32 (V "n_head"); CAST CT_U32 (V "nhkv_c"); CAST CT_U32 (V "hd") ]);
+                        EX (CALL "free" [V "k_cu"]);
+                        EX (CALL "free" [V "v_cu"]);
+                        EX (CALL "free" [V "cs_cu"]);
+                        EX (CALL "free" [V "cl_cu"]);
+                        IF1 (V "fa_ok") [RETV] ] ] ] ] [];
         CDECL CT_I64 "total" (MUL (V "n_tokens") (V "n_head"));
         CDECL CT_I64 "j0" (DIV (MUL (V "total") (V "ith")) (V "nth"));
         CDECL CT_I64 "j1" (DIV (MUL (V "total") (ADD (V "ith") (ZI 1))) (V "nth"));

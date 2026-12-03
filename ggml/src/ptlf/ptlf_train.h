@@ -296,6 +296,27 @@ static inline int ptlf_train_amx_gemm(uint16_t * dst, const uint16_t * A, const 
 #endif
 // GEMM backward w.r.t. X: dX[t, c] = sum_r dY[t, r] * W[r, c] (AMX or sequential W[r] access)
 static inline void ptlf_p16_gemm_bwd_x(uint16_t * dX, const uint16_t * dY, const uint16_t * W, size_t n_tokens, size_t n_rows, size_t n_cols) {
+#if defined(PTLF_HAVE_CUDA)
+    if (((n_tokens > 0) && ((n_rows > 0) && ((n_cols > 0) && ptlf_cuda_enabled())))) {
+        uint16_t * W_T = ((uint16_t *)(malloc(((n_cols * n_rows) * sizeof(uint16_t)))));
+        if (W_T) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+            for (size_t c = 0; (c < n_cols); (++c)) {
+                uint16_t * wt_row = (W_T + (c * n_rows));
+                for (size_t r = 0; (r < n_rows); (++r)) {
+                    wt_row[r] = W[((r * n_cols) + c)];
+                }
+            }
+            int ok = ptlf_train_amx_gemm(dX, dY, W_T, n_tokens, n_cols, n_rows);
+            free(W_T);
+            if (ok) {
+                return;
+            }
+        }
+    }
+#endif
 #if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__) && defined(__AVX512F__) && defined(__AVX512DQ__)
     if (((n_tokens > 0) && ((n_rows > 0) && ((n_cols > 0) && ptlf_amx_enable_once())))) {
         uint16_t * W_T = ((uint16_t *)(malloc(((n_cols * n_rows) * sizeof(uint16_t)))));
@@ -344,6 +365,41 @@ static inline void ptlf_p16_gemm_bwd_x(uint16_t * dX, const uint16_t * dY, const
 }
 // GEMM backward w.r.t. W: dW[r, c] = sum_t dY[t, r] * X[t, c] (AMX or writes into scratch dW)
 static inline void ptlf_p16_gemm_bwd_w(uint16_t * dW, const uint16_t * dY, const uint16_t * X, size_t n_tokens, size_t n_rows, size_t n_cols) {
+#if defined(PTLF_HAVE_CUDA)
+    if (((n_tokens > 0) && ((n_rows > 0) && ((n_cols > 0) && ptlf_cuda_enabled())))) {
+        uint16_t * dY_T = ((uint16_t *)(malloc(((n_rows * n_tokens) * sizeof(uint16_t)))));
+        uint16_t * X_T = ((uint16_t *)(malloc(((n_cols * n_tokens) * sizeof(uint16_t)))));
+        if ((dY_T && X_T)) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+            for (size_t r = 0; (r < n_rows); (++r)) {
+                uint16_t * dy_tr = (dY_T + (r * n_tokens));
+                for (size_t t = 0; (t < n_tokens); (++t)) {
+                    dy_tr[t] = dY[((t * n_rows) + r)];
+                }
+            }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+            for (size_t c = 0; (c < n_cols); (++c)) {
+                uint16_t * x_tc = (X_T + (c * n_tokens));
+                for (size_t t = 0; (t < n_tokens); (++t)) {
+                    x_tc[t] = X[((t * n_cols) + c)];
+                }
+            }
+            int ok = ptlf_train_amx_gemm(dW, dY_T, X_T, n_rows, n_cols, n_tokens);
+            free(dY_T);
+            free(X_T);
+            if (ok) {
+                return;
+            }
+        } else {
+            free(dY_T);
+            free(X_T);
+        }
+    }
+#endif
 #if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__) && defined(__AVX512F__) && defined(__AVX512DQ__)
     if (((n_tokens > 0) && ((n_rows > 0) && ((n_cols > 0) && ptlf_amx_enable_once())))) {
         uint16_t * dY_T = ((uint16_t *)(malloc(((n_rows * n_tokens) * sizeof(uint16_t)))));
@@ -1073,6 +1129,11 @@ static inline void ptlf_p16_sgd_step_m7(uint16_t * w, ptlf_m32_block_t * m_m7, c
 }
 // Pure-PTLF16 AdamW step with m7-compressed moment states (ptlf_m32_block_t)
 static inline void ptlf_p16_adamw_step_m7(uint16_t * w, ptlf_m32_block_t * m_m7, ptlf_m32_block_t * v_m7, const uint16_t * g, uint16_t lr, uint16_t b1, uint16_t b2, uint16_t inv_1mb1t, uint16_t inv_1mb2t, uint16_t eps, uint16_t wd, size_t n, size_t n_blocks) {
+#if defined(PTLF_HAVE_CUDA)
+    if (((n >= 4096) && ptlf_cuda_adamw_m7_run(w, g, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd, n, n_blocks))) {
+        return;
+    }
+#endif
     const uint16_t omb1 = p16_sub(PTLF_ONE16, b1);
     const uint16_t omb2 = p16_sub(PTLF_ONE16, b2);
 #if defined(_OPENMP)

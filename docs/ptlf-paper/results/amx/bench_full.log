@@ -1,0 +1,334 @@
+============================================================
+[14:45:11] START MODEL: Qwen/Qwen3-8B (baseline=f16)
+============================================================
+--- Downloading Qwen/Qwen3-8B ---
+--- Converting Qwen/Qwen3-8B to f16 GGUF ---
+--- Converting Qwen/Qwen3-8B f16 -> PTLF16 ---
+--- f16 baseline PPL + logits (Qwen/Qwen3-8B) ---
+BASE rc=0
+0.11.085.145 I perplexity: 2.63 seconds per pass - ETA 0.00 minutes
+0.11.096.441 I Final estimate: PPL = 5.0010 +/- 1.74279
+--- PTLF16 (p16, AVX-512 vpmaddwd) PPL + KLD (Qwen/Qwen3-8B) ---
+P16 rc=0
+0.18.272.369 I kl_divergence: 16.19 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       6.0212 ±    1.8434       0.18565 ±    0.06737       0.21171 ±    0.01715    21.048 ±  1.712 %    88.889 ±  3.991 %
+
+
+--- PTLF m7 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (Qwen/Qwen3-8B) ---
+M7 rc=0
+1.39.020.081 I kl_divergence: 9.01 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       6.0001 ±    1.8465       0.18213 ±    0.06469       0.20186 ±    0.01512    20.502 ±  1.644 %    92.063 ±  3.433 %
+
+
+--- PTLF m5 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (Qwen/Qwen3-8B) ---
+M5 rc=0
+1.38.879.326 I kl_divergence: 9.00 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       5.5580 ±    1.6693       0.10560 ±    0.07092       0.18239 ±    0.01401    18.637 ±  1.534 %    93.651 ±  3.097 %
+
+
+--- PTLF m3 (AMX-INT8 + AVX-512 epilogue, -t 16) PPL + KLD (Qwen/Qwen3-8B) ---
+M3 rc=0
+2.37.300.268 I kl_divergence: 61.24 seconds per pass - ETA 0.05 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       8.7855 ±    2.9343       0.56346 ±    0.10156       0.57614 ±    0.08385    28.800 ±  2.189 %    80.952 ±  4.987 %
+
+
+--- ptlf-train 3 steps (Qwen/Qwen3-8B) ---
+TRAIN rc=0
+create_tensor: loading tensor blk.35.ffn_gate.input_scale
+create_tensor: loading tensor blk.35.ffn_down.input_scale
+create_tensor: loading tensor blk.35.ffn_up.input_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 398 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 15622.59 MiB
+.......................................................................................
+ptlf-train: model=./models/Qwen_Qwen3-8B/model-PTLF16.gguf layers=36 embd=4096 vocab=151936 tokens=299078 seq=4 steps=3 opt=adamw repeat=1 lr=0.0001 threads=16 inplace=0
+step 1/3 | loss = 662.5284 (ptlf16=19113)
+step 2/3 | loss = 114.3588 (ptlf16=18375)
+step 3/3 | loss = 11.6368 (ptlf16=17415)
+[14:59:58] DONE MODEL: Qwen/Qwen3-8B
+============================================================
+[14:59:58] START MODEL: meta-llama/Llama-3.1-8B-Instruct (baseline=f16)
+============================================================
+--- Downloading meta-llama/Llama-3.1-8B-Instruct ---
+--- Converting meta-llama/Llama-3.1-8B-Instruct to f16 GGUF ---
+--- Converting meta-llama/Llama-3.1-8B-Instruct f16 -> PTLF16 ---
+--- f16 baseline PPL + logits (meta-llama/Llama-3.1-8B-Instruct) ---
+BASE rc=0
+0.10.856.058 I perplexity: 2.68 seconds per pass - ETA 0.00 minutes
+0.10.866.711 I Final estimate: PPL = 5.7266 +/- 1.59210
+--- PTLF16 (p16, AVX-512 vpmaddwd) PPL + KLD (meta-llama/Llama-3.1-8B-Instruct) ---
+P16 rc=0
+0.18.470.536 I kl_divergence: 16.36 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       6.9258 ±    1.7657       0.19014 ±    0.04401       0.14231 ±    0.00838    15.830 ±  1.286 %    92.063 ±  3.433 %
+
+
+--- PTLF m7 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (meta-llama/Llama-3.1-8B-Instruct) ---
+M7 rc=0
+1.37.496.790 I kl_divergence: 8.63 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       6.8556 ±    1.7523       0.17995 ±    0.04408       0.13770 ±    0.00836    15.186 ±  1.197 %    93.651 ±  3.097 %
+
+
+--- PTLF m5 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (meta-llama/Llama-3.1-8B-Instruct) ---
+M5 rc=0
+1.41.779.960 I kl_divergence: 13.08 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       7.0132 ±    1.7712       0.20267 ±    0.05256       0.16987 ±    0.01296    16.671 ±  1.319 %    88.889 ±  3.991 %
+
+
+--- PTLF m3 (AMX-INT8 + AVX-512 epilogue, -t 16) PPL + KLD (meta-llama/Llama-3.1-8B-Instruct) ---
+M3 rc=0
+2.37.533.514 I kl_divergence: 62.58 seconds per pass - ETA 0.05 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      12.9473 ±    3.5965       0.81577 ±    0.13754       0.82310 ±    0.10186    34.613 ±  3.737 %    71.429 ±  5.737 %
+
+
+--- ptlf-train 3 steps (meta-llama/Llama-3.1-8B-Instruct) ---
+TRAIN rc=0
+create_tensor: loading tensor blk.31.ffn_gate.input_scale
+create_tensor: loading tensor blk.31.ffn_down.input_scale
+create_tensor: loading tensor blk.31.ffn_up.input_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 322 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 15316.51 MiB
+.........................................................................................
+ptlf-train: model=./models/meta-llama_Llama-3.1-8B-Instruct/model-PTLF16.gguf layers=32 embd=4096 vocab=128256 tokens=289077 seq=4 steps=3 opt=adamw repeat=1 lr=0.0001 threads=16 inplace=0
+step 1/3 | loss = 758.8054 (ptlf16=19170)
+step 2/3 | loss = 8.2206 (ptlf16=17269)
+step 3/3 | loss = 20.7019 (ptlf16=17657)
+[15:14:46] DONE MODEL: meta-llama/Llama-3.1-8B-Instruct
+============================================================
+[15:14:46] START MODEL: Qwen/Qwen3-14B (baseline=f16)
+============================================================
+--- Downloading Qwen/Qwen3-14B ---
+--- Converting Qwen/Qwen3-14B to f16 GGUF ---
+--- Converting Qwen/Qwen3-14B f16 -> PTLF16 ---
+--- f16 baseline PPL + logits (Qwen/Qwen3-14B) ---
+BASE rc=0
+0.19.861.191 I perplexity: 5.22 seconds per pass - ETA 0.00 minutes
+0.19.880.245 I Final estimate: PPL = 4.8569 +/- 1.63921
+--- PTLF16 (p16, AVX-512 vpmaddwd) PPL + KLD (Qwen/Qwen3-14B) ---
+P16 rc=0
+0.33.188.692 I kl_divergence: 29.80 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.9641 ±    1.4528       0.02182 ±    0.06987       0.12743 ±    0.01179    14.707 ±  1.566 %    95.238 ±  2.705 %
+
+
+--- PTLF m7 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (Qwen/Qwen3-14B) ---
+M7 rc=0
+3.34.305.578 I kl_divergence: 15.38 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       5.0084 ±    1.4906       0.03070 ±    0.06381       0.12200 ±    0.01144    14.505 ±  1.580 %    96.825 ±  2.227 %
+
+
+--- PTLF m5 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (Qwen/Qwen3-14B) ---
+M5 rc=0
+3.26.715.890 I kl_divergence: 15.47 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       4.9060 ±    1.4075       0.01004 ±    0.07923       0.13539 ±    0.01270    14.314 ±  1.372 %    95.238 ±  2.705 %
+
+
+--- PTLF m3 (AMX-INT8 + AVX-512 epilogue, -t 16) PPL + KLD (Qwen/Qwen3-14B) ---
+M3 rc=0
+3.28.548.971 I kl_divergence: 16.93 seconds per pass - ETA 0.02 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1       8.1287 ±    2.7244       0.51498 ±    0.16742       0.60430 ±    0.13996    29.497 ±  4.557 %    71.429 ±  5.737 %
+
+
+--- ptlf-train 3 steps (Qwen/Qwen3-14B) ---
+TRAIN rc=0
+create_tensor: loading tensor blk.39.ffn_gate.input_scale
+create_tensor: loading tensor blk.39.ffn_down.input_scale
+create_tensor: loading tensor blk.39.ffn_up.input_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 442 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 28168.31 MiB
+............................................................................................
+ptlf-train: model=./models/Qwen_Qwen3-14B/model-PTLF16.gguf layers=40 embd=5120 vocab=151936 tokens=299078 seq=4 steps=3 opt=adamw repeat=1 lr=0.0001 threads=16 inplace=0
+step 1/3 | loss = 883.6754 (ptlf16=19234)
+step 2/3 | loss = 5.3176 (ptlf16=17086)
+step 3/3 | loss = 46.8381 (ptlf16=18000)
+[15:41:38] DONE MODEL: Qwen/Qwen3-14B
+============================================================
+[15:41:38] START MODEL: openai/gpt-oss-20b (baseline=f16)
+============================================================
+--- Downloading openai/gpt-oss-20b ---
+--- Converting openai/gpt-oss-20b to f16 GGUF ---
+--- Converting openai/gpt-oss-20b f16 -> PTLF16 ---
+--- f16 baseline PPL + logits (openai/gpt-oss-20b) ---
+BASE rc=0
+0.09.557.868 I perplexity: 1.83 seconds per pass - ETA 0.00 minutes
+0.09.597.130 I Final estimate: PPL = 213.5469 +/- 83.64129
+--- PTLF16 (p16, AVX-512 vpmaddwd) PPL + KLD (openai/gpt-oss-20b) ---
+P16 rc=0
+1.14.430.472 I kl_divergence: 72.36 seconds per pass - ETA 0.07 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    1572.8456 ±  746.4678       1.99678 ±    0.34488       3.09541 ±    0.15659    16.220 ±  3.591 %     9.524 ±  3.728 %
+
+
+--- PTLF m7 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (openai/gpt-oss-20b) ---
+M7 rc=0
+4.10.482.060 I kl_divergence: 11.23 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    1822.9925 ±  850.3356       2.14438 ±    0.35370       3.16363 ±    0.15547    15.942 ±  3.686 %    11.111 ±  3.991 %
+
+
+--- PTLF m5 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (openai/gpt-oss-20b) ---
+M5 rc=0
+4.10.236.998 I kl_divergence: 11.21 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    1592.1091 ±  735.8703       2.00896 ±    0.32587       3.36953 ±    0.13887    16.645 ±  3.532 %     7.937 ±  3.433 %
+
+
+--- PTLF m3 (AMX-INT8 + AVX-512 epilogue, -t 16) PPL + KLD (openai/gpt-oss-20b) ---
+M3 rc=0
+4.09.009.132 I kl_divergence: 9.86 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    8685.2290 ± 3984.4229       3.70552 ±    0.35916       3.74206 ±    0.15476    14.588 ±  3.668 %     3.175 ±  2.227 %
+
+
+--- ptlf-train 3 steps (openai/gpt-oss-20b) ---
+./run_ptlf_bench_full.sh: line 23: 19681 Segmentation fault      (core dumped) "$PTLF_TRAIN" -m "$p16" -f "$DATA" --repeat --steps 3 --seq 4 --lr 1e-4 --opt adamw -t 16 > "$RES/${tag}_train.log" 2>&1
+TRAIN rc=139
+create_tensor: loading tensor blk.23.attn_q.input_scale
+create_tensor: loading tensor blk.23.attn_k.input_scale
+create_tensor: loading tensor blk.23.attn_v.input_scale
+create_tensor: loading tensor blk.23.attn_output.input_scale
+create_tensor: loading tensor blk.23.ffn_gate_exps.input_scale
+create_tensor: loading tensor blk.23.ffn_down_exps.input_scale
+create_tensor: loading tensor blk.23.ffn_up_exps.input_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 458 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 39891.73 MiB
+.............................................................................
+[16:07:04] DONE MODEL: openai/gpt-oss-20b
+============================================================
+[16:07:04] START MODEL: Qwen/Qwen3.8-27B (baseline=f16)
+============================================================
+--- Downloading Qwen/Qwen3.8-27B ---
+--- Converting Qwen/Qwen3.8-27B to f16 GGUF ---
+--- Converting Qwen/Qwen3.8-27B f16 -> PTLF16 ---
+--- f16 baseline PPL + logits (Qwen/Qwen3.8-27B) ---
+BASE rc=0
+2.10.029.059 I perplexity: 10.16 seconds per pass - ETA 0.00 minutes
+2.10.048.788 I Final estimate: PPL = 4.5416 +/- 1.24944
+--- PTLF16 (p16, AVX-512 vpmaddwd) PPL + KLD (Qwen/Qwen3.8-27B) ---
+P16 rc=0
+1.57.747.418 I kl_divergence: 55.79 seconds per pass - ETA 0.05 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      15.5390 ±    5.9110       1.23008 ±    0.24624       1.14562 ±    0.13916    35.245 ±  3.496 %    55.556 ±  6.311 %
+
+
+--- PTLF m7 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (Qwen/Qwen3.8-27B) ---
+M7 rc=0
+6.31.207.814 I kl_divergence: 33.28 seconds per pass - ETA 0.03 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      15.0719 ±    5.6161       1.19956 ±    0.24210       1.14339 ±    0.13585    35.619 ±  3.598 %    58.730 ±  6.252 %
+
+
+--- PTLF m5 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (Qwen/Qwen3.8-27B) ---
+M5 rc=0
+6.31.244.096 I kl_divergence: 33.23 seconds per pass - ETA 0.03 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      15.9454 ±    6.0455       1.25590 ±    0.24922       1.16891 ±    0.14418    36.419 ±  3.607 %    58.730 ±  6.252 %
+
+
+--- PTLF m3 (AMX-INT8 + AVX-512 epilogue, -t 16) PPL + KLD (Qwen/Qwen3.8-27B) ---
+M3 rc=0
+6.33.926.052 I kl_divergence: 35.49 seconds per pass - ETA 0.03 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1      24.8986 ±    9.6298       1.70154 ±    0.28551       1.68777 ±    0.19594    43.483 ±  4.141 %    49.206 ±  6.349 %
+
+
+--- ptlf-train 3 steps (Qwen/Qwen3.8-27B) ---
+./run_ptlf_bench_full.sh: line 23: 20832 Segmentation fault      (core dumped) "$PTLF_TRAIN" -m "$p16" -f "$DATA" --repeat --steps 3 --seq 4 --lr 1e-4 --opt adamw -t 16 > "$RES/${tag}_train.log" 2>&1
+TRAIN rc=139
+create_tensor: loading tensor blk.63.attn_v.input_scale
+create_tensor: loading tensor blk.63.attn_output.input_scale
+create_tensor: loading tensor blk.63.ffn_gate.input_scale
+create_tensor: loading tensor blk.63.ffn_down.input_scale
+create_tensor: loading tensor blk.63.ffn_up.input_scale
+create_tensor: loading tensor blk.64.attn_k.k_scale
+create_tensor: loading tensor blk.64.attn_v.v_scale
+done_getting_tensors: tensor 'token_embd.weight' (ptlf16) (and 754 others) cannot be used with preferred buffer type AMX, using CPU instead
+load_tensors:   CPU_Mapped model buffer size = 51300.05 MiB
+.............................................................................................
+[16:47:22] DONE MODEL: Qwen/Qwen3.8-27B
+============================================================
+[16:47:22] START MODEL: google/gemma-4-26B-A4B-it (baseline=bf16)
+============================================================
+--- Downloading google/gemma-4-26B-A4B-it ---
+--- Converting google/gemma-4-26B-A4B-it to bf16 GGUF ---
+--- Converting google/gemma-4-26B-A4B-it bf16 -> PTLF16 ---
+--- bf16 baseline PPL + logits (google/gemma-4-26B-A4B-it) ---
+BASE rc=0
+0.04.220.425 I perplexity: 2.36 seconds per pass - ETA 0.00 minutes
+0.04.267.655 I Final estimate: PPL = 91701.2301 +/- 80815.54230
+--- PTLF16 (p16, AVX-512 vpmaddwd) PPL + KLD (google/gemma-4-26B-A4B-it) ---
+P16 rc=0
+0.06.811.791 I kl_divergence: 5.12 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    97826712351154880.0000 ± 334721809774407104.0000      28.66296 ±    3.44636      35.96188 ±    2.73178    32.499 ±  5.827 %     0.000 ±  0.000 %
+
+
+--- PTLF m7 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (google/gemma-4-26B-A4B-it) ---
+M7 rc=0
+0.34.408.483 I kl_divergence: 4.25 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    2522533002848141312.0000 ± 9090042546253829120.0000      31.91278 ±    3.70974      38.43740 ±    2.75972    32.499 ±  5.827 %     0.000 ±  0.000 %
+
+
+--- PTLF m5 (AMX-INT8 + AVX-512 epilogue, -t 8) PPL + KLD (google/gemma-4-26B-A4B-it) ---
+M5 rc=0
+0.34.424.700 I kl_divergence: 4.32 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    470228497477896512.0000 ± 1692417572456426752.0000      30.23298 ±    3.58078      33.49030 ±    2.60284    32.499 ±  5.827 %     0.000 ±  0.000 %
+
+
+--- PTLF m3 (AMX-INT8 + AVX-512 epilogue, -t 16) PPL + KLD (google/gemma-4-26B-A4B-it) ---
+M3 rc=0
+0.34.127.582 I kl_divergence: 4.13 seconds per pass - ETA 0.00 minutes
+
+chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p
+   1    2372875869747459584.0000 ± 8518317022853505024.0000      31.85162 ±    3.68146      41.52024 ±    2.83778    32.499 ±  5.827 %     0.000 ±  0.000 %
+
+
+--- ptlf-train 3 steps (google/gemma-4-26B-A4B-it) ---
+./run_ptlf_bench_full.sh: line 23: 21340 Segmentation fault      (core dumped) "$PTLF_TRAIN" -m "$p16" -f "$DATA" --repeat --steps 3 --seq 4 --lr 1e-4 --opt adamw -t 16 > "$RES/${tag}_train.log" 2>&1
+TRAIN rc=139
+load_tensors:   CPU_Mapped model buffer size =  1068.76 MiB
+load_tensors:   CPU_Mapped model buffer size =  1545.51 MiB
+load_tensors:   CPU_Mapped model buffer size =  1552.76 MiB
+load_tensors:   CPU_Mapped model buffer size =  1552.76 MiB
+load_tensors:   CPU_Mapped model buffer size =  1545.51 MiB
+load_tensors:   CPU_Mapped model buffer size =  1552.76 MiB
+load_tensors:   CPU_Mapped model buffer size =  1552.76 MiB
+load_tensors:   CPU_Mapped model buffer size =  1552.76 MiB
+load_tensors:   CPU_Mapped model buffer size =  1726.54 MiB
+.....................................................................
+[17:03:20] DONE MODEL: google/gemma-4-26B-A4B-it
+ALL MODELS FINISHED
