@@ -49,7 +49,7 @@
 
 \begin{abstract}
 A typical LLM lifecycle keeps \texttt{FP32} training weights, a 16-bit export, and one quantized file per deployment width.
-We propose a workflow built around one file, \texttt{model-PTLF16.gguf}: convert an existing GGUF to \texttt{PTLF16}, a 16-bit Tribonacci logarithmic format; train all parameters in \texttt{PTLF16} with integer arithmetic; and serve the same file at 16, 8, 6, or 4 bits per weight, chosen at load time.
+We propose a workflow built around one file, \texttt{model-PTLF16.gguf}: convert an existing GGUF to \texttt{PTLF16}, a 16-bit Tribonacci logarithmic format; train all parameters in \texttt{PTLF16} with integer arithmetic; and serve the same file at 16 bits or at any width from 8 down to 3 bits per weight, chosen at load time.
 The implementation is integrated into \texttt{llama.cpp}, and its arithmetic headers are emitted from 35 Rocq modules.
 
 On an NVIDIA Tesla T4 (\$0.526/hr), training to a held-out loss target of $-0.1$ nats reached the target in 3 of 3 seeds on \texttt{Qwen3-0.6B} (mean cost \$0.0203) and \texttt{Qwen3-1.7B} (\$0.0346), and in 0 of 3 seeds on \texttt{SmolLM2-1.7B} within 12 steps.
@@ -74,7 +74,7 @@ This paper describes a workflow in which one file and one number system cover al
 \begin{enumerate}
   \item \textbf{Convert.} Encode an existing \texttt{F16}/\texttt{BF16} GGUF into \texttt{PTLF16} (Section~\ref{sec:convert}).
   \item \textbf{Train.} Run full-parameter training on the \texttt{PTLF16} file with integer arithmetic and export a \texttt{PTLF16} checkpoint (Section~\ref{sec:train}).
-  \item \textbf{Serve.} Load the checkpoint at \texttt{p16}, \texttt{m7}, \texttt{m5}, or \texttt{m3}; lower widths are packed from the \texttt{PTLF16} weights at load time (Section~\ref{sec:serve}).
+  \item \textbf{Serve.} Load the checkpoint at \texttt{p16} or at any of \texttt{m7} to \texttt{m2}; lower widths are packed from the \texttt{PTLF16} weights at load time (Section~\ref{sec:serve}).
 \end{enumerate}
 
 Two properties of a logarithmic number system (LNS) make this arrangement possible.
@@ -245,7 +245,9 @@ In \texttt{SmolLM2-1.7B} seed 137 the held-out loss at step 6 ($2.8780$) was abo
 
 \subsection{Width Selection}
 The serving width is chosen when the model is loaded, with \texttt{PTLF\_BPW}:
-unset or \texttt{0} runs native \texttt{p16} (16 bits per weight); \texttt{7}, \texttt{5}, and \texttt{3} pack the 2D projection weights into \texttt{m7} (8-bit), \texttt{m5} (6-bit), or \texttt{m3} (4-bit) elements.
+unset or \texttt{0} runs native \texttt{p16} (16 bits per weight); a positive value $B$ is clamped to $[2, 7]$ (\texttt{ptlf\_select\_bpw}) and packs the standard 2D linear weights into \texttt{m}$B$ elements of $B$ magnitude bits plus a sign, so \texttt{m7} is 8-bit, \texttt{m5} 6-bit, \texttt{m3} 4-bit, and \texttt{m2} 3-bit.
+Embedding, output, mixture-of-experts, AltUp, LoRA, 1D, and 3D tensors are packed at \texttt{m7} for every positive $B$.
+This paper reports measurements at \texttt{p16}, \texttt{m7}, \texttt{m5}, and \texttt{m3} only.
 Packing reads the \texttt{PTLF16} tensors and needs no calibration data and no separate quantized file.
 Activations, norms, attention scores, and the residual stream stay in \texttt{PTLF16} at every width.
 
@@ -259,10 +261,10 @@ The mask has 16 set bits, so its Walsh-Hadamard coefficient at index 0 is zero.
 Its spectrum has 16 coefficients equal to 0 and 16 with magnitude 8 (\texttt{ptlf\_hadamard.v}).
 A rotation without the sign diagonal sends the block mean to a single coordinate~\cite{ashkboos2024quarot}; with this mask the DC coefficient of the sign pattern is zero.
 
-A rotated block is stored as 32 signed integers with 7, 5, or 3 magnitude bits and one 16-bit \texttt{PTLF16} scale.
+A rotated block is stored as 32 signed integers with 2 to 7 magnitude bits and one 16-bit \texttt{PTLF16} scale.
 Two further mechanisms apply:
 \begin{itemize}
-  \item Residual correction: a cross-block fast Walsh-Hadamard transform is applied to the quantization residual and the top $K$ modes by energy are kept at \texttt{m7} precision ($K = 1$ for \texttt{m7} and \texttt{m5}, $K = 4$ for \texttt{m3}).
+  \item Residual correction: a cross-block fast Walsh-Hadamard transform is applied to the quantization residual and the top $K$ modes by energy are kept at \texttt{m7} precision ($K = 4$ for \texttt{m3} and \texttt{m2}). No residual modes are stored for \texttt{m4} to \texttt{m7} (\texttt{ptlf\_loader.h}).
   \item \texttt{m3} storage: values are stored as \texttt{int8\_t} in AMX panel layout and passed to \texttt{\_tile\_dpbusd} without unpacking. On \texttt{Qwen3-14B} the \texttt{m3} time per pass was 131.98 s before this change and 16.93 s after it (runs A and B in Table~\ref{tab:results}).
 \end{itemize}
 
@@ -436,7 +438,7 @@ They do not cover the learned weights, the accuracy of a converted or trained mo
 \label{sec:conclusion}
 
 The workflow keeps one \texttt{PTLF16} GGUF per model.
-The file is produced by a deterministic conversion, updated in place by an integer trainer, and loaded at 16, 8, 6, or 4 bits per weight without a separate quantization pass.
+The file is produced by a deterministic conversion, updated in place by an integer trainer, and loaded at 16 bits or at any width from 8 down to 3 bits per weight without a separate quantization pass.
 The T4 experiment ran all three steps on three models: the $-0.1$ nat held-out target was reached at a mean of \$0.0203 per run on \texttt{Qwen3-0.6B} and \$0.0346 on \texttt{Qwen3-1.7B}, and was not reached within 12 steps (\$0.0888 per run) on \texttt{SmolLM2-1.7B}.
 The 8B CPU experiment trained all parameters on a 128 GB host at 110.8 s per step.
 Compared with a computed standard mixed-precision process, the smallest instance that holds the training state costs \$0.526/hr against \$1.861/hr at 1.7B parameters and \$1.058/hr against \$2.117/hr at 8B, and the measured cost per training token is 59 to 2,400 times the computed standard lower bound.
@@ -456,7 +458,7 @@ Step & Tool & Input & Output \\
 \midrule
 1. Convert & \texttt{scripts/f16\_to\_ptlf16.py} (one pass, no calibration data) & \texttt{model-F16.gguf} or \texttt{model-BF16.gguf} & \texttt{model-PTLF16.gguf} \\
 2. Train   & \texttt{ptlf-train} (AMX-INT8 CPU or CUDA INT8) & \texttt{model-PTLF16.gguf}, token stream & trained \texttt{model-PTLF16.gguf} \\
-3. Serve   & any \texttt{llama.cpp} tool, \texttt{PTLF\_BPW} $\in \{0, 7, 5, 3\}$ & \texttt{model-PTLF16.gguf} & logits at \texttt{p16} / \texttt{m7} / \texttt{m5} / \texttt{m3} \\
+3. Serve   & any \texttt{llama.cpp} tool, \texttt{PTLF\_BPW} $\in \{0, 2, \ldots, 7\}$ & \texttt{model-PTLF16.gguf} & logits at \texttt{p16} or \texttt{m7} to \texttt{m2} \\
 \bottomrule
 \end{tabular}}
 \end{table}
