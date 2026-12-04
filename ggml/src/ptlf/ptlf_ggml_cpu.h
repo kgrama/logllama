@@ -6,7 +6,7 @@
 
 #include "../ggml-cpu/common.h"
 
-#include "ptlf.h"
+#include "ptlf_lemmas.h"
 #include "ptlf_simd.h"
 
 typedef void (*ptlf_unary_fn)(uint16_t * dst, const uint16_t * src, size_t n);

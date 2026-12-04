@@ -16,6 +16,7 @@ open Asttypes
 type ctype =
   | TInt
   | TBool
+  | TIntList
   | TPair of ctype * ctype
   | TRecord of string
 
@@ -33,6 +34,7 @@ let rec ctype_of_core_type (records : (string, record_def) Hashtbl.t) (ct : core
   match ct.ptyp_desc with
   | Ptyp_constr ({ txt = Longident.Lident "int"; _ }, []) -> TInt
   | Ptyp_constr ({ txt = Longident.Lident "bool"; _ }, []) -> TBool
+  | Ptyp_constr ({ txt = Longident.Lident "list"; _ }, [ { ptyp_desc = Ptyp_constr ({ txt = Longident.Lident "int"; _ }, []); _ } ]) -> TIntList
   | Ptyp_constr ({ txt = Longident.Lident name; _ }, []) when Hashtbl.mem records name ->
     TRecord name
   | Ptyp_tuple [(None, a); (None, b)] ->
@@ -72,6 +74,7 @@ let c_record_name (s : string) : string =
 let rec ctype_name = function
   | TInt -> "int32_t"
   | TBool -> "int"
+  | TIntList -> "const int32_t *"
   | TRecord name -> c_record_name name
   | TPair (TInt, TInt) -> "ptlf_ext_pair2_t"
   | TPair (TPair (TInt, TInt), TInt) -> "ptlf_ext_pair3_t"
@@ -110,6 +113,15 @@ let rec try_fold_int (e : expression) : int option =
                     (Nolabel, { pexp_desc = Pexp_ident { txt = Longident.Lident vname; _ }; _ }) ]); _ }) ])
           when vname = p -> Some (1 + 2 * v)
         | _ -> None)
+     | _ -> None)
+  | _ -> None
+
+let rec try_fold_int_list (e : expression) : int list option =
+  match e.pexp_desc with
+  | Pexp_construct ({ txt = Longident.Lident "[]"; _ }, None) -> Some []
+  | Pexp_construct ({ txt = Longident.Lident "::"; _ }, Some { pexp_desc = Pexp_tuple [(None, hd); (None, tl)]; _ }) ->
+    (match try_fold_int hd, try_fold_int_list tl with
+     | Some v, Some rest -> Some (v :: rest)
      | _ -> None)
   | _ -> None
 
@@ -164,13 +176,14 @@ let is_z_to_nat_lambda (fn : expression) : bool =
   | _ -> false
 
 type env = {
-  sigs    : (string, val_sig) Hashtbl.t;
-  records : (string, record_def) Hashtbl.t;
-  fields  : (string, record_def * ctype) Hashtbl.t;
-  locals  : (string * ctype) list;
-  consts  : (string, unit) Hashtbl.t;
-  buf     : Buffer.t;
-  tmp_id  : int ref;
+  sigs      : (string, val_sig) Hashtbl.t;
+  records   : (string, record_def) Hashtbl.t;
+  fields    : (string, record_def * ctype) Hashtbl.t;
+  int_lists : (string, int) Hashtbl.t;
+  locals    : (string * ctype) list;
+  consts    : (string, unit) Hashtbl.t;
+  buf       : Buffer.t;
+  tmp_id    : int ref;
 }
 
 let fresh_tmp (env : env) : string =
@@ -400,6 +413,17 @@ and lower_call (env : env) (indent : int) (fname : string) (args : expression li
   | "||", [a; b] -> let (sa, sb) = eval2 a b in (Printf.sprintf "(%s || %s)" sa sb, TBool)
   | "&&", [a; b] -> let (sa, sb) = eval2 a b in (Printf.sprintf "(%s && %s)" sa sb, TBool)
 
+  (* Bounded constant-array lookup matching List.nth *)
+  | "nth", [idx_e; { pexp_desc = Pexp_ident { txt = tbl_lid; _ }; _ }; def_e] ->
+    let tname = lident_str tbl_lid in
+    (match Hashtbl.find_opt env.int_lists tname with
+     | Some len ->
+       let (si, _) = lower_expr env indent idx_e in
+       let (sd, _) = lower_expr env indent def_e in
+       (Printf.sprintf "ptlf_ext_nth(%s, ptlf_ext_tbl_%s, INT32_C(%d), %s)"
+          si (sanitize_ident tname) len sd, TInt)
+     | None -> failwith ("nth on unknown constant int list: " ^ tname))
+
   (* Call to another extracted PTLF function *)
   | _ ->
     (match Hashtbl.find_opt env.sigs fname with
@@ -582,19 +606,272 @@ static inline int ptlf_ext_testbit(int32_t a, int32_t n) {
   return (ptlf_ext_asr(a, n) & 1) != 0;
 }
 
+static inline int32_t ptlf_ext_nth(int32_t idx, const int32_t * tbl, int32_t len, int32_t def) {
+  return (idx >= 0 && idx < len) ? tbl[idx] : def;
+}
+
 "
 
+let ends_with ~suffix s =
+  let ls = String.length s and lp = String.length suffix in
+  ls >= lp && String.sub s (ls - lp) lp = suffix
+
+let starts_with ~prefix s =
+  let ls = String.length s and lp = String.length prefix in
+  ls >= lp && String.sub s 0 lp = prefix
+
+let is_v16_kernel name = starts_with ~prefix:"isa_" name && ends_with ~suffix:"_v16" name
+let is_v32_kernel name = starts_with ~prefix:"isa_" name && ends_with ~suffix:"_v32" name
+
+let emit_simd_preamble (oc : out_channel) =
+  output_string oc
+"/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+/* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. */
+/* =====================================================================
+ * ptlf_extracted_simd.h -- Portable SIMD ISA kernels extracted from Rocq.
+ *
+ * AUTO-GENERATED via: ptlf_simd_isa.v -> Rocq Extraction -> OCaml -> ocaml_to_c.ml.
+ * DO NOT EDIT BY HAND. Regenerate with: sh docs/ptlf-spec/emit_ocaml_c.sh
+ * ===================================================================== */
+#ifndef PTLF_EXTRACTED_SIMD_H
+#define PTLF_EXTRACTED_SIMD_H
+
+#include <stdint.h>
+#include \"ptlf_extracted.h\"
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#include <immintrin.h>
+#define PTLF_ISA_V16_LANES 32
+#define PTLF_ISA_V32_LANES 16
+typedef __m512i ptlf_isa_v16_t;
+typedef __m512i ptlf_isa_v32_t;
+
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu(const uint16_t * p) { return _mm512_loadu_si512((const void *)p); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu_u8(const uint8_t * p) { return _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)p)); }
+static inline void ptlf_isa_v16_storeu(uint16_t * p, ptlf_isa_v16_t v) { _mm512_storeu_si512((void *)p, v); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_set1(int32_t x) { return _mm512_set1_epi16((short)(uint16_t)x); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_and(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_and_si512(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_or(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_or_si512(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_xor(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_xor_si512(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_andnot(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_andnot_si512(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_adds_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_adds_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_subs_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_subs_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_min_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_min_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_max_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_max_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_add(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_add_epi16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_sub(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_sub_epi16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_mullo(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_mullo_epi16(a, b); }
+#define ptlf_isa_v16_slli(a, n) _mm512_slli_epi16((a), (n))
+#define ptlf_isa_v16_srli(a, n) _mm512_srli_epi16((a), (n))
+static inline ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_movm_epi16(_mm512_cmpeq_epi16_mask(a, b)); }
+
+static inline ptlf_isa_v32_t ptlf_isa_v32_loadu(const int32_t * p) { return _mm512_loadu_si512((const void *)p); }
+static inline void ptlf_isa_v32_storeu(int32_t * p, ptlf_isa_v32_t v) { _mm512_storeu_si512((void *)p, v); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_set1(int32_t x) { return _mm512_set1_epi32(x); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_add(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_add_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_sub(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_sub_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_mullo(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_mullo_epi32(a, b); }
+#define ptlf_isa_v32_srai(a, n) _mm512_srai_epi32((a), (n))
+#define ptlf_isa_v32_slli(a, n) _mm512_slli_epi32((a), (n))
+static inline ptlf_isa_v32_t ptlf_isa_v32_and(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_and_si512(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_or(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_or_si512(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_min(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_min_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_max(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_max_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_abs(ptlf_isa_v32_t a) { return _mm512_abs_epi32(a); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpeq(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_movm_epi32(_mm512_cmpeq_epi32_mask(a, b)); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpgt(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm512_movm_epi32(_mm512_cmpgt_epi32_mask(a, b)); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_select(ptlf_isa_v32_t m, ptlf_isa_v32_t a, ptlf_isa_v32_t b) {
+  __mmask16 nz = _mm512_cmpneq_epi32_mask(m, _mm512_setzero_si512());
+  return _mm512_mask_mov_epi32(b, nz, a);
+}
+
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#define PTLF_ISA_V16_LANES 16
+#define PTLF_ISA_V32_LANES 8
+typedef __m256i ptlf_isa_v16_t;
+typedef __m256i ptlf_isa_v32_t;
+
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu(const uint16_t * p) { return _mm256_loadu_si256((const __m256i *)p); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu_u8(const uint8_t * p) { return _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)p)); }
+static inline void ptlf_isa_v16_storeu(uint16_t * p, ptlf_isa_v16_t v) { _mm256_storeu_si256((__m256i *)p, v); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_set1(int32_t x) { return _mm256_set1_epi16((short)(uint16_t)x); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_and(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_and_si256(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_or(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_or_si256(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_xor(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_xor_si256(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_andnot(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_andnot_si256(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_adds_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_adds_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_subs_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_subs_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_min_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_min_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_max_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_max_epu16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_add(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_add_epi16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_sub(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_sub_epi16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_mullo(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_mullo_epi16(a, b); }
+#define ptlf_isa_v16_slli(a, n) _mm256_slli_epi16((a), (n))
+#define ptlf_isa_v16_srli(a, n) _mm256_srli_epi16((a), (n))
+static inline ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_cmpeq_epi16(a, b); }
+
+static inline ptlf_isa_v32_t ptlf_isa_v32_loadu(const int32_t * p) { return _mm256_loadu_si256((const __m256i *)p); }
+static inline void ptlf_isa_v32_storeu(int32_t * p, ptlf_isa_v32_t v) { _mm256_storeu_si256((__m256i *)p, v); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_set1(int32_t x) { return _mm256_set1_epi32(x); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_add(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_add_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_sub(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_sub_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_mullo(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_mullo_epi32(a, b); }
+#define ptlf_isa_v32_srai(a, n) _mm256_srai_epi32((a), (n))
+#define ptlf_isa_v32_slli(a, n) _mm256_slli_epi32((a), (n))
+static inline ptlf_isa_v32_t ptlf_isa_v32_and(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_and_si256(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_or(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_or_si256(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_min(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_min_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_max(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_max_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_abs(ptlf_isa_v32_t a) { return _mm256_abs_epi32(a); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpeq(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_cmpeq_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpgt(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return _mm256_cmpgt_epi32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_select(ptlf_isa_v32_t m, ptlf_isa_v32_t a, ptlf_isa_v32_t b) {
+  __m256i eq0 = _mm256_cmpeq_epi32(m, _mm256_setzero_si256());
+  return _mm256_or_si256(_mm256_and_si256(eq0, b), _mm256_andnot_si256(eq0, a));
+}
+
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#define PTLF_ISA_V16_LANES 8
+#define PTLF_ISA_V32_LANES 4
+typedef uint16x8_t ptlf_isa_v16_t;
+typedef int32x4_t  ptlf_isa_v32_t;
+
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu(const uint16_t * p) { return vld1q_u16(p); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu_u8(const uint8_t * p) { return vmovl_u8(vld1_u8(p)); }
+static inline void ptlf_isa_v16_storeu(uint16_t * p, ptlf_isa_v16_t v) { vst1q_u16(p, v); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_set1(int32_t x) { return vdupq_n_u16((uint16_t)x); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_and(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vandq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_or(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vorrq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_xor(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return veorq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_andnot(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vbicq_u16(b, a); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_adds_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vqaddq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_subs_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vqsubq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_min_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vminq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_max_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vmaxq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_add(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vaddq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_sub(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vsubq_u16(a, b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_mullo(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vmulq_u16(a, b); }
+#define ptlf_isa_v16_slli(a, n) vshlq_n_u16((a), (n))
+#define ptlf_isa_v16_srli(a, n) vshrq_n_u16((a), (n))
+static inline ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vceqq_u16(a, b); }
+
+static inline ptlf_isa_v32_t ptlf_isa_v32_loadu(const int32_t * p) { return vld1q_s32(p); }
+static inline void ptlf_isa_v32_storeu(int32_t * p, ptlf_isa_v32_t v) { vst1q_s32(p, v); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_set1(int32_t x) { return vdupq_n_s32(x); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_add(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vaddq_s32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_sub(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vsubq_s32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_mullo(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vmulq_s32(a, b); }
+#define ptlf_isa_v32_srai(a, n) vshrq_n_s32((a), (n))
+#define ptlf_isa_v32_slli(a, n) vshlq_n_s32((a), (n))
+static inline ptlf_isa_v32_t ptlf_isa_v32_and(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vandq_s32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_or(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vorrq_s32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_min(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vminq_s32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_max(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vmaxq_s32(a, b); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_abs(ptlf_isa_v32_t a) { return vabsq_s32(a); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpeq(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vreinterpretq_s32_u32(vceqq_s32(a, b)); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpgt(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return vreinterpretq_s32_u32(vcgtq_s32(a, b)); }
+static inline ptlf_isa_v32_t ptlf_isa_v32_select(ptlf_isa_v32_t m, ptlf_isa_v32_t a, ptlf_isa_v32_t b) {
+  uint32x4_t nz = vmvnq_u32(vceqq_s32(m, vdupq_n_s32(0)));
+  return vbslq_s32(nz, a, b);
+}
+
+#else
+#define PTLF_ISA_V16_LANES 1
+#define PTLF_ISA_V32_LANES 1
+typedef uint16_t ptlf_isa_v16_t;
+typedef int32_t  ptlf_isa_v32_t;
+
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu(const uint16_t * p) { return *p; }
+static inline ptlf_isa_v16_t ptlf_isa_v16_loadu_u8(const uint8_t * p) { return (uint16_t)(*p); }
+static inline void ptlf_isa_v16_storeu(uint16_t * p, ptlf_isa_v16_t v) { *p = v; }
+static inline ptlf_isa_v16_t ptlf_isa_v16_set1(int32_t x) { return (uint16_t)x; }
+static inline ptlf_isa_v16_t ptlf_isa_v16_and(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)(a & b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_or(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)(a | b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_xor(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)(a ^ b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_andnot(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)((uint16_t)(~a) & b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_adds_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { uint32_t s = (uint32_t)a + (uint32_t)b; return (uint16_t)(s > 65535u ? 65535u : s); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_subs_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return a > b ? (uint16_t)(a - b) : (uint16_t)0; }
+static inline ptlf_isa_v16_t ptlf_isa_v16_min_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return a < b ? a : b; }
+static inline ptlf_isa_v16_t ptlf_isa_v16_max_u16(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return a > b ? a : b; }
+static inline ptlf_isa_v16_t ptlf_isa_v16_add(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)(a + b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_sub(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)(a - b); }
+static inline ptlf_isa_v16_t ptlf_isa_v16_mullo(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return (uint16_t)((uint32_t)a * (uint32_t)b); }
+#define ptlf_isa_v16_slli(a, n) ((uint16_t)(((uint32_t)(a) << (unsigned)(n)) & 0xffffu))
+#define ptlf_isa_v16_srli(a, n) ((uint16_t)((uint32_t)(a) >> (unsigned)(n)))
+static inline ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return a == b ? (uint16_t)0xffffu : (uint16_t)0; }
+
+static inline ptlf_isa_v32_t ptlf_isa_v32_loadu(const int32_t * p) { return *p; }
+static inline void ptlf_isa_v32_storeu(int32_t * p, ptlf_isa_v32_t v) { *p = v; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_set1(int32_t x) { return x; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_add(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a + b; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_sub(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a - b; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_mullo(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a * b; }
+#define ptlf_isa_v32_srai(a, n) ptlf_ext_asr((a), (n))
+#define ptlf_isa_v32_slli(a, n) ptlf_ext_lsl((a), (n))
+static inline ptlf_isa_v32_t ptlf_isa_v32_and(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a & b; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_or(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a | b; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_min(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a < b ? a : b; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_max(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a > b ? a : b; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_abs(ptlf_isa_v32_t a) { return a < 0 ? -a : a; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpeq(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a == b ? -1 : 0; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_cmpgt(ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return a > b ? -1 : 0; }
+static inline ptlf_isa_v32_t ptlf_isa_v32_select(ptlf_isa_v32_t m, ptlf_isa_v32_t a, ptlf_isa_v32_t b) { return m == 0 ? b : a; }
+#endif
+
+"
+
+let rec lower_simd_expr (consts : (string, unit) Hashtbl.t) (vty : string) (buf : Buffer.t) (indent : int) (e : expression) : string =
+  match e.pexp_desc with
+  | Pexp_ident { txt = lid; _ } ->
+    let name = lident_str lid in
+    if Hashtbl.mem consts name then c_func_name name ^ "()"
+    else sanitize_ident name
+  | Pexp_let (Nonrecursive, [ vb ], body) ->
+    let rhs = lower_simd_expr consts vty buf indent vb.pvb_expr in
+    (match vb.pvb_pat.ppat_desc with
+     | Ppat_var { txt = vname; _ } ->
+       for _ = 1 to indent do Buffer.add_string buf "  " done;
+       Printf.bprintf buf "const %s %s = %s;\n" vty (sanitize_ident vname) rhs;
+       lower_simd_expr consts vty buf indent body
+     | _ -> failwith "unsupported let pattern in SIMD ISA kernel")
+  | Pexp_apply ({ pexp_desc = Pexp_ident { txt = lid; _ }; _ }, args) ->
+    let fn = lident_str lid in
+    let arg_es = List.map snd args in
+    (match fn, arg_es with
+     | ("v16_set1" | "v32_set1"), [a] ->
+       let sa = match try_fold_int a with
+         | Some v -> Printf.sprintf "INT32_C(%d)" v
+         | None -> lower_simd_expr consts vty buf indent a
+       in
+       Printf.sprintf "ptlf_isa_%s(%s)" fn sa
+     | ("v16_slli" | "v16_srli" | "v32_srai" | "v32_slli"), [a; imm] ->
+       let sa = lower_simd_expr consts vty buf indent a in
+       let n = match try_fold_int imm with
+         | Some v -> v
+         | None -> failwith ("SIMD shift count must be compile-time constant in " ^ fn)
+       in
+       Printf.sprintf "ptlf_isa_%s(%s, %d)" fn sa n
+     | _ when starts_with ~prefix:"v16_" fn || starts_with ~prefix:"v32_" fn ->
+       let sargs = List.map (lower_simd_expr consts vty buf indent) arg_es in
+       Printf.sprintf "ptlf_isa_%s(%s)" fn (String.concat ", " sargs)
+     | _ -> failwith ("unsupported op in SIMD ISA kernel: " ^ fn))
+  | _ -> failwith "unsupported expression in SIMD ISA kernel"
+
 let () =
-  if Array.length Sys.argv <> 4 then begin
-    Printf.eprintf "Usage: %s <input.mli> <input.ml> <output.h>\n" Sys.argv.(0);
+  if Array.length Sys.argv <> 4 && Array.length Sys.argv <> 5 then begin
+    Printf.eprintf "Usage: %s <input.mli> <input.ml> <output.h> [output_simd.h]\n" Sys.argv.(0);
     exit 2
   end;
   let mli_path = Sys.argv.(1) in
   let ml_path  = Sys.argv.(2) in
   let out_path = Sys.argv.(3) in
+  let out_simd = if Array.length Sys.argv = 5 then Some Sys.argv.(4) else None in
 
   let (sigs, records, fields) = parse_mli mli_path in
   let consts = Hashtbl.create 16 in
+  let int_lists = Hashtbl.create 16 in
   Hashtbl.iter (fun k s -> if s.args = [] then Hashtbl.replace consts k ()) sigs;
 
   let ic = open_in ml_path in
@@ -626,11 +903,31 @@ let () =
     | Pstr_value ((Nonrecursive | Recursive), [ vb ]) ->
       (match vb.pvb_pat.ppat_desc with
        | Ppat_var { txt = name; _ } ->
-         if name = "negb" then ()
+         if name = "negb" || name = "nth"
+            || starts_with ~prefix:"v16_" name || starts_with ~prefix:"v32_" name
+            || is_v16_kernel name || is_v32_kernel name then ()
          else begin
            match Hashtbl.find_opt sigs name with
            | None ->
              failwith ("top-level binding missing from .mli: " ^ name)
+           | Some s when s.args = [] && s.ret = TIntList ->
+             (match try_fold_int_list vb.pvb_expr with
+              | Some vals ->
+                let len = List.length vals in
+                Hashtbl.replace int_lists name len;
+                let sname = sanitize_ident name in
+                Printf.fprintf oc "static const int32_t ptlf_ext_tbl_%s[%d] = {\n  " sname len;
+                List.iteri (fun i v ->
+                  if i > 0 then begin
+                    if i mod 16 = 0 then output_string oc ",\n  "
+                    else output_string oc ", "
+                  end;
+                  Printf.fprintf oc "INT32_C(%d)" v
+                ) vals;
+                Printf.fprintf oc "\n};\n\nstatic inline const int32_t * %s(void) {\n  return ptlf_ext_tbl_%s;\n}\n\n"
+                  (c_func_name name) sname;
+                incr emitted
+              | None -> failwith ("non-constant int list: " ^ name))
            | Some s ->
              let (pnames, body) = extract_params vb.pvb_expr in
              if List.length pnames <> List.length s.args then
@@ -643,7 +940,7 @@ let () =
                ) locals)
              in
              let buf = Buffer.create 256 in
-             let env = { sigs; records; fields; locals; consts; buf; tmp_id = ref 0 } in
+             let env = { sigs; records; fields; int_lists; locals; consts; buf; tmp_id = ref 0 } in
              lower_tail env 1 body;
              Printf.fprintf oc "static inline %s %s(%s) {\n%s}\n\n"
                (ctype_name s.ret) (c_func_name name) params_c (Buffer.contents buf);
@@ -655,4 +952,33 @@ let () =
 
   output_string oc "#endif /* PTLF_EXTRACTED_H */\n";
   close_out oc;
-  Printf.printf "ocaml_to_c: emitted %d proved functions/constants to %s\n" !emitted out_path
+  Printf.printf "ocaml_to_c: emitted %d proved functions/constants to %s\n" !emitted out_path;
+
+  (match out_simd with
+   | None -> ()
+   | Some simd_path ->
+     let soc = open_out simd_path in
+     emit_simd_preamble soc;
+     let simd_emitted = ref 0 in
+     List.iter (fun item ->
+       match item.pstr_desc with
+       | Pstr_value (Nonrecursive, [ vb ]) ->
+         (match vb.pvb_pat.ppat_desc with
+          | Ppat_var { txt = name; _ } when is_v16_kernel name || is_v32_kernel name ->
+            let vty = if is_v16_kernel name then "ptlf_isa_v16_t" else "ptlf_isa_v32_t" in
+            let (pnames, body) = extract_params vb.pvb_expr in
+            let params_c = String.concat ", " (List.map (fun n ->
+              Printf.sprintf "%s %s" vty (sanitize_ident n)
+            ) pnames) in
+            let buf = Buffer.create 256 in
+            let ret_e = lower_simd_expr consts vty buf 1 body in
+            Printf.bprintf buf "  return %s;\n" ret_e;
+            Printf.fprintf soc "static inline %s %s(%s) {\n%s}\n\n"
+              vty (c_func_name name) params_c (Buffer.contents buf);
+            incr simd_emitted
+          | _ -> ())
+       | _ -> ()
+     ) items;
+     output_string soc "#endif /* PTLF_EXTRACTED_SIMD_H */\n";
+     close_out soc;
+     Printf.printf "ocaml_to_c: emitted %d proved portable SIMD ISA kernels to %s\n" !simd_emitted simd_path)

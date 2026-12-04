@@ -112,8 +112,8 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
         auto & reg = ptlf_model_registry();
         auto it = reg.find(&model);
         if (it == reg.end() || it->second->tok_embd == nullptr) {
-            (void) p16_log1p_table();
-            (void) p16_log1m_table();
+            (void) p16_mant_table();
+            (void) p16_inv_q_table();
             (void) ptlf_m32_level_i8_table(7);
 #if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
             (void) ptlf_amx_enable_once();

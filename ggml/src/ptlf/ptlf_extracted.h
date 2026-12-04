@@ -82,6 +82,10 @@ static inline int ptlf_ext_testbit(int32_t a, int32_t n) {
   return (ptlf_ext_asr(a, n) & 1) != 0;
 }
 
+static inline int32_t ptlf_ext_nth(int32_t idx, const int32_t * tbl, int32_t len, int32_t def) {
+  return (idx >= 0 && idx < len) ? tbl[idx] : def;
+}
+
 static inline int32_t ptlf_ext_pTLF_BIAS16_Z(void) {
   return INT32_C(16384);
 }
@@ -272,150 +276,6 @@ static inline int32_t ptlf_ext_aDD_CUTOFF(void) {
   return INT32_C(14);
 }
 
-static inline ptlf_ext_pair3_t ptlf_ext_trib_int_triple(int32_t n0) {
-  if (n0 == INT32_C(0)) {
-    ptlf_ext_pair2_t _t0 = { INT32_C(0), INT32_C(0) };
-    ptlf_ext_pair3_t _t1 = { _t0, INT32_C(1) };
-    return _t1;
-  } else {
-    const int32_t n_p = (n0 - INT32_C(1));
-    const ptlf_ext_pair3_t _t2 = ptlf_ext_trib_int_triple(n_p);
-    const ptlf_ext_pair2_t p = _t2.fst;
-    const int32_t c = _t2.snd;
-    const int32_t a = p.fst;
-    const int32_t b = p.snd;
-    ptlf_ext_pair2_t _t3 = { b, c };
-    ptlf_ext_pair3_t _t4 = { _t3, ((a + b) + c) };
-    return _t4;
-  }
-}
-
-static inline int32_t ptlf_ext_trib_int(int32_t n0) {
-  if ((n0 < INT32_C(2))) {
-    return INT32_C(0);
-  } else {
-    const ptlf_ext_pair3_t _t0 = ptlf_ext_trib_int_triple(ptlf_ext_z_to_nat((n0 - INT32_C(2))));
-    const ptlf_ext_pair2_t p = _t0.fst;
-    const int32_t a = p.fst;
-    return a;
-  }
-}
-
-static inline int32_t ptlf_ext_tRIB_BASE_M(void) {
-  return INT32_C(18);
-}
-
-static inline int32_t ptlf_ext_trib_mant_val(int32_t d, int32_t k) {
-  const int32_t tm = ptlf_ext_trib_int((ptlf_ext_tRIB_BASE_M() - d));
-  const int32_t tm1 = ptlf_ext_trib_int(((ptlf_ext_tRIB_BASE_M() + INT32_C(1)) - d));
-  return ((ptlf_ext_rUNGS16() * tm) + (k * (tm1 - tm)));
-}
-
-static inline ptlf_ext_pair2_t ptlf_ext_trib_norm_hi(int32_t fuel, int32_t m, int32_t q, int32_t s) {
-  if (fuel == INT32_C(0)) {
-    ptlf_ext_pair2_t _t0 = { m, q };
-    return _t0;
-  } else {
-    const int32_t f_p = (fuel - INT32_C(1));
-    if (((ptlf_ext_rUNGS16() * ptlf_ext_trib_int((m + INT32_C(1)))) <= s)) {
-      return ptlf_ext_trib_norm_hi(f_p, (m + INT32_C(1)), (q + INT32_C(1)), s);
-    } else {
-      ptlf_ext_pair2_t _t1 = { m, q };
-      return _t1;
-    }
-  }
-}
-
-static inline ptlf_ext_pair2_t ptlf_ext_trib_norm_lo(int32_t fuel, int32_t m, int32_t q, int32_t s) {
-  if (fuel == INT32_C(0)) {
-    ptlf_ext_pair2_t _t0 = { m, q };
-    return _t0;
-  } else {
-    const int32_t f_p = (fuel - INT32_C(1));
-    if ((s < (ptlf_ext_rUNGS16() * ptlf_ext_trib_int(m)))) {
-      return ptlf_ext_trib_norm_lo(f_p, (m - INT32_C(1)), (q - INT32_C(1)), s);
-    } else {
-      ptlf_ext_pair2_t _t1 = { m, q };
-      return _t1;
-    }
-  }
-}
-
-static inline int32_t ptlf_ext_trib_pack(int neg, int32_t q1, int32_t s) {
-  const ptlf_ext_pair2_t _t0 = ptlf_ext_trib_norm_hi(INT32_C(2), ptlf_ext_tRIB_BASE_M(), q1, s);
-  const int32_t m1 = _t0.fst;
-  const int32_t q_hi = _t0.snd;
-  const ptlf_ext_pair2_t _t1 = ptlf_ext_trib_norm_lo(INT32_C(14), m1, q_hi, s);
-  const int32_t mn = _t1.fst;
-  const int32_t qn = _t1.snd;
-  const int32_t tm = ptlf_ext_trib_int(mn);
-  const int32_t step = (ptlf_ext_trib_int((mn + INT32_C(1))) - tm);
-  const int32_t k_raw = (((step <= INT32_C(0))) ? (INT32_C(0)) : (ptlf_ext_div_rnd((s - (ptlf_ext_rUNGS16() * tm)), step)));
-  const int32_t k = (((k_raw < INT32_C(0))) ? (INT32_C(0)) : ((((ptlf_ext_rUNGS16() < k_raw)) ? (ptlf_ext_rUNGS16()) : (k_raw))));
-  const int32_t r_raw = (((qn * ptlf_ext_rUNGS16()) + k) + ptlf_ext_bIAS16());
-  const int32_t r = (((r_raw < INT32_C(1))) ? (INT32_C(1)) : ((((ptlf_ext_cODE_MAX16() < r_raw)) ? (ptlf_ext_cODE_MAX16()) : (r_raw))));
-  if (neg) {
-    return (ptlf_ext_sIGN16() | r);
-  } else {
-    return r;
-  }
-}
-
-static inline int32_t ptlf_ext_p16_combine_ge(int neg1, int32_t r1, int same_sign, int32_t r2) {
-  if (((!(same_sign)) && (r1 == r2))) {
-    return INT32_C(0);
-  } else {
-    const int32_t e1 = (r1 - ptlf_ext_bIAS16());
-    const int32_t e2 = (r2 - ptlf_ext_bIAS16());
-    const int32_t q1 = ptlf_ext_p16_q(e1);
-    const int32_t k1 = ptlf_ext_p16_k(e1);
-    const int32_t q2 = ptlf_ext_p16_q(e2);
-    const int32_t k2 = ptlf_ext_p16_k(e2);
-    const int32_t d = (q1 - q2);
-    if ((ptlf_ext_aDD_CUTOFF() <= d)) {
-      if (neg1) {
-        return (ptlf_ext_sIGN16() | r1);
-      } else {
-        return r1;
-      }
-    } else {
-      const int32_t v1 = ptlf_ext_trib_mant_val(INT32_C(0), k1);
-      const int32_t v2 = ptlf_ext_trib_mant_val(d, k2);
-      const int32_t s = ((same_sign) ? ((v1 + v2)) : ((v1 - v2)));
-      return ptlf_ext_trib_pack(neg1, q1, s);
-    }
-  }
-}
-
-static inline int32_t ptlf_ext_p16_add(int32_t c1, int32_t c2) {
-  const int32_t r1 = ptlf_ext_code_r(c1);
-  const int32_t r2 = ptlf_ext_code_r(c2);
-  if ((r1 == INT32_C(0))) {
-    if ((r2 == INT32_C(0))) {
-      return INT32_C(0);
-    } else {
-      return (c2 & INT32_C(65535));
-    }
-  } else {
-    if ((r2 == INT32_C(0))) {
-      return (c1 & INT32_C(65535));
-    } else {
-      const int n1 = ptlf_ext_code_neg(c1);
-      const int n2 = ptlf_ext_code_neg(c2);
-      const int same = (n1 == n2);
-      if ((r2 <= r1)) {
-        return ptlf_ext_p16_combine_ge(n1, r1, same, r2);
-      } else {
-        return ptlf_ext_p16_combine_ge(n2, r2, same, r1);
-      }
-    }
-  }
-}
-
-static inline int32_t ptlf_ext_p16_sub(int32_t c1, int32_t c2) {
-  return ptlf_ext_p16_add(c1, ptlf_ext_p16_neg(c2));
-}
-
 static inline int32_t ptlf_ext_p16_shift_rung(int32_t dq, int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if ((r == INT32_C(0))) {
@@ -452,34 +312,6 @@ static inline int32_t ptlf_ext_had_trib_exp(int32_t k) {
             return INT32_C(2);
           } else {
             return INT32_C(3);
-          }
-        }
-      }
-    }
-  }
-}
-
-static inline int32_t ptlf_ext_had_trib_corr_code(int32_t k) {
-  if (k == INT32_C(0)) {
-    return INT32_C(16384);
-  } else {
-    const int32_t n0 = (k - INT32_C(1));
-    if (n0 == INT32_C(0)) {
-      return INT32_C(16595);
-    } else {
-      const int32_t n1 = (n0 - INT32_C(1));
-      if (n1 == INT32_C(0)) {
-        return INT32_C(16297);
-      } else {
-        const int32_t n2 = (n1 - INT32_C(1));
-        if (n2 == INT32_C(0)) {
-          return INT32_C(16515);
-        } else {
-          const int32_t n3 = (n2 - INT32_C(1));
-          if (n3 == INT32_C(0)) {
-            return INT32_C(16224);
-          } else {
-            return INT32_C(16448);
           }
         }
       }
@@ -540,12 +372,58 @@ static inline int32_t ptlf_ext_m32_dequant_elem(int32_t b, int32_t s_B, ptlf_ext
   }
 }
 
+static inline int32_t ptlf_ext_oNE16(void) {
+  return ptlf_ext_bIAS16();
+}
+
 static inline int32_t ptlf_ext_p16_relu(int32_t c) {
   if (ptlf_ext_code_neg(c)) {
     return INT32_C(0);
   } else {
     return (c & INT32_C(65535));
   }
+}
+
+static inline int32_t ptlf_ext_p16_sqrt(int32_t c) {
+  const int32_t r = ptlf_ext_code_r(c);
+  if (((r == INT32_C(0)) || ptlf_ext_code_neg(c))) {
+    return INT32_C(0);
+  } else {
+    const int32_t e_p = ptlf_ext_zdiv((r - ptlf_ext_bIAS16()), INT32_C(2));
+    const int32_t r_p = (ptlf_ext_bIAS16() + e_p);
+    if ((r_p < INT32_C(1))) {
+      return INT32_C(1);
+    } else {
+      if ((ptlf_ext_cODE_MAX16() < r_p)) {
+        return ptlf_ext_cODE_MAX16();
+      } else {
+        return r_p;
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_rsqrt(int32_t c) {
+  const int32_t r = ptlf_ext_code_r(c);
+  if (((r == INT32_C(0)) || ptlf_ext_code_neg(c))) {
+    return INT32_C(0);
+  } else {
+    const int32_t e_p = (-(ptlf_ext_zdiv((r - ptlf_ext_bIAS16()), INT32_C(2))));
+    const int32_t r_p = (ptlf_ext_bIAS16() + e_p);
+    if ((r_p < INT32_C(1))) {
+      return INT32_C(1);
+    } else {
+      if ((ptlf_ext_cODE_MAX16() < r_p)) {
+        return ptlf_ext_cODE_MAX16();
+      } else {
+        return r_p;
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_iNV_LN_T16(void) {
+  return INT32_C(16592);
 }
 
 static inline int ptlf_ext_p16_le_signed(int32_t a, int32_t b) {
@@ -600,6 +478,450 @@ static inline int32_t ptlf_ext_m32_mixed_rel_prod(int32_t b_w, int32_t b_a, ptlf
   const int32_t r = ptlf_ext_bselect((((INT32_C(1) <= r_raw)) ? INT32_C(1) : INT32_C(0)), r_raw, INT32_C(1));
   const int32_t signed_v = ptlf_ext_bselect((((qw.m32_neg != qa.m32_neg)) ? INT32_C(1) : INT32_C(0)), (ptlf_ext_sIGN16() | r), r);
   return (nz * signed_v);
+}
+
+static const int32_t ptlf_ext_tbl_p16_mant_vals[256] = {
+  INT32_C(2048), INT32_C(2053), INT32_C(2058), INT32_C(2063), INT32_C(2068), INT32_C(2073), INT32_C(2077), INT32_C(2082), INT32_C(2087), INT32_C(2092), INT32_C(2097), INT32_C(2102), INT32_C(2107), INT32_C(2112), INT32_C(2117), INT32_C(2122),
+  INT32_C(2128), INT32_C(2133), INT32_C(2138), INT32_C(2143), INT32_C(2148), INT32_C(2153), INT32_C(2158), INT32_C(2163), INT32_C(2168), INT32_C(2174), INT32_C(2179), INT32_C(2184), INT32_C(2189), INT32_C(2194), INT32_C(2200), INT32_C(2205),
+  INT32_C(2210), INT32_C(2215), INT32_C(2221), INT32_C(2226), INT32_C(2231), INT32_C(2237), INT32_C(2242), INT32_C(2247), INT32_C(2253), INT32_C(2258), INT32_C(2263), INT32_C(2269), INT32_C(2274), INT32_C(2280), INT32_C(2285), INT32_C(2290),
+  INT32_C(2296), INT32_C(2301), INT32_C(2307), INT32_C(2312), INT32_C(2318), INT32_C(2323), INT32_C(2329), INT32_C(2334), INT32_C(2340), INT32_C(2346), INT32_C(2351), INT32_C(2357), INT32_C(2362), INT32_C(2368), INT32_C(2374), INT32_C(2379),
+  INT32_C(2385), INT32_C(2391), INT32_C(2396), INT32_C(2402), INT32_C(2408), INT32_C(2414), INT32_C(2419), INT32_C(2425), INT32_C(2431), INT32_C(2437), INT32_C(2442), INT32_C(2448), INT32_C(2454), INT32_C(2460), INT32_C(2466), INT32_C(2472),
+  INT32_C(2478), INT32_C(2484), INT32_C(2489), INT32_C(2495), INT32_C(2501), INT32_C(2507), INT32_C(2513), INT32_C(2519), INT32_C(2525), INT32_C(2531), INT32_C(2537), INT32_C(2543), INT32_C(2549), INT32_C(2555), INT32_C(2562), INT32_C(2568),
+  INT32_C(2574), INT32_C(2580), INT32_C(2586), INT32_C(2592), INT32_C(2598), INT32_C(2605), INT32_C(2611), INT32_C(2617), INT32_C(2623), INT32_C(2630), INT32_C(2636), INT32_C(2642), INT32_C(2648), INT32_C(2655), INT32_C(2661), INT32_C(2667),
+  INT32_C(2674), INT32_C(2680), INT32_C(2686), INT32_C(2693), INT32_C(2699), INT32_C(2706), INT32_C(2712), INT32_C(2719), INT32_C(2725), INT32_C(2732), INT32_C(2738), INT32_C(2745), INT32_C(2751), INT32_C(2758), INT32_C(2764), INT32_C(2771),
+  INT32_C(2778), INT32_C(2784), INT32_C(2791), INT32_C(2797), INT32_C(2804), INT32_C(2811), INT32_C(2817), INT32_C(2824), INT32_C(2831), INT32_C(2838), INT32_C(2844), INT32_C(2851), INT32_C(2858), INT32_C(2865), INT32_C(2872), INT32_C(2878),
+  INT32_C(2885), INT32_C(2892), INT32_C(2899), INT32_C(2906), INT32_C(2913), INT32_C(2920), INT32_C(2927), INT32_C(2934), INT32_C(2941), INT32_C(2948), INT32_C(2955), INT32_C(2962), INT32_C(2969), INT32_C(2976), INT32_C(2983), INT32_C(2990),
+  INT32_C(2997), INT32_C(3004), INT32_C(3012), INT32_C(3019), INT32_C(3026), INT32_C(3033), INT32_C(3040), INT32_C(3048), INT32_C(3055), INT32_C(3062), INT32_C(3070), INT32_C(3077), INT32_C(3084), INT32_C(3092), INT32_C(3099), INT32_C(3106),
+  INT32_C(3114), INT32_C(3121), INT32_C(3129), INT32_C(3136), INT32_C(3143), INT32_C(3151), INT32_C(3158), INT32_C(3166), INT32_C(3174), INT32_C(3181), INT32_C(3189), INT32_C(3196), INT32_C(3204), INT32_C(3212), INT32_C(3219), INT32_C(3227),
+  INT32_C(3235), INT32_C(3242), INT32_C(3250), INT32_C(3258), INT32_C(3266), INT32_C(3273), INT32_C(3281), INT32_C(3289), INT32_C(3297), INT32_C(3305), INT32_C(3312), INT32_C(3320), INT32_C(3328), INT32_C(3336), INT32_C(3344), INT32_C(3352),
+  INT32_C(3360), INT32_C(3368), INT32_C(3376), INT32_C(3384), INT32_C(3392), INT32_C(3400), INT32_C(3408), INT32_C(3417), INT32_C(3425), INT32_C(3433), INT32_C(3441), INT32_C(3449), INT32_C(3458), INT32_C(3466), INT32_C(3474), INT32_C(3482),
+  INT32_C(3491), INT32_C(3499), INT32_C(3507), INT32_C(3516), INT32_C(3524), INT32_C(3532), INT32_C(3541), INT32_C(3549), INT32_C(3558), INT32_C(3566), INT32_C(3575), INT32_C(3583), INT32_C(3592), INT32_C(3600), INT32_C(3609), INT32_C(3617),
+  INT32_C(3626), INT32_C(3635), INT32_C(3643), INT32_C(3652), INT32_C(3661), INT32_C(3670), INT32_C(3678), INT32_C(3687), INT32_C(3696), INT32_C(3705), INT32_C(3713), INT32_C(3722), INT32_C(3731), INT32_C(3740), INT32_C(3749), INT32_C(3758)
+};
+
+static inline const int32_t * ptlf_ext_p16_mant_vals(void) {
+  return ptlf_ext_tbl_p16_mant_vals;
+}
+
+static const int32_t ptlf_ext_tbl_p16_inv_q_vals[14] = {
+  INT32_C(2048), INT32_C(1113), INT32_C(605), INT32_C(329), INT32_C(179), INT32_C(97), INT32_C(53), INT32_C(29), INT32_C(16), INT32_C(9), INT32_C(5), INT32_C(3), INT32_C(1), INT32_C(1)
+};
+
+static inline const int32_t * ptlf_ext_p16_inv_q_vals(void) {
+  return ptlf_ext_tbl_p16_inv_q_vals;
+}
+
+static const int32_t ptlf_ext_tbl_p16_k_lut_vals[430] = {
+  INT32_C(0), INT32_C(1), INT32_C(2), INT32_C(3), INT32_C(4), INT32_C(4), INT32_C(5), INT32_C(6), INT32_C(7), INT32_C(8), INT32_C(9), INT32_C(9), INT32_C(10), INT32_C(11), INT32_C(12), INT32_C(13),
+  INT32_C(13), INT32_C(14), INT32_C(15), INT32_C(16), INT32_C(16), INT32_C(17), INT32_C(18), INT32_C(19), INT32_C(20), INT32_C(20), INT32_C(21), INT32_C(22), INT32_C(23), INT32_C(24), INT32_C(24), INT32_C(25),
+  INT32_C(26), INT32_C(27), INT32_C(27), INT32_C(28), INT32_C(29), INT32_C(30), INT32_C(30), INT32_C(31), INT32_C(32), INT32_C(33), INT32_C(33), INT32_C(34), INT32_C(35), INT32_C(36), INT32_C(37), INT32_C(37),
+  INT32_C(38), INT32_C(39), INT32_C(40), INT32_C(40), INT32_C(41), INT32_C(42), INT32_C(42), INT32_C(43), INT32_C(44), INT32_C(45), INT32_C(45), INT32_C(46), INT32_C(47), INT32_C(48), INT32_C(48), INT32_C(49),
+  INT32_C(50), INT32_C(51), INT32_C(51), INT32_C(52), INT32_C(53), INT32_C(53), INT32_C(54), INT32_C(55), INT32_C(56), INT32_C(56), INT32_C(57), INT32_C(58), INT32_C(58), INT32_C(59), INT32_C(60), INT32_C(61),
+  INT32_C(61), INT32_C(62), INT32_C(63), INT32_C(63), INT32_C(64), INT32_C(65), INT32_C(66), INT32_C(66), INT32_C(67), INT32_C(68), INT32_C(68), INT32_C(69), INT32_C(70), INT32_C(70), INT32_C(71), INT32_C(72),
+  INT32_C(73), INT32_C(73), INT32_C(74), INT32_C(75), INT32_C(75), INT32_C(76), INT32_C(77), INT32_C(77), INT32_C(78), INT32_C(79), INT32_C(79), INT32_C(80), INT32_C(81), INT32_C(81), INT32_C(82), INT32_C(83),
+  INT32_C(83), INT32_C(84), INT32_C(85), INT32_C(85), INT32_C(86), INT32_C(87), INT32_C(87), INT32_C(88), INT32_C(89), INT32_C(89), INT32_C(90), INT32_C(91), INT32_C(91), INT32_C(92), INT32_C(93), INT32_C(93),
+  INT32_C(94), INT32_C(95), INT32_C(95), INT32_C(96), INT32_C(97), INT32_C(97), INT32_C(98), INT32_C(99), INT32_C(99), INT32_C(100), INT32_C(101), INT32_C(101), INT32_C(102), INT32_C(103), INT32_C(103), INT32_C(104),
+  INT32_C(104), INT32_C(105), INT32_C(106), INT32_C(106), INT32_C(107), INT32_C(108), INT32_C(108), INT32_C(109), INT32_C(110), INT32_C(110), INT32_C(111), INT32_C(111), INT32_C(112), INT32_C(113), INT32_C(113), INT32_C(114),
+  INT32_C(115), INT32_C(115), INT32_C(116), INT32_C(116), INT32_C(117), INT32_C(118), INT32_C(118), INT32_C(119), INT32_C(120), INT32_C(120), INT32_C(121), INT32_C(121), INT32_C(122), INT32_C(123), INT32_C(123), INT32_C(124),
+  INT32_C(124), INT32_C(125), INT32_C(126), INT32_C(126), INT32_C(127), INT32_C(127), INT32_C(128), INT32_C(129), INT32_C(129), INT32_C(130), INT32_C(130), INT32_C(131), INT32_C(132), INT32_C(132), INT32_C(133), INT32_C(133),
+  INT32_C(134), INT32_C(135), INT32_C(135), INT32_C(136), INT32_C(136), INT32_C(137), INT32_C(138), INT32_C(138), INT32_C(139), INT32_C(139), INT32_C(140), INT32_C(141), INT32_C(141), INT32_C(142), INT32_C(142), INT32_C(143),
+  INT32_C(144), INT32_C(144), INT32_C(145), INT32_C(145), INT32_C(146), INT32_C(146), INT32_C(147), INT32_C(148), INT32_C(148), INT32_C(149), INT32_C(149), INT32_C(150), INT32_C(150), INT32_C(151), INT32_C(152), INT32_C(152),
+  INT32_C(153), INT32_C(153), INT32_C(154), INT32_C(154), INT32_C(155), INT32_C(156), INT32_C(156), INT32_C(157), INT32_C(157), INT32_C(158), INT32_C(158), INT32_C(159), INT32_C(160), INT32_C(160), INT32_C(161), INT32_C(161),
+  INT32_C(162), INT32_C(162), INT32_C(163), INT32_C(163), INT32_C(164), INT32_C(165), INT32_C(165), INT32_C(166), INT32_C(166), INT32_C(167), INT32_C(167), INT32_C(168), INT32_C(168), INT32_C(169), INT32_C(170), INT32_C(170),
+  INT32_C(171), INT32_C(171), INT32_C(172), INT32_C(172), INT32_C(173), INT32_C(173), INT32_C(174), INT32_C(174), INT32_C(175), INT32_C(176), INT32_C(176), INT32_C(177), INT32_C(177), INT32_C(178), INT32_C(178), INT32_C(179),
+  INT32_C(179), INT32_C(180), INT32_C(180), INT32_C(181), INT32_C(181), INT32_C(182), INT32_C(182), INT32_C(183), INT32_C(184), INT32_C(184), INT32_C(185), INT32_C(185), INT32_C(186), INT32_C(186), INT32_C(187), INT32_C(187),
+  INT32_C(188), INT32_C(188), INT32_C(189), INT32_C(189), INT32_C(190), INT32_C(190), INT32_C(191), INT32_C(191), INT32_C(192), INT32_C(192), INT32_C(193), INT32_C(193), INT32_C(194), INT32_C(195), INT32_C(195), INT32_C(196),
+  INT32_C(196), INT32_C(197), INT32_C(197), INT32_C(198), INT32_C(198), INT32_C(199), INT32_C(199), INT32_C(200), INT32_C(200), INT32_C(201), INT32_C(201), INT32_C(202), INT32_C(202), INT32_C(203), INT32_C(203), INT32_C(204),
+  INT32_C(204), INT32_C(205), INT32_C(205), INT32_C(206), INT32_C(206), INT32_C(207), INT32_C(207), INT32_C(208), INT32_C(208), INT32_C(209), INT32_C(209), INT32_C(210), INT32_C(210), INT32_C(211), INT32_C(211), INT32_C(212),
+  INT32_C(212), INT32_C(213), INT32_C(213), INT32_C(214), INT32_C(214), INT32_C(215), INT32_C(215), INT32_C(216), INT32_C(216), INT32_C(217), INT32_C(217), INT32_C(218), INT32_C(218), INT32_C(219), INT32_C(219), INT32_C(220),
+  INT32_C(220), INT32_C(221), INT32_C(221), INT32_C(222), INT32_C(222), INT32_C(222), INT32_C(223), INT32_C(223), INT32_C(224), INT32_C(224), INT32_C(225), INT32_C(225), INT32_C(226), INT32_C(226), INT32_C(227), INT32_C(227),
+  INT32_C(228), INT32_C(228), INT32_C(229), INT32_C(229), INT32_C(230), INT32_C(230), INT32_C(231), INT32_C(231), INT32_C(232), INT32_C(232), INT32_C(233), INT32_C(233), INT32_C(233), INT32_C(234), INT32_C(234), INT32_C(235),
+  INT32_C(235), INT32_C(236), INT32_C(236), INT32_C(237), INT32_C(237), INT32_C(238), INT32_C(238), INT32_C(239), INT32_C(239), INT32_C(240), INT32_C(240), INT32_C(240), INT32_C(241), INT32_C(241), INT32_C(242), INT32_C(242),
+  INT32_C(243), INT32_C(243), INT32_C(244), INT32_C(244), INT32_C(245), INT32_C(245), INT32_C(246), INT32_C(246), INT32_C(246), INT32_C(247), INT32_C(247), INT32_C(248), INT32_C(248), INT32_C(249), INT32_C(249), INT32_C(250),
+  INT32_C(250), INT32_C(251), INT32_C(251), INT32_C(251), INT32_C(252), INT32_C(252), INT32_C(253), INT32_C(253), INT32_C(254), INT32_C(254), INT32_C(255), INT32_C(255), INT32_C(255), INT32_C(255)
+};
+
+static inline const int32_t * ptlf_ext_p16_k_lut_vals(void) {
+  return ptlf_ext_tbl_p16_k_lut_vals;
+}
+
+static inline int32_t ptlf_ext_mant_at(int32_t k) {
+  return ptlf_ext_nth(ptlf_ext_z_to_nat(k), ptlf_ext_tbl_p16_mant_vals, INT32_C(256), INT32_C(2048));
+}
+
+static inline int32_t ptlf_ext_inv_q_at(int32_t d) {
+  return ptlf_ext_nth(ptlf_ext_z_to_nat(d), ptlf_ext_tbl_p16_inv_q_vals, INT32_C(14), INT32_C(0));
+}
+
+static inline int32_t ptlf_ext_k_lut_at(int32_t i) {
+  return ptlf_ext_nth(ptlf_ext_z_to_nat(i), ptlf_ext_tbl_p16_k_lut_vals, INT32_C(430), INT32_C(0));
+}
+
+static inline ptlf_ext_pair2_t ptlf_ext_enc_hi_loop(int32_t fuel, int32_t q_out, int32_t s) {
+  if (fuel == INT32_C(0)) {
+    ptlf_ext_pair2_t _t0 = { q_out, s };
+    return _t0;
+  } else {
+    const int32_t fuel_p = (fuel - INT32_C(1));
+    if ((s < INT32_C(7714527))) {
+      ptlf_ext_pair2_t _t1 = { q_out, s };
+      return _t1;
+    } else {
+      const int32_t s_p = (((INT32_C(60000000) <= s)) ? ((ptlf_ext_asr(s, INT32_C(12)) * INT32_C(2227))) : (ptlf_ext_asr((ptlf_ext_asr(s, INT32_C(6)) * INT32_C(2227)), INT32_C(6))));
+      return ptlf_ext_enc_hi_loop(fuel_p, (q_out + INT32_C(1)), s_p);
+    }
+  }
+}
+
+static inline ptlf_ext_pair2_t ptlf_ext_enc_lo_loop(int32_t fuel, int32_t q_out, int32_t s) {
+  if (fuel == INT32_C(0)) {
+    ptlf_ext_pair2_t _t0 = { q_out, s };
+    return _t0;
+  } else {
+    const int32_t fuel_p = (fuel - INT32_C(1));
+    if ((INT32_C(4194304) <= s)) {
+      ptlf_ext_pair2_t _t1 = { q_out, s };
+      return _t1;
+    } else {
+      const int32_t s_p = ptlf_ext_asr((ptlf_ext_asr(s, INT32_C(5)) * INT32_C(3767)), INT32_C(6));
+      if ((s_p <= INT32_C(0))) {
+        ptlf_ext_pair2_t _t2 = { (q_out - INT32_C(1)), INT32_C(0) };
+        return _t2;
+      } else {
+        return ptlf_ext_enc_lo_loop(fuel_p, (q_out - INT32_C(1)), s_p);
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_encode_mant_z(int neg, int32_t q_out, int32_t s) {
+  if ((s <= INT32_C(0))) {
+    return INT32_C(0);
+  } else {
+    const ptlf_ext_pair2_t _t0 = ptlf_ext_enc_hi_loop(INT32_C(64), q_out, s);
+    const int32_t q1 = _t0.fst;
+    const int32_t s1 = _t0.snd;
+    const ptlf_ext_pair2_t _t1 = ptlf_ext_enc_lo_loop(INT32_C(64), q1, s1);
+    const int32_t q2 = _t1.fst;
+    const int32_t s2 = _t1.snd;
+    if ((s2 <= INT32_C(0))) {
+      return INT32_C(0);
+    } else {
+      const int32_t idx0 = ptlf_ext_asr((ptlf_ext_asr(s2, INT32_C(11)) - INT32_C(2048)), INT32_C(2));
+      const int32_t idx = (((idx0 < INT32_C(0))) ? (INT32_C(0)) : ((((INT32_C(429) < idx0)) ? (INT32_C(429)) : (idx0))));
+      const int32_t k = ptlf_ext_k_lut_at(idx);
+      const int32_t r_raw = (((q2 * ptlf_ext_rUNGS16()) + k) + ptlf_ext_bIAS16());
+      const int32_t r_out = (((r_raw < INT32_C(1))) ? (INT32_C(1)) : ((((ptlf_ext_cODE_MAX16() < r_raw)) ? (ptlf_ext_cODE_MAX16()) : (r_raw))));
+      if (neg) {
+        return (ptlf_ext_sIGN16() | r_out);
+      } else {
+        return r_out;
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_combine_ge_z(int neg1, int32_t r1, int same, int32_t r2) {
+  const int32_t diff = (r1 - r2);
+  if (((!(same)) && (diff == INT32_C(0)))) {
+    return INT32_C(0);
+  } else {
+    if ((INT32_C(2848) <= diff)) {
+      if (neg1) {
+        return (ptlf_ext_sIGN16() | r1);
+      } else {
+        return r1;
+      }
+    } else {
+      const int32_t e2 = (-(diff));
+      const int32_t q2 = ptlf_ext_p16_q(e2);
+      const int32_t k2 = ptlf_ext_p16_k(e2);
+      const int32_t d = (-(q2));
+      const int32_t v1 = (INT32_C(2048) * INT32_C(2048));
+      const int32_t v2 = (((d < ptlf_ext_aDD_CUTOFF())) ? ((ptlf_ext_mant_at(k2) * ptlf_ext_inv_q_at(d))) : (INT32_C(0)));
+      if (same) {
+        const int32_t c = ptlf_ext_p16_encode_mant_z(0, INT32_C(0), (v1 + v2));
+        const int32_t dr = (ptlf_ext_code_r(c) - ptlf_ext_bIAS16());
+        const int32_t delta = (((INT32_C(0) < dr)) ? (dr) : (INT32_C(0)));
+        const int32_t r_out = (((ptlf_ext_cODE_MAX16() < (r1 + delta))) ? (ptlf_ext_cODE_MAX16()) : ((r1 + delta)));
+        if (neg1) {
+          return (ptlf_ext_sIGN16() | r_out);
+        } else {
+          return r_out;
+        }
+      } else {
+        const int32_t s = (v1 - v2);
+        int32_t _t0;
+        if ((s <= INT32_C(0))) {
+          _t0 = ptlf_ext_cODE_MAX16();
+        } else {
+          const int32_t c = ptlf_ext_p16_encode_mant_z(0, INT32_C(0), s);
+          const int32_t dr = (ptlf_ext_bIAS16() - ptlf_ext_code_r(c));
+          _t0 = (((INT32_C(0) < dr)) ? (dr) : (INT32_C(0)));
+        }
+        const int32_t delta = _t0;
+        const int32_t r_out = (r1 - delta);
+        if ((r_out <= INT32_C(0))) {
+          return INT32_C(0);
+        } else {
+          if (neg1) {
+            return (ptlf_ext_sIGN16() | r_out);
+          } else {
+            return r_out;
+          }
+        }
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_add_z(int32_t c1, int32_t c2) {
+  const int32_t r1 = ptlf_ext_code_r(c1);
+  const int32_t r2 = ptlf_ext_code_r(c2);
+  if ((r1 == INT32_C(0))) {
+    if ((r2 == INT32_C(0))) {
+      return INT32_C(0);
+    } else {
+      return c2;
+    }
+  } else {
+    if ((r2 == INT32_C(0))) {
+      return c1;
+    } else {
+      const int n1 = ptlf_ext_code_neg(c1);
+      const int n2 = ptlf_ext_code_neg(c2);
+      const int same = (n1 == n2);
+      if ((r2 <= r1)) {
+        return ptlf_ext_p16_combine_ge_z(n1, r1, same, r2);
+      } else {
+        return ptlf_ext_p16_combine_ge_z(n2, r2, same, r1);
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_sub_z(int32_t c1, int32_t c2) {
+  return ptlf_ext_p16_add_z(c1, ptlf_ext_p16_neg(c2));
+}
+
+static inline int32_t ptlf_ext_p16_mul_z(int32_t c1, int32_t c2) {
+  const int32_t r1 = ptlf_ext_code_r(c1);
+  const int32_t r2 = ptlf_ext_code_r(c2);
+  if (((r1 == INT32_C(0)) || (r2 == INT32_C(0)))) {
+    return INT32_C(0);
+  } else {
+    const int neg = (ptlf_ext_code_neg(c1) != ptlf_ext_code_neg(c2));
+    const int32_t r_raw = ((r1 + r2) - ptlf_ext_bIAS16());
+    const int32_t r = (((r_raw < INT32_C(1))) ? (INT32_C(1)) : ((((ptlf_ext_cODE_MAX16() < r_raw)) ? (ptlf_ext_cODE_MAX16()) : (r_raw))));
+    if (neg) {
+      return (ptlf_ext_sIGN16() | r);
+    } else {
+      return r;
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_div_z(int32_t c1, int32_t c2) {
+  const int32_t r1 = ptlf_ext_code_r(c1);
+  const int32_t r2 = ptlf_ext_code_r(c2);
+  if (((r1 == INT32_C(0)) || (r2 == INT32_C(0)))) {
+    return INT32_C(0);
+  } else {
+    const int neg = (ptlf_ext_code_neg(c1) != ptlf_ext_code_neg(c2));
+    const int32_t r_raw = ((r1 - r2) + ptlf_ext_bIAS16());
+    const int32_t r = (((r_raw < INT32_C(1))) ? (INT32_C(1)) : ((((ptlf_ext_cODE_MAX16() < r_raw)) ? (ptlf_ext_cODE_MAX16()) : (r_raw))));
+    if (neg) {
+      return (ptlf_ext_sIGN16() | r);
+    } else {
+      return r;
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_exp_mul_loop(int32_t n0, int32_t mval) {
+  if (n0 == INT32_C(0)) {
+    return mval;
+  } else {
+    const int32_t n_p = (n0 - INT32_C(1));
+    return ptlf_ext_exp_mul_loop(n_p, ptlf_ext_asr((mval * INT32_C(3767)), INT32_C(11)));
+  }
+}
+
+static inline int32_t ptlf_ext_p16_exp_z(int32_t c) {
+  const int32_t r = ptlf_ext_code_r(c);
+  if ((r == INT32_C(0))) {
+    return ptlf_ext_oNE16();
+  } else {
+    const int32_t t = ptlf_ext_p16_mul_z(c, ptlf_ext_iNV_LN_T16());
+    const int32_t rt = ptlf_ext_code_r(t);
+    if ((rt == INT32_C(0))) {
+      return ptlf_ext_oNE16();
+    } else {
+      const int neg = ptlf_ext_code_neg(t);
+      const int32_t et = (rt - ptlf_ext_bIAS16());
+      const int32_t qt = ptlf_ext_p16_q(et);
+      const int32_t kt = ptlf_ext_p16_k(et);
+      if ((INT32_C(7) <= qt)) {
+        if (neg) {
+          return INT32_C(1);
+        } else {
+          return ptlf_ext_cODE_MAX16();
+        }
+      } else {
+        if ((qt < INT32_C(-13))) {
+          return ptlf_ext_oNE16();
+        } else {
+          const int32_t mval0 = ptlf_ext_mant_at(kt);
+          const int32_t mval = (((INT32_C(0) <= qt)) ? (ptlf_ext_exp_mul_loop(ptlf_ext_z_to_nat(qt), mval0)) : (ptlf_ext_asr((mval0 * ptlf_ext_inv_q_at((-(qt)))), INT32_C(11))));
+          const int32_t de = ptlf_ext_asr((mval + INT32_C(4)), INT32_C(3));
+          const int32_t rp = ((neg) ? ((ptlf_ext_bIAS16() - de)) : ((ptlf_ext_bIAS16() + de)));
+          if ((rp < INT32_C(1))) {
+            return INT32_C(1);
+          } else {
+            if ((ptlf_ext_cODE_MAX16() < rp)) {
+              return ptlf_ext_cODE_MAX16();
+            } else {
+              return rp;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_sig_z(int32_t c) {
+  return ptlf_ext_p16_div_z(ptlf_ext_oNE16(), ptlf_ext_p16_add_z(ptlf_ext_oNE16(), ptlf_ext_p16_exp_z(ptlf_ext_p16_neg(c))));
+}
+
+static inline int32_t ptlf_ext_p16_silu_z(int32_t c) {
+  return ptlf_ext_p16_mul_z(c, ptlf_ext_p16_sig_z(c));
+}
+
+static inline int32_t ptlf_ext_p16_swiglu_z(int32_t g, int32_t u) {
+  return ptlf_ext_p16_mul_z(ptlf_ext_p16_silu_z(g), u);
+}
+
+static inline ptlf_ext_pair2_t ptlf_ext_of_pos_s_loop(int32_t fuel, int32_t q, int32_t s) {
+  if (fuel == INT32_C(0)) {
+    ptlf_ext_pair2_t _t0 = { q, s };
+    return _t0;
+  } else {
+    const int32_t fuel_p = (fuel - INT32_C(1));
+    if ((s < INT32_C(3767))) {
+      ptlf_ext_pair2_t _t1 = { q, s };
+      return _t1;
+    } else {
+      return ptlf_ext_of_pos_s_loop(fuel_p, (q + INT32_C(1)), ptlf_ext_asr(((ptlf_ext_asr(s, INT32_C(4)) * INT32_C(2227)) + INT32_C(128)), INT32_C(8)));
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_of_pos_int_z(int32_t n0) {
+  if ((n0 <= INT32_C(0))) {
+    return INT32_C(0);
+  } else {
+    if ((n0 == INT32_C(1))) {
+      return ptlf_ext_oNE16();
+    } else {
+      const ptlf_ext_pair2_t _t0 = ptlf_ext_of_pos_s_loop(INT32_C(64), INT32_C(0), ptlf_ext_lsl(n0, INT32_C(11)));
+      const int32_t q = _t0.fst;
+      const int32_t s = _t0.snd;
+      return ptlf_ext_p16_encode_mant_z(0, q, ptlf_ext_lsl(s, INT32_C(11)));
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_ln_z(int32_t c) {
+  const int32_t r = ptlf_ext_code_r(c);
+  if ((r == INT32_C(0))) {
+    return (ptlf_ext_sIGN16() | ptlf_ext_cODE_MAX16());
+  } else {
+    const int32_t d = (r - ptlf_ext_bIAS16());
+    if ((d == INT32_C(0))) {
+      return INT32_C(0);
+    } else {
+      const int32_t abs_d = ptlf_ext_p16_of_pos_int_z((((d < INT32_C(0))) ? ((-(d))) : (d)));
+      const int32_t res = ptlf_ext_p16_div_z(abs_d, INT32_C(18922));
+      if ((d < INT32_C(0))) {
+        return ptlf_ext_p16_neg(res);
+      } else {
+        return res;
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_softplus_z(int32_t x) {
+  if ((ptlf_ext_code_r(x) == INT32_C(0))) {
+    return ptlf_ext_p16_ln_z(ptlf_ext_p16_of_pos_int_z(INT32_C(2)));
+  } else {
+    if ((!(ptlf_ext_code_neg(x)))) {
+      return ptlf_ext_p16_add_z(x, ptlf_ext_p16_ln_z(ptlf_ext_p16_add_z(ptlf_ext_oNE16(), ptlf_ext_p16_exp_z(ptlf_ext_p16_neg(x)))));
+    } else {
+      return ptlf_ext_p16_ln_z(ptlf_ext_p16_add_z(ptlf_ext_oNE16(), ptlf_ext_p16_exp_z(x)));
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_p16_inv_sqrt_dim_z(int32_t d) {
+  return ptlf_ext_p16_rsqrt(ptlf_ext_p16_of_pos_int_z(d));
+}
+
+static inline int32_t ptlf_ext_had_trib_corr_z(int32_t k) {
+  if ((k == INT32_C(0))) {
+    return INT32_C(16384);
+  } else {
+    if ((k == INT32_C(1))) {
+      return INT32_C(16605);
+    } else {
+      if ((k == INT32_C(2))) {
+        return INT32_C(16314);
+      } else {
+        if ((k == INT32_C(3))) {
+          return INT32_C(16534);
+        } else {
+          if ((k == INT32_C(4))) {
+            return INT32_C(16243);
+          } else {
+            return INT32_C(16464);
+          }
+        }
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_ptlf_select_bpw_z(int32_t b_user, int32_t rank, int32_t role) {
+  if (((!((rank == INT32_C(2)))) || (!((role == INT32_C(7)))))) {
+    return INT32_C(7);
+  } else {
+    if ((b_user < INT32_C(2))) {
+      return INT32_C(2);
+    } else {
+      if ((INT32_C(7) < b_user)) {
+        return INT32_C(7);
+      } else {
+        return b_user;
+      }
+    }
+  }
+}
+
+static inline int32_t ptlf_ext_u16_MAX(void) {
+  return INT32_C(65535);
+}
+
+static inline int32_t ptlf_ext_p16_BIAS(void) {
+  return INT32_C(16384);
+}
+
+static inline int32_t ptlf_ext_p16_CMAX(void) {
+  return INT32_C(32767);
+}
+
+static inline int32_t ptlf_ext_p16_SIGN(void) {
+  return INT32_C(32768);
 }
 
 #endif /* PTLF_EXTRACTED_H */
