@@ -311,3 +311,46 @@ Proof.
     simpl; try reflexivity.
   f_equal. apply IH.
 Qed.
+
+(* 4-row tiled FFN Gate+Up+GLU (handles arbitrary row counts including tails < 4) *)
+Fixpoint ffn_glu_tile4_pairs (f : Z -> Z -> Z) (s bw_g sc_g bw_u sc_u : Z)
+    (x : ptlf_quant_act) (pairs : list (ptlf_quant_row * ptlf_quant_row)) : list Z :=
+  match pairs with
+  | (rg0, ru0) :: (rg1, ru1) :: (rg2, ru2) :: (rg3, ru3) :: tl =>
+      f (p16_mul s (ptlf_mulmat_row bw_g sc_g rg0 x)) (p16_mul s (ptlf_mulmat_row bw_u sc_u ru0 x)) ::
+      f (p16_mul s (ptlf_mulmat_row bw_g sc_g rg1 x)) (p16_mul s (ptlf_mulmat_row bw_u sc_u ru1 x)) ::
+      f (p16_mul s (ptlf_mulmat_row bw_g sc_g rg2 x)) (p16_mul s (ptlf_mulmat_row bw_u sc_u ru2 x)) ::
+      f (p16_mul s (ptlf_mulmat_row bw_g sc_g rg3 x)) (p16_mul s (ptlf_mulmat_row bw_u sc_u ru3 x)) ::
+      ffn_glu_tile4_pairs f s bw_g sc_g bw_u sc_u x tl
+  | (rg0, ru0) :: tl =>
+      f (p16_mul s (ptlf_mulmat_row bw_g sc_g rg0 x)) (p16_mul s (ptlf_mulmat_row bw_u sc_u ru0 x)) ::
+      ffn_glu_tile4_pairs f s bw_g sc_g bw_u sc_u x tl
+  | [] => []
+  end.
+
+Definition ffn_glu_fused_tile4 (f : Z -> Z -> Z) (s : Z)
+    (Wg Wu : ptlf_quant_tensor) (x : ptlf_quant_act) : list Z :=
+  ffn_glu_tile4_pairs f s (qten_bpw Wg) (qten_scale Wg) (qten_bpw Wu) (qten_scale Wu)
+    x (combine (qten_rows Wg) (qten_rows Wu)).
+
+Lemma ffn_glu_tile4_pairs_eq : forall f s bw_g sc_g bw_u sc_u x l,
+  ffn_glu_tile4_pairs f s bw_g sc_g bw_u sc_u x l =
+  map (fun '(rg, ru) =>
+         f (p16_mul s (ptlf_mulmat_row bw_g sc_g rg x))
+           (p16_mul s (ptlf_mulmat_row bw_u sc_u ru x))) l.
+Proof.
+  intros f s bw_g sc_g bw_u sc_u x.
+  fix IH 1. intros [|[rg0 ru0] l1]; [reflexivity |].
+  destruct l1 as [|[rg1 ru1] l2]; [reflexivity |].
+  destruct l2 as [|[rg2 ru2] l3]; [reflexivity |].
+  destruct l3 as [|[rg3 ru3] l4]; [reflexivity |].
+  simpl. repeat f_equal. apply IH.
+Qed.
+
+Theorem ffn_glu_fused_tile4_eq : forall f s Wg Wu x,
+  ffn_glu_fused_tile4 f s Wg Wu x = ffn_glu_fused f s Wg Wu x.
+Proof.
+  intros f s Wg Wu x.
+  unfold ffn_glu_fused_tile4, ffn_glu_fused.
+  apply ffn_glu_tile4_pairs_eq.
+Qed.

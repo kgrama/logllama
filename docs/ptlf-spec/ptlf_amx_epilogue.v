@@ -451,3 +451,204 @@ Proof.
   intros ws xs Hw Hx.
   split; change 32767 with (Z.ones 15); rewrite Z.land_ones by lia; apply Z.mod_small; lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 6. 4x4 transpose-reduction for dot32_u8_i8_x4 (replaces 3x vphaddd)   *)
+(* --------------------------------------------------------------------- *)
+
+Definition transpose4x4_hsum
+    (a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : Z) : Z * Z * Z * Z :=
+  (* unpacklo_epi32 / unpackhi_epi32 *)
+  let t0_0 := a0 in let t0_1 := b0 in let t0_2 := a1 in let t0_3 := b1 in
+  let t1_0 := c0 in let t1_1 := d0 in let t1_2 := c1 in let t1_3 := d1 in
+  let t2_0 := a2 in let t2_1 := b2 in let t2_2 := a3 in let t2_3 := b3 in
+  let t3_0 := c2 in let t3_1 := d2 in let t3_2 := c3 in let t3_3 := d3 in
+  (* unpacklo_epi64 / unpackhi_epi64 -> 4 columns across rows 0..3 *)
+  let col0 := (t0_0, t0_1, t1_0, t1_1) in
+  let col1 := (t0_2, t0_3, t1_2, t1_3) in
+  let col2 := (t2_0, t2_1, t3_0, t3_1) in
+  let col3 := (t2_2, t2_3, t3_2, t3_3) in
+  (* 3 vector adds: (col0 + col1) + (col2 + col3) *)
+  let '(x0, x1, x2, x3) := col0 in
+  let '(y0, y1, y2, y3) := col1 in
+  let '(z0, z1, z2, z3) := col2 in
+  let '(w0, w1, w2, w3) := col3 in
+  ((x0 + y0) + (z0 + w0),
+   (x1 + y1) + (z1 + w1),
+   (x2 + y2) + (z2 + w2),
+   (x3 + y3) + (z3 + w3)).
+
+Theorem transpose4x4_hsum_exact :
+  forall a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : Z,
+  transpose4x4_hsum a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 =
+  (a0 + a1 + a2 + a3,
+   b0 + b1 + b2 + b3,
+   c0 + c1 + c2 + c3,
+   d0 + d1 + d2 + d3).
+Proof.
+  intros. unfold transpose4x4_hsum. cbv zeta iota.
+  f_equal; [f_equal; [f_equal; ring | ring] | ring].
+Qed.
+
+Theorem transpose4x4_hsum_no_overflow :
+  forall x0 x1 x2 x3 : Z,
+  Z.abs x0 <= 8 * 127 * 127 ->
+  Z.abs x1 <= 8 * 127 * 127 ->
+  Z.abs x2 <= 8 * 127 * 127 ->
+  Z.abs x3 <= 8 * 127 * 127 ->
+  -2147483648 <= x0 + x1 <= 2147483647 /\
+  -2147483648 <= x2 + x3 <= 2147483647 /\
+  Z.abs ((x0 + x1) + (x2 + x3)) <= 32 * 127 * 127 /\
+  -2147483648 <= (x0 + x1) + (x2 + x3) <= 2147483647.
+Proof.
+  intros x0 x1 x2 x3 H0 H1 H2 H3. lia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 7. Gather-free mant_poly3 term bounds & 4-wide register acc_merge     *)
+(* --------------------------------------------------------------------- *)
+
+Theorem mant_poly3_cs_no_overflow : forall dot k,
+  Z.abs dot <= 32 * 127 * 127 ->
+  0 <= k < 256 ->
+  -2147483648 <= dot * mant_poly3 k <= 2147483647 /\
+  Z.abs (Z.shiftr (dot * mant_poly3 k) 13) <= 237336 /\
+  Z.abs (Z.shiftr (dot * mant_poly3 k) 13) < 1048576.
+Proof.
+  intros dot k Hdot Hk.
+  pose proof (mant_poly3_exact_bound k Hk) as [_ Hm].
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 13) with 8192.
+  assert (Hprod : -1944254176 <= dot * mant_poly3 k <= 1944254176) by nia.
+  assert (Hlo : -237336 <= (dot * mant_poly3 k) / 8192) by (apply Z.div_le_lower_bound; lia).
+  assert (Hhi : (dot * mant_poly3 k) / 8192 <= 237336) by (apply Z.div_le_upper_bound; lia).
+  lia.
+Qed.
+
+Theorem mant_poly3_term_err_bound : forall dot k,
+  Z.abs dot <= 32 * 127 * 127 ->
+  0 <= k < 256 ->
+  Z.abs (Z.shiftr (dot * mant_poly3 k) 13 - Z.shiftr (dot * mant_ref k) 13) <= 64.
+Proof.
+  intros dot k Hdot Hk.
+  pose proof (mant_poly3_exact_bound k Hk) as [Herr _].
+  rewrite !Z.shiftr_div_pow2 by lia. change (2 ^ 13) with 8192.
+  assert (Hdiff : Z.abs (dot * mant_poly3 k - dot * mant_ref k) <= 516128).
+  { replace (dot * mant_poly3 k - dot * mant_ref k) with (dot * (mant_poly3 k - mant_ref k)) by ring.
+    rewrite Z.abs_mul. nia. }
+  set (a := dot * mant_poly3 k) in *.
+  set (b := dot * mant_ref k) in *.
+  pose proof (Z_div_mod_eq_full a 8192) as Ha.
+  pose proof (Z_div_mod_eq_full b 8192) as Hb.
+  pose proof (Z.mod_pos_bound a 8192 ltac:(lia)) as Hma.
+  pose proof (Z.mod_pos_bound b 8192 ltac:(lia)) as Hmb.
+  lia.
+Qed.
+
+(* 4-wide register-resident SIMD accumulator merge (AVX-512 / AVX2 / NEON / scalar) *)
+Definition acc_merge_x4
+    (s0 s1 s2 s3 q0 q1 q2 q3 c0 c1 c2 c3 cq0 cq1 cq2 cq3 : Z)
+    : (Z * Z) * (Z * Z) * (Z * Z) * (Z * Z) :=
+  (acc_merge_vec_step s0 q0 c0 cq0,
+   acc_merge_vec_step s1 q1 c1 cq1,
+   acc_merge_vec_step s2 q2 c2 cq2,
+   acc_merge_vec_step s3 q3 c3 cq3).
+
+Theorem acc_merge_x4_invariant :
+  forall s0 s1 s2 s3 q0 q1 q2 q3 c0 c1 c2 c3 cq0 cq1 cq2 cq3 : Z,
+  Z.abs s0 < 1048576 -> Z.abs s1 < 1048576 ->
+  Z.abs s2 < 1048576 -> Z.abs s3 < 1048576 ->
+  Z.abs c0 < 1048576 -> Z.abs c1 < 1048576 ->
+  Z.abs c2 < 1048576 -> Z.abs c3 < 1048576 ->
+  let '(r0, r1, r2, r3) := acc_merge_x4 s0 s1 s2 s3 q0 q1 q2 q3 c0 c1 c2 c3 cq0 cq1 cq2 cq3 in
+  Z.abs (fst r0) < 1048576 /\ Z.abs (fst r1) < 1048576 /\
+  Z.abs (fst r2) < 1048576 /\ Z.abs (fst r3) < 1048576.
+Proof.
+  intros. unfold acc_merge_x4.
+  repeat split; apply acc_merge_vec_step_invariant; assumption.
+Qed.
+
+(* Attention V-accumulation term bound: |vq| <= 127, m127 = 127 * mant_poly3 k *)
+Theorem v_acc_term_no_overflow : forall vq k,
+  Z.abs vq <= 127 ->
+  0 <= k < 256 ->
+  0 <= 127 * mant_poly3 k <= 478409 /\
+  -2147483648 <= vq * (127 * mant_poly3 k) <= 2147483647 /\
+  Z.abs (Z.shiftr (vq * (127 * mant_poly3 k)) 13) <= 7417 /\
+  Z.abs (Z.shiftr (vq * (127 * mant_poly3 k)) 13) < 1048576.
+Proof.
+  intros vq k Hvq Hk.
+  pose proof (mant_poly3_exact_bound k Hk) as [_ Hm].
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 13) with 8192.
+  assert (Hm127 : 0 <= 127 * mant_poly3 k <= 478409) by nia.
+  assert (Hprod : -60757943 <= vq * (127 * mant_poly3 k) <= 60757943) by nia.
+  assert (Hlo : -7417 <= (vq * (127 * mant_poly3 k)) / 8192) by (apply Z.div_le_lower_bound; lia).
+  assert (Hhi : (vq * (127 * mant_poly3 k)) / 8192 <= 7417) by (apply Z.div_le_upper_bound; lia).
+  lia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 8. 8-wide AVX2 (__m256i) register-resident accumulator (acc_merge_x8) *)
+(* --------------------------------------------------------------------- *)
+
+Definition acc_merge_x8
+    (s0 s1 s2 s3 s4 s5 s6 s7 q0 q1 q2 q3 q4 q5 q6 q7
+     c0 c1 c2 c3 c4 c5 c6 c7 cq0 cq1 cq2 cq3 cq4 cq5 cq6 cq7 : Z) :=
+  (acc_merge_x4 s0 s1 s2 s3 q0 q1 q2 q3 c0 c1 c2 c3 cq0 cq1 cq2 cq3,
+   acc_merge_x4 s4 s5 s6 s7 q4 q5 q6 q7 c4 c5 c6 c7 cq4 cq5 cq6 cq7).
+
+Theorem acc_merge_x8_invariant :
+  forall s0 s1 s2 s3 s4 s5 s6 s7 q0 q1 q2 q3 q4 q5 q6 q7
+         c0 c1 c2 c3 c4 c5 c6 c7 cq0 cq1 cq2 cq3 cq4 cq5 cq6 cq7 : Z,
+  Z.abs s0 < 1048576 -> Z.abs s1 < 1048576 -> Z.abs s2 < 1048576 -> Z.abs s3 < 1048576 ->
+  Z.abs s4 < 1048576 -> Z.abs s5 < 1048576 -> Z.abs s6 < 1048576 -> Z.abs s7 < 1048576 ->
+  Z.abs c0 < 1048576 -> Z.abs c1 < 1048576 -> Z.abs c2 < 1048576 -> Z.abs c3 < 1048576 ->
+  Z.abs c4 < 1048576 -> Z.abs c5 < 1048576 -> Z.abs c6 < 1048576 -> Z.abs c7 < 1048576 ->
+  let '((r0, r1, r2, r3), (r4, r5, r6, r7)) :=
+    acc_merge_x8 s0 s1 s2 s3 s4 s5 s6 s7 q0 q1 q2 q3 q4 q5 q6 q7
+                 c0 c1 c2 c3 c4 c5 c6 c7 cq0 cq1 cq2 cq3 cq4 cq5 cq6 cq7 in
+  Z.abs (fst r0) < 1048576 /\ Z.abs (fst r1) < 1048576 /\
+  Z.abs (fst r2) < 1048576 /\ Z.abs (fst r3) < 1048576 /\
+  Z.abs (fst r4) < 1048576 /\ Z.abs (fst r5) < 1048576 /\
+  Z.abs (fst r6) < 1048576 /\ Z.abs (fst r7) < 1048576.
+Proof.
+  intros. unfold acc_merge_x8, acc_merge_x4.
+  repeat split; apply acc_merge_vec_step_invariant; assumption.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 9. Fused FWHT32 int32 -> signed int8 quantization (zero int32 OV)     *)
+(* --------------------------------------------------------------------- *)
+
+Definition rot32_quant_rec (max_abs : Z) : Z :=
+  (127 * 32768 + Z.shiftr max_abs 1) / max_abs.
+
+Definition rot32_quant_mag (abs_x rec : Z) : Z :=
+  Z.min 127 (Z.shiftr (abs_x * rec + 16384) 15).
+
+Theorem rot32_i32_quant_no_overflow : forall abs_x max_abs,
+  1 <= max_abs <= 120544 ->
+  0 <= abs_x <= max_abs ->
+  let rec := rot32_quant_rec max_abs in
+  0 <= rec <= 4161536 /\
+  0 <= abs_x * rec <= 4221808 /\
+  0 <= abs_x * rec + 16384 <= 4238192 /\
+  0 <= rot32_quant_mag abs_x rec <= 127.
+Proof.
+  intros abs_x max_abs Hmax Hx. cbv zeta.
+  unfold rot32_quant_rec, rot32_quant_mag.
+  rewrite !Z.shiftr_div_pow2 by lia. change (2 ^ 1) with 2. change (2 ^ 15) with 32768.
+  assert (Hhalf : 0 <= max_abs / 2 <= 60272).
+  { split; [apply Z.div_le_lower_bound; lia | apply Z.div_le_upper_bound; lia]. }
+  assert (Hrec_lo : 0 <= (127 * 32768 + max_abs / 2) / max_abs) by (apply Z.div_le_lower_bound; lia).
+  assert (Hrec_hi : (127 * 32768 + max_abs / 2) / max_abs <= 4161536).
+  { apply Z.div_le_upper_bound; [lia |].
+    destruct (Z.eq_dec max_abs 1) as [-> | Hne]; [replace (1 / 2) with 0 by reflexivity; lia | lia]. }
+  assert (Hmul_ub : max_abs * ((127 * 32768 + max_abs / 2) / max_abs) <= 127 * 32768 + max_abs / 2).
+  { pose proof (Z_div_mod_eq_full (127 * 32768 + max_abs / 2) max_abs) as Hdm.
+    pose proof (Z.mod_pos_bound (127 * 32768 + max_abs / 2) max_abs ltac:(lia)) as Hm.
+    lia. }
+  assert (Hprod : 0 <= abs_x * ((127 * 32768 + max_abs / 2) / max_abs) <= 4221808) by nia.
+  assert (Hq_lo : 0 <= (abs_x * ((127 * 32768 + max_abs / 2) / max_abs) + 16384) / 32768)
+    by (apply Z.div_le_lower_bound; lia).
+  lia.
+Qed.

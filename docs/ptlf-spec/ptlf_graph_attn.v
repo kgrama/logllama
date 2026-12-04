@@ -299,3 +299,26 @@ Proof.
   intros alpha q. induction q as [|x xs IH]; intros [|y ys]; cbn [map dot_Z]; try lia.
   rewrite IH. ring.
 Qed.
+
+(* 4-lane tiled V-accumulation over head dimension (with arbitrary tail < 4):
+   processing 4 lanes per step via SIMD acc_merge_x4 is bit-for-bit identical
+   to scalar per-element accumulation. *)
+Fixpoint attn_v_tile4 {A B : Type} (step : A -> B) (xs : list A) : list B :=
+  match xs with
+  | a0 :: a1 :: a2 :: a3 :: tl =>
+      step a0 :: step a1 :: step a2 :: step a3 :: attn_v_tile4 step tl
+  | a0 :: tl =>
+      step a0 :: attn_v_tile4 step tl
+  | [] => []
+  end.
+
+Theorem attn_v_tile4_eq : forall {A B : Type} (step : A -> B) (xs : list A),
+  attn_v_tile4 step xs = map step xs.
+Proof.
+  intros A B step.
+  fix IH 1. intros [|a0 l1]; [reflexivity |].
+  destruct l1 as [|a1 l2]; [reflexivity |].
+  destruct l2 as [|a2 l3]; [reflexivity |].
+  destruct l3 as [|a3 l4]; [reflexivity |].
+  simpl. do 4 f_equal. apply IH.
+Qed.

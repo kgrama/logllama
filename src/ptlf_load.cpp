@@ -8,9 +8,34 @@
 #include "../ggml/src/ptlf/ptlf_loader.h"
 
 #include <cstdlib>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+// Drop interior pages of a packed 16-bit weight tensor from RSS (safe for both mmap and --no-mmap)
+static inline void ptlf_release_tensor_rss(const struct ggml_tensor * t, const struct ggml_tensor * keep_t) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    if (!t || !t->data || t == keep_t) return;
+    const size_t nbytes = ggml_nbytes(t);
+    const long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0 || nbytes < (size_t) ps * 2) return;
+    const uintptr_t page = (uintptr_t) ps;
+    const uintptr_t addr = (uintptr_t) t->data;
+    const uintptr_t p_start = (addr + page - 1) & ~(page - 1);
+    const uintptr_t p_end   = (addr + nbytes) & ~(page - 1);
+    if (p_end > p_start) {
+        madvise((void *) p_start, (size_t) (p_end - p_start), MADV_DONTNEED);
+    }
+#else
+    (void) t;
+    (void) keep_t;
+#endif
+}
 
 static inline const uint16_t * ptlf_load_1d_p16(const struct ggml_tensor * t) {
     if (!t || !t->data) return nullptr;
@@ -153,6 +178,9 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             pm->output_w_raw = ptlf_wrap_native_2d(out_t);
             if (pm->bpw_user > 0) {
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
+                if (!tied_output) {
+                    ptlf_release_tensor_rss(out_t, model.tok_embd);
+                }
             }
             pm->layers = (ptlf_packed_layer_t *) calloc((size_t) pm->n_layer, sizeof(ptlf_packed_layer_t));
             for (int l = 0; l < pm->n_layer; ++l) {
@@ -319,6 +347,39 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                         } else {
                             ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
                         }
+                    }
+                    // Release 16-bit source weight pages from RSS once this layer is packed
+                    if (dst_l.is_recr) {
+                        ptlf_release_tensor_rss(src_l.wqkv_z,             model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.wqkv,               model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.wqkv_gate,          model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ssm_beta_alpha_cat, model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ssm_beta,           model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ssm_alpha,          model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ssm_out,            model.tok_embd);
+                    } else {
+                        ptlf_release_tensor_rss(src_l.wq, model.tok_embd);
+                        if (dst_l.kv_src_layer < 0) {
+                            ptlf_release_tensor_rss(src_l.wk, model.tok_embd);
+                            if (wv_t != src_l.wk) ptlf_release_tensor_rss(wv_t, model.tok_embd);
+                        }
+                        ptlf_release_tensor_rss(src_l.wo, model.tok_embd);
+                    }
+                    if (dst_l.n_expert > 0) {
+                        ptlf_release_tensor_rss(src_l.ffn_gate_inp,   model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_gate_exps,  model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_up_exps,    model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_down_exps,  model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_gate,       model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_up,         model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_down,       model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_gate_shexp, model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_up_shexp,   model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_down_shexp, model.tok_embd);
+                    } else {
+                        ptlf_release_tensor_rss(src_l.ffn_gate, model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_up,   model.tok_embd);
+                        ptlf_release_tensor_rss(src_l.ffn_down, model.tok_embd);
                     }
                 } else if (!dst_l.is_recr && dst_l.n_head_kv > 0) {
                     if (dst_l.kv_src_layer >= 0) {

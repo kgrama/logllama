@@ -728,3 +728,192 @@ Proof.
   rewrite rot_vscale, IH by exact Htl.
   reflexivity.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 9. Integer 5-stage radix-2 FWHT32 for SIMD fixed-point rotation       *)
+(* --------------------------------------------------------------------- *)
+
+From Stdlib Require Import ZArith.
+Local Open Scope Z_scope.
+
+Fixpoint vadd_Z (u w : list Z) : list Z :=
+  match u, w with
+  | a :: u', b :: w' => (a + b) :: vadd_Z u' w'
+  | _, _ => []
+  end.
+
+Fixpoint vsub_Z (u w : list Z) : list Z :=
+  match u, w with
+  | a :: u', b :: w' => (a - b) :: vsub_Z u' w'
+  | _, _ => []
+  end.
+
+Fixpoint vscale_Z (s : Z) (v : list Z) : list Z :=
+  match v with
+  | [] => []
+  | a :: v' => (s * a) :: vscale_Z s v'
+  end.
+
+Fixpoint fwht_Z (k : nat) (v : list Z) : list Z :=
+  match k with
+  | O => v
+  | S k' =>
+      let h := Nat.pow 2 k' in
+      let a := firstn h v in
+      let b := skipn h v in
+      fwht_Z k' (vadd_Z a b) ++ fwht_Z k' (vsub_Z a b)
+  end.
+
+(* One butterfly stage with stride h across consecutive 2*h blocks *)
+Fixpoint fwht_stage_Z (fuel h : nat) (v : list Z) : list Z :=
+  match fuel with
+  | O => []
+  | S fuel' =>
+      match v with
+      | [] => []
+      | _ =>
+          let a := firstn h v in
+          let b := firstn h (skipn h v) in
+          let rest := skipn (h + h) v in
+          vadd_Z a b ++ vsub_Z a b ++ fwht_stage_Z fuel' h rest
+      end
+  end.
+
+(* Explicit 5-stage SIMD butterfly (strides 16, 8, 4, 2, 1) on 32 int32s *)
+Definition fwht32_simd_Z (v : list Z) : list Z :=
+  let s1 := fwht_stage_Z 1 16 v in
+  let s2 := fwht_stage_Z 2 8 s1 in
+  let s3 := fwht_stage_Z 4 4 s2 in
+  let s4 := fwht_stage_Z 8 2 s3 in
+  fwht_stage_Z 16 1 s4.
+
+Lemma vadd_Z_length : forall u w,
+  length u = length w -> length (vadd_Z u w) = length u.
+Proof.
+  induction u as [|a u' IH]; intros [|b w'] H; simpl in *; try discriminate; [reflexivity | f_equal; apply IH; lia].
+Qed.
+
+Lemma vsub_Z_length : forall u w,
+  length u = length w -> length (vsub_Z u w) = length u.
+Proof.
+  induction u as [|a u' IH]; intros [|b w'] H; simpl in *; try discriminate; [reflexivity | f_equal; apply IH; lia].
+Qed.
+
+Lemma vadd_Z_scale : forall s u w,
+  vadd_Z (vscale_Z s u) (vscale_Z s w) = vscale_Z s (vadd_Z u w).
+Proof.
+  intros s u. induction u as [|a u' IH]; intros [|b w']; simpl; try reflexivity.
+  f_equal; [ring | apply IH].
+Qed.
+
+Lemma vsub_Z_scale : forall s u w,
+  vsub_Z (vscale_Z s u) (vscale_Z s w) = vscale_Z s (vsub_Z u w).
+Proof.
+  intros s u. induction u as [|a u' IH]; intros [|b w']; simpl; try reflexivity.
+  f_equal; [ring | apply IH].
+Qed.
+
+Lemma firstn_vscale_Z : forall n s v,
+  firstn n (vscale_Z s v) = vscale_Z s (firstn n v).
+Proof.
+  induction n as [|n IH]; intros s [|a v']; simpl; try reflexivity.
+  f_equal. apply IH.
+Qed.
+
+Lemma skipn_vscale_Z : forall n s v,
+  skipn n (vscale_Z s v) = vscale_Z s (skipn n v).
+Proof.
+  induction n as [|n IH]; intros s [|a v']; simpl; try reflexivity.
+  apply IH.
+Qed.
+
+Lemma vscale_Z_app : forall s u w,
+  vscale_Z s (u ++ w) = vscale_Z s u ++ vscale_Z s w.
+Proof.
+  intros s u w. induction u as [|a u' IH]; simpl; [reflexivity | f_equal; exact IH].
+Qed.
+
+(* Common-scale factoring: FWHT over Z commutes with scalar multiplication *)
+Theorem fwht_Z_scale_factor_exact : forall k s v,
+  fwht_Z k (vscale_Z s v) = vscale_Z s (fwht_Z k v).
+Proof.
+  induction k as [|k' IH]; intros s v; simpl; [reflexivity |].
+  rewrite firstn_vscale_Z, skipn_vscale_Z, vadd_Z_scale, vsub_Z_scale.
+  rewrite !IH, vscale_Z_app. reflexivity.
+Qed.
+
+Lemma Forall_vadd_Z : forall B u w,
+  Forall (fun x => Z.abs x <= B) u ->
+  Forall (fun x => Z.abs x <= B) w ->
+  Forall (fun x => Z.abs x <= 2 * B) (vadd_Z u w).
+Proof.
+  intros B u. induction u as [|a u' IH]; intros [|b w'] Hu Hw; cbn [vadd_Z]; try exact (Forall_nil _).
+  inversion Hu as [|? ? Ha Hu']; subst.
+  inversion Hw as [|? ? Hb Hw']; subst.
+  constructor; [lia | apply IH; assumption].
+Qed.
+
+Lemma Forall_vsub_Z : forall B u w,
+  Forall (fun x => Z.abs x <= B) u ->
+  Forall (fun x => Z.abs x <= B) w ->
+  Forall (fun x => Z.abs x <= 2 * B) (vsub_Z u w).
+Proof.
+  intros B u. induction u as [|a u' IH]; intros [|b w'] Hu Hw; cbn [vsub_Z]; try exact (Forall_nil _).
+  inversion Hu as [|? ? Ha Hu']; subst.
+  inversion Hw as [|? ? Hb Hw']; subst.
+  constructor; [lia | apply IH; assumption].
+Qed.
+
+Lemma Forall_firstn : forall A (P : A -> Prop) n l,
+  Forall P l -> Forall P (firstn n l).
+Proof.
+  intros A P n. induction n as [|n IH]; intros [|a l'] H; simpl; try exact (Forall_nil _).
+  inversion H; subst. constructor; [assumption | apply IH; assumption].
+Qed.
+
+Lemma Forall_skipn : forall A (P : A -> Prop) n l,
+  Forall P l -> Forall P (skipn n l).
+Proof.
+  intros A P n. induction n as [|n IH]; intros [|a l'] H; simpl; try assumption; try exact (Forall_nil _).
+  inversion H; subst. apply IH; assumption.
+Qed.
+
+(* Overflow bound: |x_i| <= B -> every output of fwht_Z k satisfies |y_j| <= 2^k * B *)
+Theorem fwht_Z_bound : forall k B v,
+  Forall (fun x => Z.abs x <= B) v ->
+  Forall (fun y => Z.abs y <= Z.of_nat (Nat.pow 2 k) * B) (fwht_Z k v).
+Proof.
+  induction k as [|k' IH]; intros B v Hv; cbn [fwht_Z].
+  - eapply Forall_impl; [| exact Hv]. intros x Hx. change (Z.of_nat (Nat.pow 2 0)) with 1. rewrite Z.mul_1_l. exact Hx.
+  - apply Forall_app; split.
+    + eapply Forall_impl; [| apply IH; apply Forall_vadd_Z; [apply Forall_firstn | apply Forall_skipn]; exact Hv].
+      intros y Hy. rewrite Nat.pow_succ_r', Nat2Z.inj_mul. change (Z.of_nat 2) with 2.
+      replace (2 * Z.of_nat (Nat.pow 2 k') * B) with (Z.of_nat (Nat.pow 2 k') * (2 * B)) by ring. exact Hy.
+    + eapply Forall_impl; [| apply IH; apply Forall_vsub_Z; [apply Forall_firstn | apply Forall_skipn]; exact Hv].
+      intros y Hy. rewrite Nat.pow_succ_r', Nat2Z.inj_mul. change (Z.of_nat 2) with 2.
+      replace (2 * Z.of_nat (Nat.pow 2 k') * B) with (Z.of_nat (Nat.pow 2 k') * (2 * B)) by ring. exact Hy.
+Qed.
+
+(* Concrete int32 no-overflow bound for 32-element PTLF fixed-point FWHT:
+   each input |x_i| <= 3767 -> every output |y_j| <= 32 * 3767 = 120544 << 2^31. *)
+Theorem fwht32_i32_no_overflow : forall v,
+  Forall (fun x => Z.abs x <= 3767) v ->
+  Forall (fun y => Z.abs y <= 120544 /\ -2147483648 <= y <= 2147483647) (fwht_Z 5 v).
+Proof.
+  intros v Hv.
+  pose proof (fwht_Z_bound 5 3767 v Hv) as Hb.
+  eapply Forall_impl; [| exact Hb].
+  intros y Hy. change (Z.of_nat (Nat.pow 2 5) * 3767) with 120544 in Hy.
+  split; [exact Hy | apply Z.abs_le in Hy; lia].
+Qed.
+
+(* Exact equivalence of 5-stage iterative SIMD butterfly to recursive fwht_Z 5 *)
+Theorem fwht32_stage5_equiv : forall
+  x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15
+  x16 x17 x18 x19 x20 x21 x22 x23 x24 x25 x26 x27 x28 x29 x30 x31 : Z,
+  let v := [x0; x1; x2; x3; x4; x5; x6; x7; x8; x9; x10; x11; x12; x13; x14; x15;
+            x16; x17; x18; x19; x20; x21; x22; x23; x24; x25; x26; x27; x28; x29; x30; x31] in
+  fwht32_simd_Z v = fwht_Z 5 v.
+Proof.
+  intros. vm_compute. reflexivity.
+Qed.
