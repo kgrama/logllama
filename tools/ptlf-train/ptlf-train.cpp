@@ -133,7 +133,9 @@ static int ptlf_save_checkpoint_gguf(const char * src_path, const char * dst_pat
     int ok = 1;
     ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "token_embd.weight",  &tm->tok_embd,    row_buf);
     ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "output_norm.weight", &tm->output_norm, row_buf);
-    ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "output.weight",      &tm->output_w,    row_buf);
+    if (!tm->tied_out) {
+        ok &= ptlf_write_param_to_gguf(fp, gctx, data_off, "output.weight",  &tm->output_w,    row_buf);
+    }
 
     char tname[128];
     for (int l = 0; l < tm->n_layer && ok; ++l) {

@@ -143,10 +143,10 @@ Section Gemma4PTLF16.
 
 Open Scope Z_scope.
 
-Definition P16_G4_TWO       : Z := 16667. (* 2.0 *)
-Definition P16_G4_HALF      : Z := 16083. (* 0.5 *)
-Definition P16_G4_SQRT_2_PI : Z := 16271. (* sqrt(2 / pi) *)
-Definition P16_G4_GELU_C    : Z := 15071. (* 0.044715 *)
+Definition P16_G4_TWO       : Z := 16675. (* 2.0 *)
+Definition P16_G4_HALF      : Z := 16093. (* 0.5 *)
+Definition P16_G4_SQRT_2_PI : Z := 16289. (* sqrt(2 / pi) *)
+Definition P16_G4_GELU_C    : Z := 15079. (* 0.044715 *)
 
 Theorem p16_g4_constants_valid :
   1 <= P16_G4_GELU_C < P16_G4_HALF /\

@@ -286,13 +286,21 @@ Definition fn_d_of_pos_int : cdecl :=
     cif (cle (cv "n") (ci 0)) [cret (ci 0)];
     cif (ceq (cv "n") (ci 1)) [cret (cv "PTLF_ONE16")];
     clet CT_I32 "q" (ci 0);
-    CS_While (cge (cv "n") (ci 16384)) [
-      cset (cv "n") (cshr (cmul (cshr (cv "n") (ci 4)) (ci 2227)) (ci 8));
+    CS_While (cge (cv "n") (ci 8388608)) [
+      cset (cv "n") (cmul (cshr (cv "n") (ci 12)) (ci 2227));
+      CS_Expr (cpreinc (cv "q"))
+    ];
+    CS_While (cge (cv "n") (ci 32768)) [
+      cset (cv "n") (cshr (cadd (cmul (cshr (cv "n") (ci 4)) (ci 2227)) (ci 128)) (ci 8));
+      CS_Expr (cpreinc (cv "q"))
+    ];
+    CS_While (cge (cv "n") (ci 4096)) [
+      cset (cv "n") (cshr (cadd (cmul (cv "n") (ci 2227)) (ci 2048)) (ci 12));
       CS_Expr (cpreinc (cv "q"))
     ];
     clet CT_I32 "s" (cshl (cv "n") (ci 11));
     CS_While (cge (cv "s") (ci 3767)) [
-      cset (cv "s") (cshr (cmul (cshr (cv "s") (ci 4)) (ci 2227)) (ci 8));
+      cset (cv "s") (cshr (cadd (cmul (cshr (cv "s") (ci 4)) (ci 2227)) (ci 128)) (ci 8));
       CS_Expr (cpreinc (cv "q"))
     ];
     cret (ccall "ptlf_d_encode_mant" [ci 0; cv "q"; cshl (cv "s") (ci 11)])

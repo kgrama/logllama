@@ -143,7 +143,8 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 pm->altup_proj_raw        = ptlf_wrap_native_3d(model.altup_proj);
                 pm->altup_unembd_proj_raw = ptlf_wrap_native_3d(model.altup_unembd_proj);
             }
-            const ggml_tensor * out_t = model.output ? model.output : model.tok_embd;
+            const bool tied_output = (!model.output || model.output == model.tok_embd || strcmp(model.output->name, "token_embd.weight") == 0);
+            const ggml_tensor * out_t = tied_output ? model.tok_embd : model.output;
             pm->output_w_raw = ptlf_wrap_native_2d(out_t);
             if (pm->bpw_user > 0) {
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
@@ -329,9 +330,10 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
     inp_tok->tokens = t_tokens;
     llm->res->add_input(std::move(inp_tok));
     ggml_tensor * t_pos = llm->build_inp_pos();
+    ggml_tensor * t_out_ids = llm->build_inp_out_ids();
     llm->res->t_logits = (pm->bpw_user > 0)
-        ? ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs)
-        : ptlf_llama_build_native_graph(llm->ctx0, pm, t_tokens, t_pos, llm->n_tokens, llm->n_outputs);
+        ? ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, t_out_ids, llm->n_tokens, llm->n_outputs)
+        : ptlf_llama_build_native_graph(llm->ctx0, pm, t_tokens, t_pos, t_out_ids, llm->n_tokens, llm->n_outputs);
     llm->build_logits();
     llm->res->set_outputs(params);
     return llm->res->get_gf();

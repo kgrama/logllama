@@ -44,8 +44,9 @@ static void quant_act_1blk(int B_act, const uint16_t * a, size_t n,
     ab->len = (uint8_t)n;
     ab->scale = max_r_vec(rot, n);
     for (size_t i = 0; i < n; ++i) {
-        ab->qs[i] = m32_quant_elem(B_act, ab->scale, rot[i]);
-        rhat[i] = m32_dequant_elem(B_act, ab->scale, ab->qs[i]);
+        ptlf_m32_elem_t q = m32_quant_elem(B_act, ab->scale, rot[i]);
+        ab->qs[i] = m32_pack_u8(q);
+        rhat[i] = m32_dequant_elem(B_act, ab->scale, q);
         res[i] = p16_sub(rot[i], rhat[i]);
     }
     uint16_t cs = max_r_vec(res, n);
@@ -262,16 +263,19 @@ int main(void) {
 
     /* 9. SIMD ptlf_m32_mixed_rel_prod_vec bit-for-bit vs scalar across B=2..7 */
     ptlf_m32_elem_t ws32[32], as32[32];
+    uint8_t ws32_u8[32], as32_u8[32];
     uint16_t simd_out[32];
     for (size_t i = 0; i < 32; ++i) {
         ws32[i].neg = (uint8_t) (i & 1);
         ws32[i].mag = (uint8_t) (i % 4);
         as32[i].neg = (uint8_t) ((i >> 1) & 1);
         as32[i].mag = (uint8_t) ((i + 1) % 4);
+        ws32_u8[i] = m32_pack_u8(ws32[i]);
+        as32_u8[i] = m32_pack_u8(as32[i]);
     }
     for (int Bw = 2; Bw <= 7; ++Bw) {
         for (int Ba = 2; Ba <= 7; ++Ba) {
-            ptlf_m32_mixed_rel_prod_vec(simd_out, Bw, Ba, ws32, as32, 32);
+            ptlf_m32_mixed_rel_prod_vec(simd_out, Bw, Ba, ws32_u8, as32_u8, 32);
             for (size_t i = 0; i < 32; ++i) {
                 check_eq_u16("ptlf_m32_mixed_rel_prod_vec", (size_t)(Bw * 100 + Ba) * 32 + i,
                              simd_out[i], m32_mixed_rel_prod(Bw, Ba, ws32[i], as32[i]));

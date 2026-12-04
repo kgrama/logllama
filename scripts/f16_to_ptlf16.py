@@ -25,6 +25,12 @@ FLOAT_TYPES = (
 )
 
 
+def decode_bf16(data: np.ndarray, shape: np.ndarray) -> np.ndarray:
+    u16 = np.frombuffer(data.tobytes(), dtype=np.uint16).reshape(tuple(reversed(shape)))
+    u32 = u16.astype(np.uint32) << 16
+    return u32.view(np.float32)
+
+
 def encode_ptlf16(arr: np.ndarray) -> np.ndarray:
     x = arr.astype(np.float64, copy=False)
     out = np.zeros(x.shape, dtype=np.uint16)
@@ -46,7 +52,9 @@ def convert(src: str, dst: str) -> None:
         if not key.startswith("GGUF.") and key != "general.architecture":
             writer.add_key_value(key, field.contents(), field.types[0])
     for t in reader.tensors:
-        if t.tensor_type in FLOAT_TYPES:
+        if t.tensor_type == gguf.GGMLQuantizationType.BF16:
+            writer.add_tensor(t.name, encode_ptlf16(decode_bf16(t.data, t.shape)), raw_dtype=gguf.GGMLQuantizationType.PTLF16)
+        elif t.tensor_type in FLOAT_TYPES:
             writer.add_tensor(t.name, encode_ptlf16(t.data), raw_dtype=gguf.GGMLQuantizationType.PTLF16)
         else:
             writer.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)

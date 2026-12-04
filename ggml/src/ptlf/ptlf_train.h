@@ -16,33 +16,105 @@
 #include "ptlf_cuda_runtime.h"
 #endif
 // Pure-PTLF16 sin/cos on reduced angle in [-pi, pi]
+static inline uint32_t p16_angle_abs_q16_mod2pi(uint16_t theta) {
+    uint16_t r = p16_code_r(theta);
+    if ((r == 0)) {
+        return 0u;
+    }
+    int32_t q = (((int32_t)((r >> 8))) - 64);
+    int32_t k = ((int32_t)((r & 255)));
+    const int32_t * mant = p16_mant_table();
+    uint32_t rem = (((uint32_t)(mant[k])) << 5);
+    if ((q < 0)) {
+        int32_t steps = (-q);
+        for (int i = 0; (i < steps); (++i)) {
+            uint32_t a = (rem >> 16);
+            uint32_t b = (rem & 65535u);
+            rem = ((a * 35631u) + (((b * 35631u) + 32768u) >> 16));
+            if ((rem == 0u)) {
+                break;
+            }
+        }
+    } else {
+        for (int i = 0; (i < q); (++i)) {
+            if ((rem >= 2147483648u)) {
+                rem = (rem % 411775u);
+            }
+            uint32_t a = (rem >> 16);
+            uint32_t b = (rem & 65535u);
+            rem = (((rem + (a * 55003u)) + (((b * 55003u) + 32768u) >> 16)) + ((a * 32550u) >> 16));
+        }
+    }
+    return (rem % 411775u);
+}
+static inline uint16_t p16_from_q15(int32_t val) {
+    if ((val == 0)) {
+        return 0;
+    }
+    int neg = (val < 0);
+    int32_t av = (neg ? (-val) : val);
+    if ((av >= 32768)) {
+        return (neg ? p16_neg(PTLF_ONE16) : PTLF_ONE16);
+    }
+    uint16_t mag = p16_div(p16_of_pos_int(av), 20753);
+    return (neg ? p16_neg(mag) : mag);
+}
 static inline uint16_t p16_reduce_angle(uint16_t theta) {
-    const uint16_t pi = 16865;
-    const uint16_t twopi = 17156;
-    const uint16_t inv2pi = 15612;
-    uint16_t q = p16_mul(theta, inv2pi);
-    int neg_q = p16_code_neg(q);
-    uint16_t aq = p16_code_r(q);
-    // Subtract integer multiples of 2*pi when |theta| > pi
-    uint16_t t = theta;
-    while ((!p16_le_signed(t, pi))) {
-        t = p16_sub(t, twopi);
+    uint32_t rem = p16_angle_abs_q16_mod2pi(theta);
+    int32_t srem = ((rem > 205887u) ? (((int32_t)(rem)) - 411775) : ((int32_t)(rem)));
+    if (p16_code_neg(theta)) {
+        srem = (-srem);
     }
-    while ((!p16_le_signed(p16_neg(pi), t))) {
-        t = p16_add(t, twopi);
+    if ((srem == 0)) {
+        return 0;
     }
-    ((void)(neg_q));
-    ((void)(aq));
-    return t;
+    int neg = (srem < 0);
+    int32_t av = (neg ? (-srem) : srem);
+    uint16_t mag = p16_div(p16_of_pos_int(av), 21044);
+    return (neg ? p16_neg(mag) : mag);
 }
 static inline void p16_sincos(uint16_t theta, uint16_t * out_sin, uint16_t * out_cos) {
-    uint16_t t = p16_reduce_angle(theta);
-    uint16_t t2 = p16_mul(t, t);
-    uint16_t t3 = p16_mul(t2, t);
-    uint16_t t4 = p16_mul(t2, t2);
-    uint16_t t5 = p16_mul(t4, t);
-    (*out_cos) = p16_add(p16_sub(PTLF_ONE16, p16_mul(t2, 16093)), p16_mul(t4, 15049));
-    (*out_sin) = p16_add(p16_sub(t, p16_mul(t3, 15631)), p16_mul(t5, 14373));
+    if ((p16_code_r(theta) == 0)) {
+        (*out_sin) = 0;
+        (*out_cos) = PTLF_ONE16;
+        return;
+    }
+    int neg = p16_code_neg(theta);
+    uint32_t rem = p16_angle_abs_q16_mod2pi(theta);
+    uint32_t quad_u = ((rem + 51472u) / 102944u);
+    int32_t u_q16 = (((int32_t)(rem)) - ((int32_t)((quad_u * 102944u))));
+    int32_t u = (u_q16 >> 1);
+    uint32_t quad = (quad_u & 3u);
+    int32_t u2 = ((u * u) >> 15);
+    int32_t u4 = ((u2 * u2) >> 15);
+    int32_t c_q15 = ((32768 - (u2 >> 1)) + (u4 / 24));
+    int32_t u3 = ((u * u2) >> 15);
+    int32_t u5 = ((u * u4) >> 15);
+    int32_t s_q15 = ((u - (u3 / 6)) + (u5 / 120));
+    int32_t sn = 0;
+    int32_t cs = 32768;
+    if ((quad == 0u)) {
+        sn = s_q15;
+        cs = c_q15;
+    } else {
+        if ((quad == 1u)) {
+            sn = c_q15;
+            cs = (-s_q15);
+        } else {
+            if ((quad == 2u)) {
+                sn = (-s_q15);
+                cs = (-c_q15);
+            } else {
+                sn = (-c_q15);
+                cs = s_q15;
+            }
+        }
+    }
+    if (neg) {
+        sn = (-sn);
+    }
+    (*out_sin) = p16_from_q15(sn);
+    (*out_cos) = p16_from_q15(cs);
 }
 // Cross-entropy loss + gradient w.r.t. logits in pure PTLF16.
 static inline uint16_t ptlf_p16_cross_entropy_grad(uint16_t * dlogits, const uint16_t * logits, const int32_t * targets, size_t n_tokens, size_t n_vocab) {
@@ -527,10 +599,22 @@ static inline void ptlf_train_fill_rope_angles(uint16_t * angles, int32_t pos, i
         angles[(i + 1)] = s;
     }
 }
-static inline void ptlf_p16_rope_fwd(uint16_t * dst, const uint16_t * x, const int32_t * pos, int head_dim, int n_heads, uint16_t freq_base_p16, int rope_type, size_t n_tokens) {
+static inline void ptlf_train_fill_rope_angles_ex(uint16_t * angles, int32_t pos, int head_dim, uint16_t freq_base_p16, const uint32_t * rope_step, const uint16_t * sin_qtr) {
+    if (((rope_step != NULL) && (sin_qtr != NULL))) {
+        int half = (head_dim / 2);
+        uint32_t pos_u = ((uint32_t)(pos));
+        for (int j = 0; (j < half); (++j)) {
+            uint32_t ang = (pos_u * rope_step[j]);
+            ptlf_bam_sincos_p16(ang, sin_qtr, (&angles[(2 * j)]), (&angles[((2 * j) + 1)]));
+        }
+        return;
+    }
+    ptlf_train_fill_rope_angles(angles, pos, head_dim, freq_base_p16);
+}
+static inline void ptlf_p16_rope_fwd_ex(uint16_t * dst, const uint16_t * x, const int32_t * pos, int head_dim, int n_heads, uint16_t freq_base_p16, int rope_type, size_t n_tokens, const uint32_t * rope_step, const uint16_t * sin_qtr) {
     uint16_t * angles = ((uint16_t *)(malloc((((size_t)(head_dim)) * sizeof(uint16_t)))));
     for (size_t t = 0; (t < n_tokens); (++t)) {
-        ptlf_train_fill_rope_angles(angles, pos[t], head_dim, freq_base_p16);
+        ptlf_train_fill_rope_angles_ex(angles, pos[t], head_dim, freq_base_p16, rope_step, sin_qtr);
         for (int h = 0; (h < n_heads); (++h)) {
             const uint16_t * xh = (x + (((t * ((size_t)(n_heads))) + ((size_t)(h))) * ((size_t)(head_dim))));
             uint16_t * dh = (dst + (((t * ((size_t)(n_heads))) + ((size_t)(h))) * ((size_t)(head_dim))));
@@ -550,6 +634,40 @@ static inline void ptlf_p16_rope_fwd(uint16_t * dst, const uint16_t * x, const i
         }
     }
     free(angles);
+}
+static inline void ptlf_p16_rope_bwd_ex(uint16_t * dx, const uint16_t * dy, const int32_t * pos, int head_dim, int n_heads, uint16_t freq_base_p16, int rope_type, size_t n_tokens, const uint32_t * rope_step, const uint16_t * sin_qtr) {
+    uint16_t * angles = ((uint16_t *)(malloc((((size_t)(head_dim)) * sizeof(uint16_t)))));
+    for (size_t t = 0; (t < n_tokens); (++t)) {
+        ptlf_train_fill_rope_angles_ex(angles, pos[t], head_dim, freq_base_p16, rope_step, sin_qtr);
+        for (int h = 0; (h < n_heads); (++h)) {
+            const uint16_t * yh = (dy + (((t * ((size_t)(n_heads))) + ((size_t)(h))) * ((size_t)(head_dim))));
+            uint16_t * xh = (dx + (((t * ((size_t)(n_heads))) + ((size_t)(h))) * ((size_t)(head_dim))));
+            if ((rope_type == 2)) {
+                int half = (head_dim / 2);
+                for (int i = 0; (i < half); (++i)) {
+                    uint16_t c = angles[(2 * i)];
+                    uint16_t s = angles[((2 * i) + 1)];
+                    uint16_t y0 = yh[i];
+                    uint16_t y1 = yh[(i + half)];
+                    xh[i] = p16_add(p16_mul(y0, c), p16_mul(y1, s));
+                    xh[(i + half)] = p16_sub(p16_mul(y1, c), p16_mul(y0, s));
+                }
+            } else {
+                for (int i = 0; (i < (head_dim / 2)); (++i)) {
+                    uint16_t c = angles[(2 * i)];
+                    uint16_t s = angles[((2 * i) + 1)];
+                    uint16_t y0 = yh[(2 * i)];
+                    uint16_t y1 = yh[((2 * i) + 1)];
+                    xh[(2 * i)] = p16_add(p16_mul(y0, c), p16_mul(y1, s));
+                    xh[((2 * i) + 1)] = p16_sub(p16_mul(y1, c), p16_mul(y0, s));
+                }
+            }
+        }
+    }
+    free(angles);
+}
+static inline void ptlf_p16_rope_fwd(uint16_t * dst, const uint16_t * x, const int32_t * pos, int head_dim, int n_heads, uint16_t freq_base_p16, int rope_type, size_t n_tokens) {
+    ptlf_p16_rope_fwd_ex(dst, x, pos, head_dim, n_heads, freq_base_p16, rope_type, n_tokens, NULL, NULL);
 }
 static inline void ptlf_p16_rope_bwd(uint16_t * dx, const uint16_t * dy, const int32_t * pos, int head_dim, int n_heads, uint16_t freq_base_p16, int rope_type, size_t n_tokens) {
     uint16_t * angles = ((uint16_t *)(malloc((((size_t)(head_dim)) * sizeof(uint16_t)))));
@@ -1253,6 +1371,9 @@ typedef struct {
     int step;
     uint16_t b1_t;
     uint16_t b2_t;
+    int tied_out;
+    const uint32_t * rope_step;
+    const uint16_t * sin_qtr;
     uint16_t * grad_scratch;
     size_t grad_scratch_cap;
     ptlf_train_param_t tok_embd;
@@ -1321,11 +1442,19 @@ static inline ptlf_train_model_t * ptlf_train_model_from_packed_ex(const ptlf_pa
     tm->use_adamw = use_adamw;
     tm->b1_t = PTLF_ONE16;
     tm->b2_t = PTLF_ONE16;
+    tm->rope_step = pm->rope_step;
+    tm->sin_qtr = pm->sin_qtr;
     size_t max_n = 0;
     int tied_out = ((pm->output_w_raw.data != NULL) && (pm->output_w_raw.data == pm->tok_embd));
+    tm->tied_out = tied_out;
     ptlf_train_param_init((&tm->tok_embd), pm->tok_embd, ((size_t)(pm->n_vocab)), ((size_t)(pm->n_embd)), inplace, 1, 0, (&max_n));
     ptlf_train_param_init((&tm->output_norm), pm->output_norm, 1, ((size_t)(pm->n_embd)), inplace, 0, 0, (&max_n));
-    ptlf_train_param_init((&tm->output_w), pm->output_w_raw.data, pm->output_w_raw.n_rows, pm->output_w_raw.n_cols, inplace, 1, (inplace && tied_out), (&max_n));
+    if (tied_out) {
+        tm->output_w = tm->tok_embd;
+        tm->output_w.owns_w = 0;
+    } else {
+        ptlf_train_param_init((&tm->output_w), pm->output_w_raw.data, pm->output_w_raw.n_rows, pm->output_w_raw.n_cols, inplace, 1, 0, (&max_n));
+    }
     tm->layers = ((ptlf_train_layer_t *)(calloc(((size_t)(pm->n_layer)), sizeof(ptlf_train_layer_t))));
     for (int l = 0; (l < pm->n_layer); (++l)) {
         const ptlf_packed_layer_t * s = (&pm->layers[l]);
@@ -1719,8 +1848,8 @@ static inline uint16_t ptlf_train_step(ptlf_train_model_t * tm, const int32_t * 
             }
             ac->q_rope = ((uint16_t *)(malloc(((n_tokens * Q) * sizeof(uint16_t)))));
             ac->k_rope = ((uint16_t *)(malloc(((n_tokens * KV) * sizeof(uint16_t)))));
-            ptlf_p16_rope_fwd(ac->q_rope, q_pre, pos, tm->head_dim, tm->n_head, tm->freq_base_p16, tm->rope_type, n_tokens);
-            ptlf_p16_rope_fwd(ac->k_rope, k_pre, pos, tm->head_dim, tm->n_head_kv, tm->freq_base_p16, tm->rope_type, n_tokens);
+            ptlf_p16_rope_fwd_ex(ac->q_rope, q_pre, pos, tm->head_dim, tm->n_head, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
+            ptlf_p16_rope_fwd_ex(ac->k_rope, k_pre, pos, tm->head_dim, tm->n_head_kv, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
             free(q_pre);
             free(k_pre);
             ac->probs = ((uint16_t *)(malloc((((((size_t)(tm->n_head)) * n_tokens) * n_tokens) * sizeof(uint16_t)))));
@@ -1898,8 +2027,14 @@ static inline uint16_t ptlf_train_step(ptlf_train_model_t * tm, const int32_t * 
     if (tm->output_w.rotated) {
         ptlf_had32_inv_mat_inplace(dx_norm, n_tokens, E);
     }
+    uint16_t * g_tied = NULL;
     ptlf_p16_gemm_bwd_w(gbuf, dlogits, x_out_norm, n_tokens, V, E);
-    ptlf_train_param_step((&tm->output_w), gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
+    if (tm->tied_out) {
+        g_tied = ((uint16_t *)(malloc((tm->tok_embd.n * sizeof(uint16_t)))));
+        memcpy(g_tied, gbuf, (tm->tok_embd.n * sizeof(uint16_t)));
+    } else {
+        ptlf_train_param_step((&tm->output_w), gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
+    }
     free(dlogits);
     free(x_out_norm);
     ptlf_p16_rmsnorm_bwd(dx, gbuf, dx_norm, x, tm->output_norm.w, irms_out, n_tokens, E);
@@ -2262,8 +2397,8 @@ static inline uint16_t ptlf_train_step(ptlf_train_model_t * tm, const int32_t * 
             ptlf_p16_gemm_bwd_w(gbuf, dx, ac->attn_ctx, n_tokens, E, Q);
             ptlf_train_param_step((&ly->wo), gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
             ptlf_p16_causal_attn_bwd(d_qr, d_kr, d_v, d_ctx, ac->q_rope, ac->k_rope, ac->v, ac->probs, tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
-            ptlf_p16_rope_bwd(d_q, d_qr, pos, tm->head_dim, tm->n_head, tm->freq_base_p16, tm->rope_type, n_tokens);
-            ptlf_p16_rope_bwd(d_k, d_kr, pos, tm->head_dim, tm->n_head_kv, tm->freq_base_p16, tm->rope_type, n_tokens);
+            ptlf_p16_rope_bwd_ex(d_q, d_qr, pos, tm->head_dim, tm->n_head, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
+            ptlf_p16_rope_bwd_ex(d_k, d_kr, pos, tm->head_dim, tm->n_head_kv, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
             if (ly->attn_q_norm.w) {
                 uint16_t * d_q_pre = ((uint16_t *)(malloc(((n_tokens * Q) * sizeof(uint16_t)))));
                 ptlf_p16_rmsnorm_head_bwd(d_q_pre, gbuf, d_q, ac->q_pre_norm, ly->attn_q_norm.w, ac->irms_q, n_tokens, ((size_t)(tm->n_head)), ((size_t)(tm->head_dim)));
@@ -2336,7 +2471,12 @@ static inline uint16_t ptlf_train_step(ptlf_train_model_t * tm, const int32_t * 
     if (tm->tok_embd.rotated) {
         ptlf_had32_fwd_mat_inplace(dx, n_tokens, E);
     }
-    memset(gbuf, 0, (tm->tok_embd.n * sizeof(uint16_t)));
+    if (g_tied) {
+        memcpy(gbuf, g_tied, (tm->tok_embd.n * sizeof(uint16_t)));
+        free(g_tied);
+    } else {
+        memset(gbuf, 0, (tm->tok_embd.n * sizeof(uint16_t)));
+    }
     for (size_t t = 0; (t < n_tokens); (++t)) {
         int32_t tok = tokens[t];
         if (((tok >= 0) && (((size_t)(tok)) < V))) {

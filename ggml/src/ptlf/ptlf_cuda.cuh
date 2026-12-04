@@ -230,13 +230,21 @@ __device__ __forceinline__ uint16_t ptlf_d_of_pos_int(int32_t n) {
         return PTLF_ONE16;
     }
     int32_t q = 0;
-    while ((n >= 16384)) {
-        n = (((n >> 4) * 2227) >> 8);
+    while ((n >= 8388608)) {
+        n = ((n >> 12) * 2227);
+        (++q);
+    }
+    while ((n >= 32768)) {
+        n = ((((n >> 4) * 2227) + 128) >> 8);
+        (++q);
+    }
+    while ((n >= 4096)) {
+        n = (((n * 2227) + 2048) >> 12);
         (++q);
     }
     int32_t s = (n << 11);
     while ((s >= 3767)) {
-        s = (((s >> 4) * 2227) >> 8);
+        s = ((((s >> 4) * 2227) + 128) >> 8);
         (++q);
     }
     return ptlf_d_encode_mant(0, q, (s << 11));

@@ -42,6 +42,7 @@ Local Definition u16p := CT_Ptr false CT_U16.
 Local Definition cu16p := CT_Ptr true CT_U16.
 Local Definition i32p := CT_Ptr false CT_I32.
 Local Definition ci32p := CT_Ptr true CT_I32.
+Local Definition cu32p := CT_Ptr true CT_U32.
 Local Definition szp := CT_Ptr false CT_Size.
 Local Definition m32_t := CT_Named "ptlf_m32_block_t".
 Local Definition m32_elem_t := CT_Named "ptlf_m32_elem_t".
@@ -100,42 +101,107 @@ Local Definition step_param_slice (p_expr slice_idx slice_n wd_expr : cexpr) : c
     [p_expr; slice_idx; slice_n; v "gbuf"; arr (v "tm") "use_adamw"; v "lr"; v "b1"; v "b2";
      v "inv_1mb1t"; v "inv_1mb2t"; v "eps"; wd_expr].
 
-(* Pure-PTLF16 sin/cos *)
+(* Pure-PTLF16 sin/cos via bounded Q16 angle reduction + Q15 quadrant-folded Taylor *)
+Definition fn_p16_angle_to_q16 : cdecl :=
+  CD_StaticInlineFn CT_U32 "p16_angle_abs_q16_mod2pi" [(CT_U16, "theta")] [
+    decl CT_U16 "r" (call "p16_code_r" [v "theta"]);
+    CS_If (bin CB_Eq (v "r") (zi 0)) [CS_Return (Some (zu 0))] [];
+    decl CT_I32 "q" (bin CB_Sub (cast CT_I32 (bin CB_Shr (v "r") (zi 8))) (zi 64));
+    decl CT_I32 "k" (cast CT_I32 (bin CB_And (v "r") (zi 255)));
+    decl ci32p "mant" (call "p16_mant_table" []);
+    decl CT_U32 "rem" (bin CB_Shl (cast CT_U32 (idx (v "mant") (v "k"))) (zi 5));
+    CS_If (bin CB_Lt (v "q") (zi 0)) [
+      decl CT_I32 "steps" (un CU_Neg (v "q"));
+      for_int "i" (zi 0) (v "steps") [
+        decl CT_U32 "a" (bin CB_Shr (v "rem") (zi 16));
+        decl CT_U32 "b" (bin CB_And (v "rem") (zu 65535));
+        set (v "rem")
+          (bin CB_Add (bin CB_Mul (v "a") (zu 35631))
+                      (bin CB_Shr (bin CB_Add (bin CB_Mul (v "b") (zu 35631)) (zu 32768)) (zi 16)));
+        CS_If (bin CB_Eq (v "rem") (zu 0)) [CS_Break] []
+      ]
+    ] [
+      for_int "i" (zi 0) (v "q") [
+        CS_If (bin CB_Ge (v "rem") (zu 2147483648)) [
+          set (v "rem") (bin CB_Mod (v "rem") (zu 411775))
+        ] [];
+        decl CT_U32 "a" (bin CB_Shr (v "rem") (zi 16));
+        decl CT_U32 "b" (bin CB_And (v "rem") (zu 65535));
+        set (v "rem")
+          (bin CB_Add
+            (bin CB_Add (bin CB_Add (v "rem") (bin CB_Mul (v "a") (zu 55003)))
+                        (bin CB_Shr (bin CB_Add (bin CB_Mul (v "b") (zu 55003)) (zu 32768)) (zi 16)))
+            (bin CB_Shr (bin CB_Mul (v "a") (zu 32550)) (zi 16)))
+      ]
+    ];
+    CS_Return (Some (bin CB_Mod (v "rem") (zu 411775)))
+  ].
+
+Definition fn_p16_from_q15 : cdecl :=
+  CD_StaticInlineFn CT_U16 "p16_from_q15" [(CT_I32, "val")] [
+    CS_If (bin CB_Eq (v "val") (zi 0)) [CS_Return (Some (zi 0))] [];
+    decl CT_Int "neg" (bin CB_Lt (v "val") (zi 0));
+    decl CT_I32 "av" (tern (v "neg") (un CU_Neg (v "val")) (v "val"));
+    CS_If (bin CB_Ge (v "av") (zi 32768)) [
+      CS_Return (Some (tern (v "neg") (call "p16_neg" [v "PTLF_ONE16"]) (v "PTLF_ONE16")))
+    ] [];
+    decl CT_U16 "mag" (call "p16_div" [call "p16_of_pos_int" [v "av"]; zi 20753]);
+    CS_Return (Some (tern (v "neg") (call "p16_neg" [v "mag"]) (v "mag")))
+  ].
+
 Definition fn_p16_reduce_angle : cdecl :=
   CD_StaticInlineFn CT_U16 "p16_reduce_angle" [(CT_U16, "theta")] [
-    cdecl_v CT_U16 "pi" (zi 16865);
-    cdecl_v CT_U16 "twopi" (zi 17156);
-    cdecl_v CT_U16 "inv2pi" (zi 15612);
-    decl CT_U16 "q" (call "p16_mul" [v "theta"; v "inv2pi"]);
-    decl CT_Int "neg_q" (call "p16_code_neg" [v "q"]);
-    decl CT_U16 "aq" (call "p16_code_r" [v "q"]);
-    CS_Comment "Subtract integer multiples of 2*pi when |theta| > pi";
-    decl CT_U16 "t" (v "theta");
-    CS_While (lnot (call "p16_le_signed" [v "t"; v "pi"])) [
-      set (v "t") (call "p16_sub" [v "t"; v "twopi"])
-    ];
-    CS_While (lnot (call "p16_le_signed" [call "p16_neg" [v "pi"]; v "t"])) [
-      set (v "t") (call "p16_add" [v "t"; v "twopi"])
-    ];
-    CS_Expr (cast CT_Void (v "neg_q"));
-    CS_Expr (cast CT_Void (v "aq"));
-    CS_Return (Some (v "t"))
+    decl CT_U32 "rem" (call "p16_angle_abs_q16_mod2pi" [v "theta"]);
+    decl CT_I32 "srem"
+      (tern (bin CB_Gt (v "rem") (zu 205887))
+            (bin CB_Sub (cast CT_I32 (v "rem")) (zi 411775))
+            (cast CT_I32 (v "rem")));
+    CS_If (call "p16_code_neg" [v "theta"]) [set (v "srem") (un CU_Neg (v "srem"))] [];
+    CS_If (bin CB_Eq (v "srem") (zi 0)) [CS_Return (Some (zi 0))] [];
+    decl CT_Int "neg" (bin CB_Lt (v "srem") (zi 0));
+    decl CT_I32 "av" (tern (v "neg") (un CU_Neg (v "srem")) (v "srem"));
+    decl CT_U16 "mag" (call "p16_div" [call "p16_of_pos_int" [v "av"]; zi 21044]);
+    CS_Return (Some (tern (v "neg") (call "p16_neg" [v "mag"]) (v "mag")))
   ].
 
 Definition fn_p16_sincos : cdecl :=
   CD_StaticInlineFn CT_Void "p16_sincos"
     [(CT_U16, "theta"); (u16p, "out_sin"); (u16p, "out_cos")] [
-    decl CT_U16 "t" (call "p16_reduce_angle" [v "theta"]);
-    decl CT_U16 "t2" (call "p16_mul" [v "t"; v "t"]);
-    decl CT_U16 "t3" (call "p16_mul" [v "t2"; v "t"]);
-    decl CT_U16 "t4" (call "p16_mul" [v "t2"; v "t2"]);
-    decl CT_U16 "t5" (call "p16_mul" [v "t4"; v "t"]);
-    set (deref (v "out_cos"))
-      (call "p16_add" [call "p16_sub" [v "PTLF_ONE16"; call "p16_mul" [v "t2"; zi 16093]];
-                       call "p16_mul" [v "t4"; zi 15049]]);
-    set (deref (v "out_sin"))
-      (call "p16_add" [call "p16_sub" [v "t"; call "p16_mul" [v "t3"; zi 15631]];
-                       call "p16_mul" [v "t5"; zi 14373]])
+    CS_If (bin CB_Eq (call "p16_code_r" [v "theta"]) (zi 0)) [
+      set (deref (v "out_sin")) (zi 0);
+      set (deref (v "out_cos")) (v "PTLF_ONE16");
+      CS_Return None
+    ] [];
+    decl CT_Int "neg" (call "p16_code_neg" [v "theta"]);
+    decl CT_U32 "rem" (call "p16_angle_abs_q16_mod2pi" [v "theta"]);
+    decl CT_U32 "quad_u" (bin CB_Div (bin CB_Add (v "rem") (zu 51472)) (zu 102944));
+    decl CT_I32 "u_q16" (bin CB_Sub (cast CT_I32 (v "rem")) (cast CT_I32 (bin CB_Mul (v "quad_u") (zu 102944))));
+    decl CT_I32 "u" (bin CB_Shr (v "u_q16") (zi 1));
+    decl CT_U32 "quad" (bin CB_And (v "quad_u") (zu 3));
+    decl CT_I32 "u2" (bin CB_Shr (bin CB_Mul (v "u") (v "u")) (zi 15));
+    decl CT_I32 "u4" (bin CB_Shr (bin CB_Mul (v "u2") (v "u2")) (zi 15));
+    decl CT_I32 "c_q15" (bin CB_Add (bin CB_Sub (zi 32768) (bin CB_Shr (v "u2") (zi 1))) (bin CB_Div (v "u4") (zi 24)));
+    decl CT_I32 "u3" (bin CB_Shr (bin CB_Mul (v "u") (v "u2")) (zi 15));
+    decl CT_I32 "u5" (bin CB_Shr (bin CB_Mul (v "u") (v "u4")) (zi 15));
+    decl CT_I32 "s_q15" (bin CB_Add (bin CB_Sub (v "u") (bin CB_Div (v "u3") (zi 6))) (bin CB_Div (v "u5") (zi 120)));
+    decl CT_I32 "sn" (zi 0);
+    decl CT_I32 "cs" (zi 32768);
+    CS_If (bin CB_Eq (v "quad") (zu 0)) [
+      set (v "sn") (v "s_q15"); set (v "cs") (v "c_q15")
+    ] [
+      CS_If (bin CB_Eq (v "quad") (zu 1)) [
+        set (v "sn") (v "c_q15"); set (v "cs") (un CU_Neg (v "s_q15"))
+      ] [
+        CS_If (bin CB_Eq (v "quad") (zu 2)) [
+          set (v "sn") (un CU_Neg (v "s_q15")); set (v "cs") (un CU_Neg (v "c_q15"))
+        ] [
+          set (v "sn") (un CU_Neg (v "c_q15")); set (v "cs") (v "s_q15")
+        ]
+      ]
+    ];
+    CS_If (v "neg") [set (v "sn") (un CU_Neg (v "sn"))] [];
+    set (deref (v "out_sin")) (call "p16_from_q15" [v "sn"]);
+    set (deref (v "out_cos")) (call "p16_from_q15" [v "cs"])
   ].
 
 (* Cross-entropy loss + gradient *)
@@ -656,14 +722,35 @@ Definition fn_fill_rope_angles : cdecl :=
     ]
   ].
 
-Definition fn_rope_fwd : cdecl :=
-  CD_StaticInlineFn CT_Void "ptlf_p16_rope_fwd"
+Definition fn_fill_rope_angles_ex : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_train_fill_rope_angles_ex"
+    [(u16p, "angles"); (CT_I32, "pos"); (CT_Int, "head_dim"); (CT_U16, "freq_base_p16");
+     (cu32p, "rope_step"); (cu16p, "sin_qtr")] [
+    CS_If (bin CB_LAnd (bin CB_Ne (v "rope_step") (v "NULL")) (bin CB_Ne (v "sin_qtr") (v "NULL"))) [
+      decl CT_Int "half" (bin CB_Div (v "head_dim") (zi 2));
+      decl CT_U32 "pos_u" (cast CT_U32 (v "pos"));
+      for_int "j" (zi 0) (v "half") [
+        decl CT_U32 "ang" (bin CB_Mul (v "pos_u") (idx (v "rope_step") (v "j")));
+        stmt_call "ptlf_bam_sincos_p16"
+          [v "ang"; v "sin_qtr";
+           addr (idx (v "angles") (bin CB_Mul (zi 2) (v "j")));
+           addr (idx (v "angles") (bin CB_Add (bin CB_Mul (zi 2) (v "j")) (zi 1)))]
+      ];
+      CS_Return None
+    ] [];
+    stmt_call "ptlf_train_fill_rope_angles" [v "angles"; v "pos"; v "head_dim"; v "freq_base_p16"]
+  ].
+
+Definition fn_rope_fwd_ex : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_p16_rope_fwd_ex"
     [(u16p, "dst"); (cu16p, "x"); (ci32p, "pos");
      (CT_Int, "head_dim"); (CT_Int, "n_heads"); (CT_U16, "freq_base_p16");
-     (CT_Int, "rope_type"); (CT_Size, "n_tokens")] [
+     (CT_Int, "rope_type"); (CT_Size, "n_tokens");
+     (cu32p, "rope_step"); (cu16p, "sin_qtr")] [
     decl u16p "angles" (malloc_u16 (cast CT_Size (v "head_dim")));
     for_sz "t" (zi 0) (v "n_tokens") [
-      stmt_call "ptlf_train_fill_rope_angles" [v "angles"; idx (v "pos") (v "t"); v "head_dim"; v "freq_base_p16"];
+      stmt_call "ptlf_train_fill_rope_angles_ex"
+        [v "angles"; idx (v "pos") (v "t"); v "head_dim"; v "freq_base_p16"; v "rope_step"; v "sin_qtr"];
       for_int "h" (zi 0) (v "n_heads") [
         decl cu16p "xh"
           (bin CB_Add (v "x")
@@ -691,6 +778,64 @@ Definition fn_rope_fwd : cdecl :=
       ]
     ];
     free_e (v "angles")
+  ].
+
+Definition fn_rope_bwd_ex : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_p16_rope_bwd_ex"
+    [(u16p, "dx"); (cu16p, "dy"); (ci32p, "pos");
+     (CT_Int, "head_dim"); (CT_Int, "n_heads"); (CT_U16, "freq_base_p16");
+     (CT_Int, "rope_type"); (CT_Size, "n_tokens");
+     (cu32p, "rope_step"); (cu16p, "sin_qtr")] [
+    decl u16p "angles" (malloc_u16 (cast CT_Size (v "head_dim")));
+    for_sz "t" (zi 0) (v "n_tokens") [
+      stmt_call "ptlf_train_fill_rope_angles_ex"
+        [v "angles"; idx (v "pos") (v "t"); v "head_dim"; v "freq_base_p16"; v "rope_step"; v "sin_qtr"];
+      for_int "h" (zi 0) (v "n_heads") [
+        decl cu16p "yh"
+          (bin CB_Add (v "dy")
+            (bin CB_Mul (bin CB_Add (bin CB_Mul (v "t") (cast CT_Size (v "n_heads"))) (cast CT_Size (v "h")))
+                        (cast CT_Size (v "head_dim"))));
+        decl u16p "xh"
+          (bin CB_Add (v "dx")
+            (bin CB_Mul (bin CB_Add (bin CB_Mul (v "t") (cast CT_Size (v "n_heads"))) (cast CT_Size (v "h")))
+                        (cast CT_Size (v "head_dim"))));
+        CS_If (bin CB_Eq (v "rope_type") (zi 2)) [
+          decl CT_Int "half" (bin CB_Div (v "head_dim") (zi 2));
+          for_int "i" (zi 0) (v "half") [
+            decl CT_U16 "c" (idx (v "angles") (bin CB_Mul (zi 2) (v "i")));
+            decl CT_U16 "s" (idx (v "angles") (bin CB_Add (bin CB_Mul (zi 2) (v "i")) (zi 1)));
+            decl CT_U16 "y0" (idx (v "yh") (v "i"));
+            decl CT_U16 "y1" (idx (v "yh") (bin CB_Add (v "i") (v "half")));
+            set (idx (v "xh") (v "i"))
+              (call "p16_add" [call "p16_mul" [v "y0"; v "c"]; call "p16_mul" [v "y1"; v "s"]]);
+            set (idx (v "xh") (bin CB_Add (v "i") (v "half")))
+              (call "p16_sub" [call "p16_mul" [v "y1"; v "c"]; call "p16_mul" [v "y0"; v "s"]])
+          ]
+        ] [
+          for_int "i" (zi 0) (bin CB_Div (v "head_dim") (zi 2)) [
+            decl CT_U16 "c" (idx (v "angles") (bin CB_Mul (zi 2) (v "i")));
+            decl CT_U16 "s" (idx (v "angles") (bin CB_Add (bin CB_Mul (zi 2) (v "i")) (zi 1)));
+            decl CT_U16 "y0" (idx (v "yh") (bin CB_Mul (zi 2) (v "i")));
+            decl CT_U16 "y1" (idx (v "yh") (bin CB_Add (bin CB_Mul (zi 2) (v "i")) (zi 1)));
+            set (idx (v "xh") (bin CB_Mul (zi 2) (v "i")))
+              (call "p16_add" [call "p16_mul" [v "y0"; v "c"]; call "p16_mul" [v "y1"; v "s"]]);
+            set (idx (v "xh") (bin CB_Add (bin CB_Mul (zi 2) (v "i")) (zi 1)))
+              (call "p16_sub" [call "p16_mul" [v "y1"; v "c"]; call "p16_mul" [v "y0"; v "s"]])
+          ]
+        ]
+      ]
+    ];
+    free_e (v "angles")
+  ].
+
+Definition fn_rope_fwd : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_p16_rope_fwd"
+    [(u16p, "dst"); (cu16p, "x"); (ci32p, "pos");
+     (CT_Int, "head_dim"); (CT_Int, "n_heads"); (CT_U16, "freq_base_p16");
+     (CT_Int, "rope_type"); (CT_Size, "n_tokens")] [
+    stmt_call "ptlf_p16_rope_fwd_ex"
+      [v "dst"; v "x"; v "pos"; v "head_dim"; v "n_heads"; v "freq_base_p16";
+       v "rope_type"; v "n_tokens"; v "NULL"; v "NULL"]
   ].
 
 Definition fn_rope_bwd : cdecl :=
@@ -1570,6 +1715,9 @@ Definition struct_train_model : cdecl :=
     CF_Field CT_Int "step" None;
     CF_Field CT_U16 "b1_t" None;
     CF_Field CT_U16 "b2_t" None;
+    CF_Field CT_Int "tied_out" None;
+    CF_Field cu32p "rope_step" None;
+    CF_Field cu16p "sin_qtr" None;
     CF_Field u16p "grad_scratch" None;
     CF_Field CT_Size "grad_scratch_cap" None;
     CF_Field param_t "tok_embd" None;
@@ -1646,11 +1794,14 @@ Definition fn_model_from_packed_ex : cdecl :=
     set (arr (v "tm") "use_adamw") (v "use_adamw");
     set (arr (v "tm") "b1_t") (v "PTLF_ONE16");
     set (arr (v "tm") "b2_t") (v "PTLF_ONE16");
+    set (arr (v "tm") "rope_step") (arr (v "pm") "rope_step");
+    set (arr (v "tm") "sin_qtr") (arr (v "pm") "sin_qtr");
     decl CT_Size "max_n" (zi 0);
     decl CT_Int "tied_out"
       (bin CB_LAnd
         (bin CB_Ne (fld (arr (v "pm") "output_w_raw") "data") (v "NULL"))
         (bin CB_Eq (fld (arr (v "pm") "output_w_raw") "data") (arr (v "pm") "tok_embd")));
+    set (arr (v "tm") "tied_out") (v "tied_out");
     stmt_call "ptlf_train_param_init"
       [addr (arr (v "tm") "tok_embd"); arr (v "pm") "tok_embd";
        cast CT_Size (arr (v "pm") "n_vocab"); cast CT_Size (arr (v "pm") "n_embd");
@@ -1659,10 +1810,15 @@ Definition fn_model_from_packed_ex : cdecl :=
       [addr (arr (v "tm") "output_norm"); arr (v "pm") "output_norm";
        zi 1; cast CT_Size (arr (v "pm") "n_embd");
        v "inplace"; zi 0; zi 0; addr (v "max_n")];
-    stmt_call "ptlf_train_param_init"
-      [addr (arr (v "tm") "output_w"); fld (arr (v "pm") "output_w_raw") "data";
-       fld (arr (v "pm") "output_w_raw") "n_rows"; fld (arr (v "pm") "output_w_raw") "n_cols";
-       v "inplace"; zi 1; bin CB_LAnd (v "inplace") (v "tied_out"); addr (v "max_n")];
+    CS_If (v "tied_out") [
+      set (arr (v "tm") "output_w") (arr (v "tm") "tok_embd");
+      set (fld (arr (v "tm") "output_w") "owns_w") (zi 0)
+    ] [
+      stmt_call "ptlf_train_param_init"
+        [addr (arr (v "tm") "output_w"); fld (arr (v "pm") "output_w_raw") "data";
+         fld (arr (v "pm") "output_w_raw") "n_rows"; fld (arr (v "pm") "output_w_raw") "n_cols";
+         v "inplace"; zi 1; zi 0; addr (v "max_n")]
+    ];
     set (arr (v "tm") "layers")
       (cast layerp (call "calloc" [cast CT_Size (arr (v "pm") "n_layer"); CE_Sizeof layer_t]));
     for_int "l" (zi 0) (arr (v "pm") "n_layer") [
@@ -2138,12 +2294,14 @@ Definition train_step_fwd_attn_std : list cstmt := [
   ] [];
   set (arr (v "ac") "q_rope") (malloc_u16 (bin CB_Mul (v "n_tokens") (v "Q")));
   set (arr (v "ac") "k_rope") (malloc_u16 (bin CB_Mul (v "n_tokens") (v "KV")));
-  stmt_call "ptlf_p16_rope_fwd"
+  stmt_call "ptlf_p16_rope_fwd_ex"
     [arr (v "ac") "q_rope"; v "q_pre"; v "pos";
-     arr (v "tm") "head_dim"; arr (v "tm") "n_head"; arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens"];
-  stmt_call "ptlf_p16_rope_fwd"
+     arr (v "tm") "head_dim"; arr (v "tm") "n_head"; arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens";
+     arr (v "tm") "rope_step"; arr (v "tm") "sin_qtr"];
+  stmt_call "ptlf_p16_rope_fwd_ex"
     [arr (v "ac") "k_rope"; v "k_pre"; v "pos";
-     arr (v "tm") "head_dim"; arr (v "tm") "n_head_kv"; arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens"];
+     arr (v "tm") "head_dim"; arr (v "tm") "n_head_kv"; arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens";
+     arr (v "tm") "rope_step"; arr (v "tm") "sin_qtr"];
   free_e (v "q_pre");
   free_e (v "k_pre");
   set (arr (v "ac") "probs")
@@ -2617,12 +2775,14 @@ Definition train_step_bwd_attn_std : list cstmt := [
     [v "d_qr"; v "d_kr"; v "d_v"; v "d_ctx"; arr (v "ac") "q_rope"; arr (v "ac") "k_rope";
      arr (v "ac") "v"; arr (v "ac") "probs";
      arr (v "tm") "n_head"; arr (v "tm") "n_head_kv"; arr (v "tm") "head_dim"; arr (v "tm") "attn_scale"; v "n_tokens"];
-  stmt_call "ptlf_p16_rope_bwd"
+  stmt_call "ptlf_p16_rope_bwd_ex"
     [v "d_q"; v "d_qr"; v "pos"; arr (v "tm") "head_dim"; arr (v "tm") "n_head";
-     arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens"];
-  stmt_call "ptlf_p16_rope_bwd"
+     arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens";
+     arr (v "tm") "rope_step"; arr (v "tm") "sin_qtr"];
+  stmt_call "ptlf_p16_rope_bwd_ex"
     [v "d_k"; v "d_kr"; v "pos"; arr (v "tm") "head_dim"; arr (v "tm") "n_head_kv";
-     arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens"];
+     arr (v "tm") "freq_base_p16"; arr (v "tm") "rope_type"; v "n_tokens";
+     arr (v "tm") "rope_step"; arr (v "tm") "sin_qtr"];
   CS_If (fld (arr (v "ly") "attn_q_norm") "w") [
     decl u16p "d_q_pre" (malloc_u16 (bin CB_Mul (v "n_tokens") (v "Q")));
     stmt_call "ptlf_p16_rmsnorm_head_bwd"
@@ -2821,8 +2981,14 @@ Definition fn_train_step : cdecl :=
     CS_If (fld (arr (v "tm") "output_w") "rotated") [
       stmt_call "ptlf_had32_inv_mat_inplace" [v "dx_norm"; v "n_tokens"; v "E"]
     ] [];
+    decl u16p "g_tied" (v "NULL");
     stmt_call "ptlf_p16_gemm_bwd_w" [v "gbuf"; v "dlogits"; v "x_out_norm"; v "n_tokens"; v "V"; v "E"];
-    step_param (addr (arr (v "tm") "output_w")) (v "wd");
+    CS_If (arr (v "tm") "tied_out") [
+      set (v "g_tied") (malloc_u16 (fld (arr (v "tm") "tok_embd") "n"));
+      stmt_call "memcpy" [v "g_tied"; v "gbuf"; bin CB_Mul (fld (arr (v "tm") "tok_embd") "n") (CE_Sizeof CT_U16)]
+    ] [
+      step_param (addr (arr (v "tm") "output_w")) (v "wd")
+    ];
     free_e (v "dlogits"); free_e (v "x_out_norm");
     stmt_call "ptlf_p16_rmsnorm_bwd" [v "dx"; v "gbuf"; v "dx_norm"; v "x"; fld (arr (v "tm") "output_norm") "w"; v "irms_out"; v "n_tokens"; v "E"];
     step_param (addr (arr (v "tm") "output_norm")) (zi 0);
@@ -2834,7 +3000,12 @@ Definition fn_train_step : cdecl :=
     CS_If (fld (arr (v "tm") "tok_embd") "rotated") [
       stmt_call "ptlf_had32_fwd_mat_inplace" [v "dx"; v "n_tokens"; v "E"]
     ] [];
-    stmt_call "memset" [v "gbuf"; zi 0; bin CB_Mul (fld (arr (v "tm") "tok_embd") "n") (CE_Sizeof CT_U16)];
+    CS_If (v "g_tied") [
+      stmt_call "memcpy" [v "gbuf"; v "g_tied"; bin CB_Mul (fld (arr (v "tm") "tok_embd") "n") (CE_Sizeof CT_U16)];
+      free_e (v "g_tied")
+    ] [
+      stmt_call "memset" [v "gbuf"; zi 0; bin CB_Mul (fld (arr (v "tm") "tok_embd") "n") (CE_Sizeof CT_U16)]
+    ];
     for_sz "t" (zi 0) (v "n_tokens") [
       decl CT_I32 "tok" (idx (v "tokens") (v "t"));
       CS_If (bin CB_LAnd (bin CB_Ge (v "tok") (zi 0)) (bin CB_Lt (cast CT_Size (v "tok")) (v "V"))) [
@@ -2866,6 +3037,8 @@ Definition ptlf_train_ast : list cdecl := [
   CD_IfDef "defined(_OPENMP)" [CD_Include true "omp.h"] [];
   CD_IfDef "defined(PTLF_HAVE_CUDA)" [CD_Include false "ptlf_cuda_runtime.h"] [];
   CD_Comment "Pure-PTLF16 sin/cos on reduced angle in [-pi, pi]";
+  fn_p16_angle_to_q16;
+  fn_p16_from_q15;
   fn_p16_reduce_angle;
   fn_p16_sincos;
   CD_Comment "Cross-entropy loss + gradient w.r.t. logits in pure PTLF16.";
@@ -2887,6 +3060,9 @@ Definition ptlf_train_ast : list cdecl := [
   fn_rmsnorm_head_bwd;
   CD_Comment "Pure-PTLF16 RoPE angles + forward/backward";
   fn_fill_rope_angles;
+  fn_fill_rope_angles_ex;
+  fn_rope_fwd_ex;
+  fn_rope_bwd_ex;
   fn_rope_fwd;
   fn_rope_bwd;
   CD_Comment "SwiGLU backward: h = silu(gate) * up";

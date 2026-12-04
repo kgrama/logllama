@@ -1951,8 +1951,8 @@ Definition ptlf_graph_gemma4_dn_ast : list cdecl :=
       [ RET (CALL "p16_sub" [CALL "p16_mul" [ZI 16675; CALL "p16_sigmoid" [CALL "p16_mul" [ZI 16675; V "x"]]]; V "PTLF_ONE16"]) ];
     FN CT_U16 "p16_gelu_tanh" [(CT_U16, "x")]
       [ DECL CT_U16 "x3" (CALL "p16_mul" [V "x"; CALL "p16_mul" [V "x"; V "x"]]);
-        DECL CT_U16 "inner" (CALL "p16_mul" [ZI 16271; CALL "p16_add" [V "x"; CALL "p16_mul" [ZI 15071; V "x3"]]]);
-        RET (CALL "p16_mul" [ZI 16083; CALL "p16_mul" [V "x"; CALL "p16_add" [V "PTLF_ONE16"; CALL "p16_tanh" [V "inner"]]]])
+        DECL CT_U16 "inner" (CALL "p16_mul" [ZI 16289; CALL "p16_add" [V "x"; CALL "p16_mul" [ZI 15079; V "x3"]]]);
+        RET (CALL "p16_mul" [ZI 16093; CALL "p16_mul" [V "x"; CALL "p16_add" [V "PTLF_ONE16"; CALL "p16_tanh" [V "inner"]]]])
       ];
     FN CT_U16 "p16_geglu" [(CT_U16, "gate"); (CT_U16, "up")]
       [ RET (CALL "p16_mul" [CALL "p16_gelu_tanh" [V "gate"]; V "up"]) ];
@@ -2741,9 +2741,32 @@ Local Definition set_rmsnorm (args_e n_cols_e eps_e : cexpr) (gamma_o : option c
      end.
 
 Definition ptlf_graph_builders_ast : list cdecl :=
-  [ CD_Comment "Full LLaMA/Qwen2/Qwen3/Gemma3n/Gemma4/MoE ggml_cgraph builder using Coq-emitted PTLF ops";
+  [ CD_Comment "Gather arbitrary output rows selected by out_ids (works on both m7 I8 and PTLF16 2D tensors)";
+    FN CT_Void "ptlf_graph_gather_rows_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "src"); (cp_ten, "t_out_ids"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape"; VUSE "userdata";
+        CDECL CT_I64 "n_out" (IDX (ARR (V "dst") "ne") (ZI 1));
+        CDECL CT_I64 "n_src" (IDX (ARR (V "src") "ne") (ZI 1));
+        CDECL CT_Size "row_bytes" (IDX (ARR (V "dst") "nb") (ZI 1));
+        CDECL CT_Size "src_stride" (IDX (ARR (V "src") "nb") (ZI 1));
+        CDECL cp_i32 "ids" (CAST cp_i32 (ARR (V "t_out_ids") "data"));
+        CDECL CT_I64 "o0" (DIV (MUL (V "n_out") (CAST CT_I64 (V "ith"))) (CAST CT_I64 (V "nth")));
+        CDECL CT_I64 "o1" (DIV (MUL (V "n_out") (CAST CT_I64 (ADD (V "ith") (ZI 1)))) (CAST CT_I64 (V "nth")));
+        FOR_INC CT_I64 "o" (V "o0") (V "o1")
+          [ DECL CT_I32 "idx" (IDX (V "ids") (V "o"));
+            IF1 (LOR (LT (V "idx") (ZI 0)) (GE (CAST CT_I64 (V "idx")) (V "n_src")))
+              [ SET (V "idx") (ZI 0) ];
+            EX (CALL "memcpy"
+                  [ ADD (CAST p_u8 (ARR (V "dst") "data")) (MUL (CAST CT_Size (V "o")) (V "row_bytes"));
+                    ADD (CAST cp_u8 (ARR (V "src") "data")) (MUL (CAST CT_Size (V "idx")) (V "src_stride"));
+                    V "row_bytes" ]) ]
+      ];
+    FN p_ten "ptlf_graph_gather_rows" [(p_ctx, "ctx"); (p_ten, "src"); (p_ten, "t_out_ids")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; ARR (V "src") "type"; IDX (ARR (V "src") "ne") (ZI 0); IDX (ARR (V "t_out_ids") "ne") (ZI 0)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "src"; V "t_out_ids"; V "ptlf_graph_gather_rows_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+    CD_Comment "Full LLaMA/Qwen2/Qwen3/Gemma3n/Gemma4/MoE ggml_cgraph builder using Coq-emitted PTLF ops";
     FN p_ten "ptlf_llama_build_graph"
-      [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (p_ten, "t_pos"); (CT_I64, "n_tokens"); (CT_I64, "n_outputs")]
+      [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (p_ten, "t_pos"); (p_ten, "t_out_ids"); (CT_I64, "n_tokens"); (CT_I64, "n_outputs")]
       [ CDECL CT_Int "has_altup" (LAND (GT (ARR (V "pm") "n_altup") (ZI 1)) (NE (FLD (ARR (V "pm") "altup_proj_raw") "data") (V "NULL")));
         CDECL CT_Int "has_ple"   (LAND (NE (ARR (V "pm") "per_layer_tok_embd") (V "NULL")) (GT (ARR (V "pm") "n_embd_per_layer") (ZI 0)));
         DECL CT_Int "need_p16" (V "has_ple");
@@ -2918,8 +2941,10 @@ Definition ptlf_graph_builders_ast : list cdecl :=
         IF1 (V "has_altup")
           [ SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; CALL "ptlf_graph_altup_unembed" [V "ctx"; V "pm"; V "streams"; CAST CT_I32 (V "n_tokens")]]) ];
         DECL p_ten "x_out_m7" (V "x_m7");
-        IF1 (LT (V "n_outputs") (V "n_tokens"))
-          [ SET (V "x_out_m7") (CALL "ggml_view_2d" [V "ctx"; V "x_m7"; IDX (ARR (V "x_m7") "ne") (ZI 0); V "n_outputs"; IDX (ARR (V "x_m7") "nb") (ZI 1); MUL (CAST CT_Size (SUB (V "n_tokens") (V "n_outputs"))) (IDX (ARR (V "x_m7") "nb") (ZI 1))]) ];
+        IF2 (NE (V "t_out_ids") (V "NULL"))
+          [ SET (V "x_out_m7") (CALL "ptlf_graph_gather_rows" [V "ctx"; V "x_m7"; V "t_out_ids"]) ]
+          [ IF1 (LT (V "n_outputs") (V "n_tokens"))
+              [ SET (V "x_out_m7") (CALL "ggml_view_2d" [V "ctx"; V "x_m7"; IDX (ARR (V "x_m7") "ne") (ZI 0); V "n_outputs"; IDX (ARR (V "x_m7") "nb") (ZI 1); MUL (CAST CT_Size (SUB (V "n_tokens") (V "n_outputs"))) (IDX (ARR (V "x_m7") "nb") (ZI 1))]) ] ];
         SET (FLD (ARR (V "pm") "out_norm_args") "n_cols") (CAST CT_Size (ARR (V "pm") "n_embd"));
         SET (FLD (ARR (V "pm") "out_norm_args") "eps")    (ARR (V "pm") "eps_p16");
         DECL p_ten "s_out"      (CALL "ptlf_graph_rms_scale_m7" [V "ctx"; V "x_out_m7"; ADR (ARR (V "pm") "out_norm_args")]);
@@ -2929,7 +2954,7 @@ Definition ptlf_graph_builders_ast : list cdecl :=
         RET (CALL "ptlf_graph_decode_f32" [V "ctx"; V "logits_p16"])
       ];
     FN p_ten "ptlf_llama_build_native_graph"
-      [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (p_ten, "t_pos"); (CT_I64, "n_tokens"); (CT_I64, "n_outputs")]
+      [(p_ctx, "ctx"); (P ty_model, "pm"); (p_ten, "t_tokens"); (p_ten, "t_pos"); (p_ten, "t_out_ids"); (CT_I64, "n_tokens"); (CT_I64, "n_outputs")]
       [ CDECL CT_Int "has_altup" (LAND (GT (ARR (V "pm") "n_altup") (ZI 1)) (NE (FLD (ARR (V "pm") "altup_proj_raw") "data") (V "NULL")));
         CDECL CT_Int "has_ple"   (LAND (NE (ARR (V "pm") "per_layer_tok_embd") (V "NULL")) (GT (ARR (V "pm") "n_embd_per_layer") (ZI 0)));
         DECL p_ten "x" (CALL "ptlf_graph_embed_p16" [V "ctx"; V "pm"; V "t_tokens"; V "n_tokens"]);
@@ -3079,8 +3104,10 @@ Definition ptlf_graph_builders_ast : list cdecl :=
         IF1 (V "has_altup")
           [ SET (V "x") (CALL "ptlf_graph_altup_unembed" [V "ctx"; V "pm"; V "streams"; CAST CT_I32 (V "n_tokens")]) ];
         DECL p_ten "x_out" (V "x");
-        IF1 (LT (V "n_outputs") (V "n_tokens"))
-          [ SET (V "x_out") (CALL "ggml_view_2d" [V "ctx"; V "x"; IDX (ARR (V "x") "ne") (ZI 0); V "n_outputs"; IDX (ARR (V "x") "nb") (ZI 1); MUL (CAST CT_Size (SUB (V "n_tokens") (V "n_outputs"))) (IDX (ARR (V "x") "nb") (ZI 1))]) ];
+        IF2 (NE (V "t_out_ids") (V "NULL"))
+          [ SET (V "x_out") (CALL "ptlf_graph_gather_rows" [V "ctx"; V "x"; V "t_out_ids"]) ]
+          [ IF1 (LT (V "n_outputs") (V "n_tokens"))
+              [ SET (V "x_out") (CALL "ggml_view_2d" [V "ctx"; V "x"; IDX (ARR (V "x") "ne") (ZI 0); V "n_outputs"; IDX (ARR (V "x") "nb") (ZI 1); MUL (CAST CT_Size (SUB (V "n_tokens") (V "n_outputs"))) (IDX (ARR (V "x") "nb") (ZI 1))]) ] ];
         SET (FLD (ARR (V "pm") "out_norm_args") "n_cols") (CAST CT_Size (ARR (V "pm") "n_embd"));
         SET (FLD (ARR (V "pm") "out_norm_args") "eps")    (ARR (V "pm") "eps_p16");
         SET (FLD (ARR (V "pm") "out_norm_args") "gamma")  (ARR (V "pm") "output_norm");
