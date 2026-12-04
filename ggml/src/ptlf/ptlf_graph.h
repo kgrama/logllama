@@ -308,46 +308,7 @@ static inline size_t ptlf_nb_pow2(size_t nb, int * out_k) {
     return m;
 }
 static inline void ptlf_m7_pack_hmodes(uint8_t * hx_u8, uint16_t * hx_scales, const uint16_t * rot_all, size_t nb, size_t nb_pow2, int k_pow2) {
-    if (((!hx_u8) || ((!hx_scales) || (nb == 0)))) {
-        return;
-    }
-    uint16_t hbuf_stk[8192];
-    uint16_t col_stk[256];
-    uint16_t * hbuf_heap = ((nb_pow2 > 256) ? ((uint16_t *)(malloc(((nb_pow2 * 32) * sizeof(uint16_t))))) : NULL);
-    uint16_t * col_heap = ((nb_pow2 > 256) ? ((uint16_t *)(malloc((nb_pow2 * sizeof(uint16_t))))) : NULL);
-    uint16_t * hbuf = ((nb_pow2 > 256) ? hbuf_heap : hbuf_stk);
-    uint16_t * col = ((nb_pow2 > 256) ? col_heap : col_stk);
-    const uint16_t inv_sq = ((nb_pow2 > 1) ? p16_rsqrt(p16_of_pos_int(((int32_t)(nb_pow2)))) : PTLF_ONE16);
-    for (size_t i = 0; (i < 32); (++i)) {
-        for (size_t b = 0; (b < nb); (++b)) {
-            col[b] = rot_all[((b * 32) + i)];
-        }
-        for (size_t b = nb; (b < nb_pow2); (++b)) {
-            col[b] = 0;
-        }
-        if ((k_pow2 > 0)) {
-            p16_fwht(k_pow2, col);
-            for (size_t m = 0; (m < nb_pow2); (++m)) {
-                col[m] = p16_mul(col[m], inv_sq);
-            }
-        }
-        for (size_t m = 0; (m < nb_pow2); (++m)) {
-            hbuf[((m * 32) + i)] = col[m];
-        }
-    }
-    for (size_t m = 0; (m < nb_pow2); (++m)) {
-        const uint16_t * hm = (hbuf + (m * 32));
-        uint16_t sc = p16_max_r_vec(hm, 32);
-        hx_scales[m] = sc;
-        uint8_t * dst_u8 = (hx_u8 + (m * 32));
-        ptlf_m7_quant_block32_u8(NULL, dst_u8, sc, hm);
-    }
-    if (col_heap) {
-        free(col_heap);
-    }
-    if (hbuf_heap) {
-        free(hbuf_heap);
-    }
+    ptlf_m7_pack_hmodes_simd(hx_u8, hx_scales, rot_all, nb, nb_pow2, k_pow2);
 }
 static inline void ptlf_m7_pack_vec_soa(ptlf_m32_block_t * blocks, uint8_t * x_u8, uint16_t * x_scales, uint8_t * hx_u8, uint16_t * hx_scales, const uint16_t * v, size_t n, int do_rot) {
     const size_t nb = ((n + 31) / 32);
@@ -477,7 +438,7 @@ typedef struct ptlf_radix_m7_node {
     int has_val;
     ptlf_m7_vec_t k;
     ptlf_m7_vec_t v;
-    struct ptlf_radix_m7_node * children;
+    struct ptlf_radix_m7_node * * children;
     size_t n_children;
     size_t cap_children;
 } ptlf_radix_m7_node_t;
@@ -498,7 +459,8 @@ static inline void ptlf_radix_m7_free_node(ptlf_radix_m7_node_t * node) {
         return;
     }
     for (size_t i = 0; (i < node->n_children); (++i)) {
-        ptlf_radix_m7_free_node((&node->children[i]));
+        ptlf_radix_m7_free_node(node->children[i]);
+        free(node->children[i]);
     }
     ptlf_m7_vec_free((&node->k));
     ptlf_m7_vec_free((&node->v));
@@ -509,22 +471,25 @@ static inline void ptlf_radix_m7_free_node(ptlf_radix_m7_node_t * node) {
 }
 static inline ptlf_radix_m7_node_t * ptlf_radix_m7_get_or_add(ptlf_radix_m7_node_t * node, int32_t tok) {
     for (size_t i = 0; (i < node->n_children); (++i)) {
-        if ((node->children[i].tok == tok)) {
-            return (&node->children[i]);
+        if ((node->children[i]->tok == tok)) {
+            return node->children[i];
         }
     }
     if ((node->n_children == node->cap_children)) {
         size_t new_cap = (node->cap_children ? (node->cap_children * 2) : 4);
-        ptlf_radix_m7_node_t * grown = ((ptlf_radix_m7_node_t *)(realloc(node->children, (new_cap * sizeof(ptlf_radix_m7_node_t)))));
+        ptlf_radix_m7_node_t * * grown = ((ptlf_radix_m7_node_t * *)(realloc(node->children, (new_cap * sizeof(ptlf_radix_m7_node_t *)))));
         if ((!grown)) {
             return NULL;
         }
         node->children = grown;
         node->cap_children = new_cap;
     }
-    ptlf_radix_m7_node_t * c = (&node->children[(node->n_children++)]);
-    memset(c, 0, sizeof((*c)));
+    ptlf_radix_m7_node_t * c = ptlf_radix_m7_new();
+    if ((!c)) {
+        return NULL;
+    }
     c->tok = tok;
+    node->children[(node->n_children++)] = c;
     return c;
 }
 typedef struct {
@@ -550,7 +515,7 @@ typedef struct ptlf_radix_p16_node {
     int has_val;
     uint16_t * k;
     uint16_t * v;
-    struct ptlf_radix_p16_node * children;
+    struct ptlf_radix_p16_node * * children;
     size_t n_children;
     size_t cap_children;
 } ptlf_radix_p16_node_t;
@@ -568,22 +533,25 @@ static inline ptlf_radix_p16_node_t * ptlf_radix_p16_new(void) {
 }
 static inline ptlf_radix_p16_node_t * ptlf_radix_p16_get_or_add(ptlf_radix_p16_node_t * node, int32_t tok) {
     for (size_t i = 0; (i < node->n_children); (++i)) {
-        if ((node->children[i].tok == tok)) {
-            return (&node->children[i]);
+        if ((node->children[i]->tok == tok)) {
+            return node->children[i];
         }
     }
     if ((node->n_children == node->cap_children)) {
         size_t new_cap = (node->cap_children ? (node->cap_children * 2) : 4);
-        ptlf_radix_p16_node_t * grown = ((ptlf_radix_p16_node_t *)(realloc(node->children, (new_cap * sizeof(ptlf_radix_p16_node_t)))));
+        ptlf_radix_p16_node_t * * grown = ((ptlf_radix_p16_node_t * *)(realloc(node->children, (new_cap * sizeof(ptlf_radix_p16_node_t *)))));
         if ((!grown)) {
             return NULL;
         }
         node->children = grown;
         node->cap_children = new_cap;
     }
-    ptlf_radix_p16_node_t * c = (&node->children[(node->n_children++)]);
-    memset(c, 0, sizeof((*c)));
+    ptlf_radix_p16_node_t * c = ptlf_radix_p16_new();
+    if ((!c)) {
+        return NULL;
+    }
     c->tok = tok;
+    node->children[(node->n_children++)] = c;
     return c;
 }
 // Flat 3D MoE expert stack [n_cols, n_rows, n_experts] per ptlf_moe.v: row(e, r) = e * n_rows + r
@@ -803,7 +771,8 @@ static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct
             }
             src_row = scaled;
         }
-        ptlf_m7_pack_vec_soa(((ptlf_m32_block_t *)(base)), ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb), ptlf_m7_tok_hxu8(base, nb), ptlf_m7_tok_hxscales(base, nb, nb_pow2), src_row, n_cols, 1);
+        const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 3));
+        ptlf_m7_pack_vec_soa(((ptlf_m32_block_t *)(base)), ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb), (need_hmodes ? ptlf_m7_tok_hxu8(base, nb) : NULL), (need_hmodes ? ptlf_m7_tok_hxscales(base, nb, nb_pow2) : NULL), src_row, n_cols, 1);
     }
     free(scaled);
 }
@@ -838,7 +807,9 @@ static inline struct ggml_tensor * ptlf_graph_rms_scale_m7(struct ggml_context *
 // Graph Op 3: Pack 2D PTLF16 activations into rotated m7 + sum_rot
 static inline void ptlf_graph_pack_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
     ((void)(shape));
-    const int do_rot = ((int)(((intptr_t)(userdata))));
+    const int flags = ((int)(((intptr_t)(userdata))));
+    const int do_rot = (flags & 1);
+    const int need_hmodes = ((flags & 2) == 0);
     const int64_t n_cols = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const size_t nb = (((size_t)((n_cols + 31))) / 32);
@@ -848,20 +819,21 @@ static inline void ptlf_graph_pack_m7_op(struct ggml_tensor * dst, const struct 
     const int64_t t1 = ((n_tokens * (ith + 1)) / nth);
     for (int64_t t = t0; (t < t1); (++t)) {
         uint8_t * base = (((uint8_t *)(dst->data)) + (((size_t)(t)) * stride));
-        ptlf_m7_pack_vec_soa(((ptlf_m32_block_t *)(base)), ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb), ptlf_m7_tok_hxu8(base, nb), ptlf_m7_tok_hxscales(base, nb, nb_pow2), (((const uint16_t *)(x->data)) + (((size_t)(t)) * n_cols)), ((size_t)(n_cols)), do_rot);
+        ptlf_m7_pack_vec_soa(((ptlf_m32_block_t *)(base)), ptlf_m7_tok_u8(base, nb), ptlf_m7_tok_scales(base, nb), (need_hmodes ? ptlf_m7_tok_hxu8(base, nb) : NULL), (need_hmodes ? ptlf_m7_tok_hxscales(base, nb, nb_pow2) : NULL), (((const uint16_t *)(x->data)) + (((size_t)(t)) * n_cols)), ((size_t)(n_cols)), do_rot);
     }
 }
-static inline struct ggml_tensor * ptlf_graph_pack_m7(struct ggml_context * ctx, struct ggml_tensor * x) {
+static inline struct ggml_tensor * ptlf_graph_pack_m7_ex(struct ggml_context * ctx, struct ggml_tensor * x, int do_rot, int need_hmodes) {
     ptlf_graph_check(x);
     size_t stride = ptlf_m7_packed_stride(((size_t)(x->ne[0])));
     struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ((int64_t)(stride)), x->ne[1]);
-    return ggml_map_custom2(ctx, shape, x, ptlf_graph_pack_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(1)))));
+    const int flags = ((do_rot ? 1 : 0) | (need_hmodes ? 0 : 2));
+    return ggml_map_custom2(ctx, shape, x, ptlf_graph_pack_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(flags)))));
+}
+static inline struct ggml_tensor * ptlf_graph_pack_m7(struct ggml_context * ctx, struct ggml_tensor * x) {
+    return ptlf_graph_pack_m7_ex(ctx, x, 1, 1);
 }
 static inline struct ggml_tensor * ptlf_graph_of_rot_m7(struct ggml_context * ctx, struct ggml_tensor * x_rot) {
-    ptlf_graph_check(x_rot);
-    size_t stride = ptlf_m7_packed_stride(((size_t)(x_rot->ne[0])));
-    struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ((int64_t)(stride)), x_rot->ne[1]);
-    return ggml_map_custom2(ctx, shape, x_rot, ptlf_graph_pack_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(0)))));
+    return ptlf_graph_pack_m7_ex(ctx, x_rot, 0, 1);
 }
 static inline void ptlf_unpack_u4_block_i8(int8_t * dst32, int B, const uint8_t * qs16) {
     ptlf_unpack_u4_block_i8_simd(dst32, B, qs16);
@@ -1566,7 +1538,9 @@ static inline struct ggml_tensor * ptlf_graph_gemm_scaled(struct ggml_context * 
 }
 // Graph Op 4b: Rotated-domain residual add (x_m7 + delta_p16 -> x_next_m7)
 static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * x_m7, const struct ggml_tensor * delta_p16, int ith, int nth, void * userdata) {
-    const int do_rot = ((int)(((intptr_t)(userdata))));
+    const int flags = ((int)(((intptr_t)(userdata))));
+    const int do_rot = (flags & 1);
+    const int need_hmodes = ((flags & 2) == 0);
     const int64_t n_cols = delta_p16->ne[0];
     const int64_t n_tokens = delta_p16->ne[1];
     const size_t nb = (((size_t)((n_cols + 31))) / 32);
@@ -1576,8 +1550,8 @@ static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const stru
     const int64_t t0 = ((n_tokens * ith) / nth);
     const int64_t t1 = ((n_tokens * (ith + 1)) / nth);
     uint16_t rot_stk[8192];
-    uint16_t * rot_heap = ((nb > 256) ? ((uint16_t *)(malloc(((nb * 32) * sizeof(uint16_t))))) : NULL);
-    uint16_t * rot_all = ((nb > 256) ? rot_heap : ((nb > 0) ? rot_stk : NULL));
+    uint16_t * rot_heap = ((need_hmodes && (nb > 256)) ? ((uint16_t *)(malloc(((nb * 32) * sizeof(uint16_t))))) : NULL);
+    uint16_t * rot_all = (need_hmodes ? ((nb > 256) ? rot_heap : ((nb > 0) ? rot_stk : NULL)) : NULL);
     for (int64_t t = t0; (t < t1); (++t)) {
         const uint16_t * delta_t = (((const uint16_t *)(delta_p16->data)) + (((size_t)(t)) * n_cols));
         const ptlf_m32_block_t * x_blks = ((const ptlf_m32_block_t *)((((const uint8_t *)(x_m7->data)) + (((size_t)(t)) * stride))));
@@ -1591,7 +1565,7 @@ static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const stru
             uint16_t rd[32];
             uint16_t rs[32];
             if (do_rot) {
-                p16_pad_rot32(rd, (delta_t + off), len);
+                ptlf_pad_rot32_simd(rd, (delta_t + off), len);
             } else {
                 memcpy(rd, (delta_t + off), (len * sizeof(uint16_t)));
                 if ((len < 32)) {
@@ -1605,16 +1579,12 @@ static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const stru
             if (rot_all) {
                 memcpy((rot_all + (b * 32)), rs, (32 * sizeof(uint16_t)));
             }
-            uint16_t sc = p16_max_r_vec(rs, 32);
+            uint16_t sc = ptlf_p16_max_r_vec_simd(rs, 32);
             o_blks[b].len = 32;
             o_blks[b].scale = sc;
             o_sc[b] = sc;
             uint8_t * ou = (o_u8 + (b * 32));
-            for (size_t i = 0; (i < 32); (++i)) {
-                ptlf_m32_elem_t q = m32_quant_elem(7, sc, rs[i]);
-                o_blks[b].qs[i] = m32_pack_u8(q);
-                ou[i] = ((uint8_t)((((uint8_t)(ptlf_m32_elem_to_i8(7, q))) ^ 128u)));
-            }
+            ptlf_m7_quant_block32_u8(o_blks[b].qs, ou, sc, rs);
         }
         if (rot_all) {
             ptlf_m7_pack_hmodes(ptlf_m7_tok_hxu8(o_base, nb), ptlf_m7_tok_hxscales(o_base, nb, nb_pow2), rot_all, nb, nb_pow2, k_pow2);
@@ -1622,11 +1592,15 @@ static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const stru
     }
     free(rot_heap);
 }
+static inline struct ggml_tensor * ptlf_graph_res_add_m7_ex(struct ggml_context * ctx, struct ggml_tensor * x_m7, struct ggml_tensor * delta_p16, int do_rot, int need_hmodes) {
+    const int flags = ((do_rot ? 1 : 0) | (need_hmodes ? 0 : 2));
+    return ggml_map_custom2(ctx, x_m7, delta_p16, ptlf_graph_res_add_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(flags)))));
+}
 static inline struct ggml_tensor * ptlf_graph_res_add_m7(struct ggml_context * ctx, struct ggml_tensor * x_m7, struct ggml_tensor * delta_p16) {
-    return ggml_map_custom2(ctx, x_m7, delta_p16, ptlf_graph_res_add_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(1)))));
+    return ptlf_graph_res_add_m7_ex(ctx, x_m7, delta_p16, 1, 1);
 }
 static inline struct ggml_tensor * ptlf_graph_res_add_m7_rot(struct ggml_context * ctx, struct ggml_tensor * x_m7, struct ggml_tensor * delta_rot) {
-    return ggml_map_custom2(ctx, x_m7, delta_rot, ptlf_graph_res_add_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(0)))));
+    return ptlf_graph_res_add_m7_ex(ctx, x_m7, delta_rot, 0, 1);
 }
 // Graph Op 5: Broadcast 1D bias add over 2D PTLF16 tensor
 static inline void ptlf_graph_bias_add_op(struct ggml_tensor * dst, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
@@ -4276,6 +4250,7 @@ static inline struct ggml_tensor * ptlf_graph_gather_rows(struct ggml_context * 
 static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, struct ggml_tensor * t_pos, struct ggml_tensor * t_out_ids, int64_t n_tokens, int64_t n_outputs) {
     const int has_altup = ((pm->n_altup > 1) && (pm->altup_proj_raw.data != NULL));
     const int has_ple = ((pm->per_layer_tok_embd != NULL) && (pm->n_embd_per_layer > 0));
+    const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 3));
     int need_p16 = has_ple;
     for (int l = 0; (l < pm->n_layer); (++l)) {
         if ((pm->layers[l].laurel_l_raw.data || pm->layers[l].out_scale)) {
@@ -4301,7 +4276,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
         if (has_altup) {
             preds = ptlf_graph_altup_predict(ctx, pm, ly, streams, ((int32_t)(n_tokens)));
             act_pred = ggml_view_2d(ctx, preds, pm->n_embd, n_tokens, preds->nb[1], ((((size_t)(pm->i_altup_act)) * ((size_t)(n_tokens))) * preds->nb[1]));
-            x_m7 = ptlf_graph_pack_m7(ctx, act_pred);
+            x_m7 = ptlf_graph_pack_m7_ex(ctx, act_pred, 1, need_hmodes);
         }
         ly->attn_norm_args.n_cols = ((size_t)(pm->n_embd));
         ly->attn_norm_args.eps = pm->eps_p16;
@@ -4334,7 +4309,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
                 ba_dn = ggml_map_custom3(ctx, ba_shape, beta_dn, alpha_dn, ptlf_graph_dn_concat_ba_op, GGML_N_TASKS_MAX, NULL);
             }
             struct ggml_tensor * dn_ctx = ptlf_graph_deltanet(ctx, ly, qkv_in, z_dn, ba_dn, t_pos);
-            struct ggml_tensor * dn_m7 = ptlf_graph_pack_m7(ctx, dn_ctx);
+            struct ggml_tensor * dn_m7 = ptlf_graph_pack_m7_ex(ctx, dn_ctx, 1, need_hmodes);
             attn_out = ptlf_graph_gemm(ctx, (&ly->ssm_out), dn_m7);
         } else {
             struct ggml_tensor * q = NULL;
@@ -4389,7 +4364,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
                 k = ptlf_graph_rope_pos(ctx, k, t_pos, (&pm->rope_args));
                 attn_ctx = ptlf_graph_radix_attn_with_sync(ctx, ly, q, k, v, t_tokens, (&kv_syncs[l]));
             }
-            struct ggml_tensor * ctx_m7 = (q_gate ? ptlf_graph_pack_m7(ctx, ptlf_graph_unrot_mul_sigmoid(ctx, attn_ctx, q_gate)) : ptlf_graph_of_rot_m7(ctx, attn_ctx));
+            struct ggml_tensor * ctx_m7 = (q_gate ? ptlf_graph_pack_m7_ex(ctx, ptlf_graph_unrot_mul_sigmoid(ctx, attn_ctx, q_gate), 1, need_hmodes) : ptlf_graph_pack_m7_ex(ctx, attn_ctx, 0, need_hmodes));
             attn_out = ptlf_graph_bias_add(ctx, ptlf_graph_gemm(ctx, (&ly->wo), ctx_m7), ly->bo);
         }
         if (ly->attn_post_norm) {
@@ -4402,16 +4377,16 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
         if (laurel_out) {
             struct ggml_tensor * cur_p16 = ptlf_graph_add(ctx, (has_altup ? act_pred : x_p16), attn_out);
             attn_laurel = ptlf_graph_add_scale_inv_sqrt2(ctx, cur_p16, laurel_out);
-            x_m7 = ptlf_graph_pack_m7(ctx, attn_laurel);
+            x_m7 = ptlf_graph_pack_m7_ex(ctx, attn_laurel, 1, need_hmodes);
             if (((!has_altup) && x_p16)) {
                 x_p16 = attn_laurel;
             }
         } else {
             if (has_altup) {
                 attn_laurel = ptlf_graph_add(ctx, act_pred, attn_out);
-                x_m7 = ptlf_graph_pack_m7(ctx, attn_laurel);
+                x_m7 = ptlf_graph_pack_m7_ex(ctx, attn_laurel, 1, need_hmodes);
             } else {
-                x_m7 = (ly->wo.left_rot ? ptlf_graph_res_add_m7_rot(ctx, x_m7, attn_out) : ptlf_graph_res_add_m7(ctx, x_m7, attn_out));
+                x_m7 = ptlf_graph_res_add_m7_ex(ctx, x_m7, attn_out, (ly->wo.left_rot ? 0 : 1), need_hmodes);
                 if (x_p16) {
                     x_p16 = ptlf_graph_add(ctx, x_p16, attn_out);
                 }
@@ -4431,7 +4406,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
             struct ggml_tensor * gate = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, (&ly->w_gate_exps), x_m7, r_ids), s_ffn), r_ids, ly->w_gate_exps_b);
             struct ggml_tensor * up = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_scale_tok(ctx, ptlf_graph_moe_mmid_m32(ctx, (&ly->w_up_exps), x_m7, r_ids), s_ffn), r_ids, ly->w_up_exps_b);
             struct ggml_tensor * ff_h = (ly->swiglu_limit ? ptlf_graph_swiglu_clamped(ctx, gate, up, ly) : (ly->use_geglu ? ptlf_graph_geglu(ctx, gate, up) : ptlf_graph_swiglu(ctx, gate, up)));
-            struct ggml_tensor * ff_m7 = ptlf_graph_pack_m7(ctx, ff_h);
+            struct ggml_tensor * ff_m7 = ptlf_graph_pack_m7_ex(ctx, ff_h, 1, need_hmodes);
             struct ggml_tensor * down = ptlf_graph_moe_bias_add(ctx, ptlf_graph_moe_mmid_m32(ctx, (&ly->w_down_exps), ff_m7, r_ids), r_ids, ly->w_down_exps_b);
             ff_out = ptlf_graph_moe_combine_p16(ctx, down, r_weights);
             if (ly->ffn_post_norm_2) {
@@ -4443,7 +4418,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
             if ((ly->w_gate.n_rows > 0)) {
                 struct ggml_tensor * dg = ptlf_graph_gemm_scaled(ctx, (&ly->w_gate), x_m7, s_ffn);
                 struct ggml_tensor * du = ptlf_graph_gemm_scaled(ctx, (&ly->w_up), x_m7, s_ffn);
-                struct ggml_tensor * dh = ptlf_graph_pack_m7(ctx, (ly->use_geglu ? ptlf_graph_geglu(ctx, dg, du) : ptlf_graph_swiglu(ctx, dg, du)));
+                struct ggml_tensor * dh = ptlf_graph_pack_m7_ex(ctx, (ly->use_geglu ? ptlf_graph_geglu(ctx, dg, du) : ptlf_graph_swiglu(ctx, dg, du)), 1, need_hmodes);
                 struct ggml_tensor * dm = ptlf_graph_gemm(ctx, (&ly->w_down), dh);
                 if (ly->ffn_post_norm_1) {
                     ly->ffn_post_norm_1_args.n_cols = ((size_t)(pm->n_embd));
@@ -4456,7 +4431,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
                 if ((ly->w_gate_shexp.n_rows > 0)) {
                     struct ggml_tensor * sg = ptlf_graph_gemm_scaled(ctx, (&ly->w_gate_shexp), x_m7, s_ffn);
                     struct ggml_tensor * su = ptlf_graph_gemm_scaled(ctx, (&ly->w_up_shexp), x_m7, s_ffn);
-                    struct ggml_tensor * sh = ptlf_graph_pack_m7(ctx, (ly->use_geglu ? ptlf_graph_geglu(ctx, sg, su) : ptlf_graph_swiglu(ctx, sg, su)));
+                    struct ggml_tensor * sh = ptlf_graph_pack_m7_ex(ctx, (ly->use_geglu ? ptlf_graph_geglu(ctx, sg, su) : ptlf_graph_swiglu(ctx, sg, su)), 1, need_hmodes);
                     ff_out = ptlf_graph_add(ctx, ff_out, ptlf_graph_gemm(ctx, (&ly->w_down_shexp), sh));
                 }
             }
@@ -4473,7 +4448,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
 #else
             ff_h = ptlf_graph_ffn_glu_fused(ctx, ly, x_m7, s_ffn);
 #endif
-            struct ggml_tensor * ff_m7 = ptlf_graph_pack_m7(ctx, ff_h);
+            struct ggml_tensor * ff_m7 = ptlf_graph_pack_m7_ex(ctx, ff_h, 1, need_hmodes);
             ff_out = ptlf_graph_gemm(ctx, (&ly->w_down), ff_m7);
         }
         if (ly->ffn_post_norm) {
@@ -4502,7 +4477,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
             }
             streams = corrected;
         } else {
-            x_m7 = (ly->w_down.left_rot ? ptlf_graph_res_add_m7_rot(ctx, x_m7, ff_out) : ptlf_graph_res_add_m7(ctx, x_m7, ff_out));
+            x_m7 = ptlf_graph_res_add_m7_ex(ctx, x_m7, ff_out, (ly->w_down.left_rot ? 0 : 1), need_hmodes);
             if (x_p16) {
                 x_p16 = ptlf_graph_add(ctx, x_p16, ff_out);
             }
@@ -4518,17 +4493,17 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
                     pe = ptlf_graph_rmsnorm_p16(ctx, pe, (&ly->per_layer_post_norm_args));
                 }
                 x_p16 = ptlf_graph_add(ctx, x_p16, pe);
-                x_m7 = ptlf_graph_res_add_m7(ctx, x_m7, pe);
+                x_m7 = ptlf_graph_res_add_m7_ex(ctx, x_m7, pe, 1, need_hmodes);
             }
             if ((ly->out_scale && x_p16)) {
                 x_p16 = ptlf_graph_scale_p16(ctx, x_p16, ly->out_scale[0]);
-                x_m7 = ptlf_graph_pack_m7(ctx, x_p16);
+                x_m7 = ptlf_graph_pack_m7_ex(ctx, x_p16, 1, need_hmodes);
             }
         }
     }
     free(kv_syncs);
     if (has_altup) {
-        x_m7 = ptlf_graph_pack_m7(ctx, ptlf_graph_altup_unembed(ctx, pm, streams, ((int32_t)(n_tokens))));
+        x_m7 = ptlf_graph_pack_m7_ex(ctx, ptlf_graph_altup_unembed(ctx, pm, streams, ((int32_t)(n_tokens))), 1, need_hmodes);
     }
     struct ggml_tensor * x_out_m7 = x_m7;
     if ((t_out_ids != NULL)) {

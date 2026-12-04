@@ -1994,6 +1994,123 @@ Definition fn_rot32_to_i8_qsum_simd : cdecl :=
               if1 (V "dst_u8") [set_ (idx (V "dst_u8") (V "i")) (cast CT_U8 (bxor (cast CT_U8 (cast CT_I8 (V "qv"))) (U 128)))] ] ];
       if1 (V "out_qsum") [set_ (deref (V "out_qsum")) (cast CT_I16 (V "qsum"))] ].
 
+(* Zero-transpose row-wise AVX2 fixed-point FWHT + fused direct u8 quantization
+   for Hadamard residual modes (m3/m2; proved in hmodes_fwht_i32_no_overflow, rot32_i32_quant_no_overflow). *)
+Definition fn_m7_pack_hmodes_simd : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_m7_pack_hmodes_simd"
+    [(ptr CT_U8, "hx_u8"); (ptr CT_U16, "hx_scales"); (cptr CT_U16, "rot_all");
+     (CT_Size, "nb"); (CT_Size, "nb_pow2"); (CT_Int, "k_pow2")]
+    [ if1 (lor (lnot (V "hx_u8")) (lor (lnot (V "hx_scales")) (ceq (V "nb") (I 0)))) [retv];
+      decl CT_U16 "r_max" (C "ptlf_p16_max_r_vec_simd" [V "rot_all"; mul (V "nb") (I 32)]);
+      if1 (ceq (V "r_max") (I 0))
+        [ CS_Expr (C "memset" [V "hx_scales"; I 0; mul (V "nb_pow2") (CE_Sizeof CT_U16)]);
+          CS_Expr (C "memset" [V "hx_u8"; I 128; mul (V "nb_pow2") (I 32)]);
+          retv ];
+      cdecl_ CT_I32 "q_max_u" (cast CT_I32 (shr (V "r_max") (I 8)));
+      cdecl_ CT_I32 "q_max"   (sub (V "q_max_u") (div_ (V "PTLF_BIAS16") (V "PTLF_RUNGS16")));
+      cdecl_ CT_U16 "inv_sq"  (tern (cgt (V "nb_pow2") (I 1)) (C "p16_rsqrt" [C "p16_of_pos_int" [cast CT_I32 (V "nb_pow2")]]) (V "PTLF_ONE16"));
+      CS_DeclArr false false CT_I32 "hbuf_stk" [8192%nat] None;
+      decl (ptr CT_I32) "hbuf_heap" (tern (cgt (V "nb_pow2") (I 256)) (cast (ptr CT_I32) (C "malloc" [mul (mul (V "nb_pow2") (I 32)) (CE_Sizeof CT_I32)])) (V "NULL"));
+      decl (ptr CT_I32) "hbuf" (tern (cgt (V "nb_pow2") (I 256)) (V "hbuf_heap") (V "hbuf_stk"));
+      CS_IfDef "defined(__AVX2__)"
+        [ decl t_m128 "v_qmax"  (C "_mm_set1_epi32" [V "q_max_u"]);
+          decl t_m128 "v_rmask" (C "_mm_set1_epi32" [V "PTLF_CODE_MAX16"]);
+          decl t_m128 "v_smask" (C "_mm_set1_epi32" [V "PTLF_SIGN16"]);
+          decl t_m128 "v_zero"  (C "_mm_setzero_si128" []);
+          cdecl_ CT_Size "n_elems" (mul (V "nb") (I 32));
+          CS_For (decl CT_Size "i" (I 0)) (clt (V "i") (V "n_elems")) (addeq (V "i") (I 4))
+            [ decl t_m128 "vc"   (C "_mm_cvtepu16_epi32" [C "_mm_loadl_epi64" [cast (cptr t_m128) (add (V "rot_all") (V "i"))]]);
+              decl t_m128 "vr"   (C "_mm_and_si128" [V "vc"; V "v_rmask"]);
+              decl t_m128 "mnz"  (C "_mm_cmpgt_epi32" [V "vr"; V "v_zero"]);
+              decl t_m128 "vd"   (C "_mm_sub_epi32" [V "v_qmax"; C "_mm_srli_epi32" [V "vr"; I 8]]);
+              decl t_m128 "vk"   (C "_mm_and_si128" [V "vr"; C "_mm_set1_epi32" [I 255]]);
+              decl t_m128 "vt1"  (C "_mm_add_epi32" [C "_mm_srai_epi32" [C "_mm_mullo_epi32" [V "vk"; C "_mm_set1_epi32" [I 87]]; I 8]; C "_mm_set1_epi32" [I 388]]);
+              decl t_m128 "vt2"  (C "_mm_add_epi32" [C "_mm_srai_epi32" [C "_mm_mullo_epi32" [V "vt1"; V "vk"]; I 8]; C "_mm_set1_epi32" [I 1244]]);
+              decl t_m128 "vm"   (C "_mm_add_epi32" [C "_mm_set1_epi32" [I 2048];
+                                    C "_mm_srai_epi32" [C "_mm_add_epi32" [C "_mm_mullo_epi32" [V "vt2"; V "vk"]; C "_mm_set1_epi32" [I 128]]; I 8]]);
+              decl t_m128 "vsc"  (C "_mm_and_si128" [V "mnz"; C "ptlf_sse_scale_down_binexp" [V "vm"; V "vd"]]);
+              decl t_m128 "mneg" (C "_mm_cmpeq_epi32" [C "_mm_and_si128" [V "vc"; V "v_smask"]; V "v_smask"]);
+              decl t_m128 "vout" (C "_mm_blendv_epi8" [V "vsc"; C "_mm_sub_epi32" [V "v_zero"; V "vsc"]; V "mneg"]);
+              CS_Expr (C "_mm_storeu_si128" [cast (ptr t_m128) (add (V "hbuf") (V "i")); V "vout"]) ] ]
+        [ cdecl_ CT_Size "n_elems" (mul (V "nb") (I 32));
+          for_inc CT_Size "i" (I 0) (V "n_elems")
+            [ decl CT_U16 "c" (idx (V "rot_all") (V "i"));
+              decl CT_U16 "r" (cast CT_U16 (band (V "c") (V "PTLF_CODE_MAX16")));
+              ife (ceq (V "r") (I 0))
+                [ set_ (idx (V "hbuf") (V "i")) (I 0) ]
+                [ decl CT_I32 "d" (sub (V "q_max_u") (cast CT_I32 (shr (V "r") (I 8))));
+                  decl CT_I32 "v" (C "ptlf_scale_down_binexp_s32" [C "ptlf_mant_poly3_s32" [band (V "r") (I 255)]; V "d"]);
+                  set_ (idx (V "hbuf") (V "i")) (tern (band (V "c") (V "PTLF_SIGN16")) (neg (V "v")) (V "v")) ] ] ];
+      if1 (clt (V "nb") (V "nb_pow2"))
+        [ CS_Expr (C "memset" [add (V "hbuf") (mul (V "nb") (I 32)); I 0; mul (mul (sub (V "nb_pow2") (V "nb")) (I 32)) (CE_Sizeof CT_I32)]) ];
+      if1 (cgt (V "k_pow2") (I 0))
+        [ CS_For (decl CT_Size "step" (I 1)) (clt (V "step") (V "nb_pow2")) (CS_Assign (V "step") CA_Shl (I 1))
+            [ CS_For (decl CT_Size "base" (I 0)) (clt (V "base") (V "nb_pow2")) (addeq (V "base") (mul (V "step") (I 2)))
+                [ for_inc CT_Size "j" (I 0) (V "step")
+                    [ decl (ptr CT_I32) "ra" (add (V "hbuf") (mul (add (V "base") (V "j")) (I 32)));
+                      decl (ptr CT_I32) "rb" (add (V "hbuf") (mul (add (add (V "base") (V "j")) (V "step")) (I 32)));
+                      CS_IfDef "defined(__AVX2__)"
+                        [ CS_For (decl CT_Size "k" (I 0)) (clt (V "k") (I 32)) (addeq (V "k") (I 8))
+                            [ decl CT_Vec256 "va" (C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (add (V "ra") (V "k"))]);
+                              decl CT_Vec256 "vb" (C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (add (V "rb") (V "k"))]);
+                              CS_Expr (C "_mm256_storeu_si256" [cast (ptr CT_Vec256) (add (V "ra") (V "k")); C "_mm256_add_epi32" [V "va"; V "vb"]]);
+                              CS_Expr (C "_mm256_storeu_si256" [cast (ptr CT_Vec256) (add (V "rb") (V "k")); C "_mm256_sub_epi32" [V "va"; V "vb"]]) ] ]
+                        [ for_inc CT_Size "k" (I 0) (I 32)
+                            [ decl CT_I32 "va" (idx (V "ra") (V "k"));
+                              decl CT_I32 "vb" (idx (V "rb") (V "k"));
+                              set_ (idx (V "ra") (V "k")) (add (V "va") (V "vb"));
+                              set_ (idx (V "rb") (V "k")) (sub (V "va") (V "vb")) ] ] ] ] ] ];
+      for_inc CT_Size "m" (I 0) (V "nb_pow2")
+        [ decl (cptr CT_I32) "row" (add (V "hbuf") (mul (V "m") (I 32)));
+          decl (ptr CT_U8) "dst_u8" (add (V "hx_u8") (mul (V "m") (I 32)));
+          decl CT_I32 "max_abs" (I 0);
+          for_inc CT_Size "i" (I 0) (I 32)
+            [ decl CT_I32 "a" (tern (clt (idx (V "row") (V "i")) (I 0)) (neg (idx (V "row") (V "i"))) (idx (V "row") (V "i")));
+              if1 (cgt (V "a") (V "max_abs")) [set_ (V "max_abs") (V "a")] ];
+          if1 (ceq (V "max_abs") (I 0))
+            [ set_ (idx (V "hx_scales") (V "m")) (I 0);
+              CS_Expr (C "memset" [V "dst_u8"; I 128; I 32]);
+              CS_Continue ];
+          decl CT_I32 "s_enc" (V "max_abs");
+          decl CT_I32 "q_m"   (V "q_max");
+          CS_While (cge (V "s_enc") (I 1048576))
+            [ set_ (V "s_enc") (shr (mul (shr (V "s_enc") (I 4)) (I 1113)) (I 7));
+              CS_Expr (preinc (V "q_m")) ];
+          decl CT_U16 "sc" (C "p16_encode_mant" [I 0; V "q_m"; shl (V "s_enc") (I 11)]);
+          if1 (cgt (V "k_pow2") (I 0)) [set_ (V "sc") (C "p16_mul" [V "sc"; V "inv_sq"])];
+          set_ (idx (V "hx_scales") (V "m")) (V "sc");
+          decl CT_Int "sh" (I 0);
+          decl CT_I32 "m_sh" (V "max_abs");
+          CS_While (cgt (V "m_sh") (I 120544))
+            [ set_ (V "m_sh") (shr (V "m_sh") (I 1));
+              CS_Expr (preinc (V "sh")) ];
+          cdecl_ CT_I32 "rec" (div_ (add (I 4161536) (shr (V "m_sh") (I 1))) (V "m_sh"));
+          CS_IfDef "defined(__AVX2__)"
+            [ decl CT_Vec256 "vrec" (C "_mm256_set1_epi32" [V "rec"]);
+              decl CT_Vec256 "v16k" (C "_mm256_set1_epi32" [I 16384]);
+              decl CT_Vec256 "v127" (C "_mm256_set1_epi32" [I 127]);
+              decl t_m128 "vsh" (C "_mm_cvtsi32_si128" [V "sh"]);
+              decl CT_Vec256 "vx0" (C "_mm256_sra_epi32" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "row")]; V "vsh"]);
+              decl CT_Vec256 "vx1" (C "_mm256_sra_epi32" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (add (V "row") (I 8))]; V "vsh"]);
+              decl CT_Vec256 "vx2" (C "_mm256_sra_epi32" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (add (V "row") (I 16))]; V "vsh"]);
+              decl CT_Vec256 "vx3" (C "_mm256_sra_epi32" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (add (V "row") (I 24))]; V "vsh"]);
+              decl CT_Vec256 "q0"  (C "_mm256_sign_epi32" [C "_mm256_min_epi32" [V "v127"; C "_mm256_srai_epi32" [C "_mm256_add_epi32" [C "_mm256_mullo_epi32" [C "_mm256_abs_epi32" [V "vx0"]; V "vrec"]; V "v16k"]; I 15]]; V "vx0"]);
+              decl CT_Vec256 "q1"  (C "_mm256_sign_epi32" [C "_mm256_min_epi32" [V "v127"; C "_mm256_srai_epi32" [C "_mm256_add_epi32" [C "_mm256_mullo_epi32" [C "_mm256_abs_epi32" [V "vx1"]; V "vrec"]; V "v16k"]; I 15]]; V "vx1"]);
+              decl CT_Vec256 "q2"  (C "_mm256_sign_epi32" [C "_mm256_min_epi32" [V "v127"; C "_mm256_srai_epi32" [C "_mm256_add_epi32" [C "_mm256_mullo_epi32" [C "_mm256_abs_epi32" [V "vx2"]; V "vrec"]; V "v16k"]; I 15]]; V "vx2"]);
+              decl CT_Vec256 "q3"  (C "_mm256_sign_epi32" [C "_mm256_min_epi32" [V "v127"; C "_mm256_srai_epi32" [C "_mm256_add_epi32" [C "_mm256_mullo_epi32" [C "_mm256_abs_epi32" [V "vx3"]; V "vrec"]; V "v16k"]; I 15]]; V "vx3"]);
+              decl CT_Vec256 "p01" (C "_mm256_permute4x64_epi64" [C "_mm256_packs_epi32" [V "q0"; V "q1"]; I 216]);
+              decl CT_Vec256 "p23" (C "_mm256_permute4x64_epi64" [C "_mm256_packs_epi32" [V "q2"; V "q3"]; I 216]);
+              decl CT_Vec256 "qi8" (C "_mm256_permute4x64_epi64" [C "_mm256_packs_epi16" [V "p01"; V "p23"]; I 216]);
+              CS_Expr (C "_mm256_storeu_si256" [cast (ptr CT_Vec256) (V "dst_u8"); C "_mm256_xor_si256" [V "qi8"; C "_mm256_set1_epi8" [cast t_char (I 128)]]]) ]
+            [ for_inc CT_Size "i" (I 0) (I 32)
+                [ decl CT_I32 "v" (shr (idx (V "row") (V "i")) (V "sh"));
+                  decl CT_I32 "a" (tern (clt (V "v") (I 0)) (neg (V "v")) (V "v"));
+                  decl CT_I32 "mg" (shr (add (mul (V "a") (V "rec")) (I 16384)) (I 15));
+                  if1 (cgt (V "mg") (I 127)) [set_ (V "mg") (I 127)];
+                  decl CT_I32 "qv" (tern (clt (V "v") (I 0)) (neg (V "mg")) (V "mg"));
+                  set_ (idx (V "dst_u8") (V "i")) (cast CT_U8 (bxor (cast CT_U8 (cast CT_I8 (V "qv"))) (U 128))) ] ] ];
+      if1 (V "hbuf_heap") [CS_Expr (C "free" [V "hbuf_heap"])] ].
+
 (* --------------------------------------------------------------------- *)
 (* 7. Intel AMX-INT8 + AVX512F/DQ Epilogue                               *)
 (* --------------------------------------------------------------------- *)
@@ -2234,6 +2351,7 @@ Definition ptlf_simd_ast : list cdecl :=
     fn_acc8_merge_dots;
     fn_acc8_finish;
     fn_rot32_to_i8_qsum_simd;
+    fn_m7_pack_hmodes_simd;
     CD_IfDef "defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)"
       [ td_amx_tilecfg_t;
         fn_amx_enable_once;

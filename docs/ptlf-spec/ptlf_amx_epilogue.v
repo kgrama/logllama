@@ -652,3 +652,31 @@ Proof.
     by (apply Z.div_le_lower_bound; lia).
   lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 10. Hadamard-mode (hmodes) row-wise FWHT int32 bound & B>=4 gating    *)
+(* --------------------------------------------------------------------- *)
+
+(* For any nb_pow2 = 2^k with k <= 16 (n_embd <= 2^21), row-wise FWHT of
+   |x_i| <= 3767 stays strictly inside signed int32: 2^16 * 3767 = 246874112. *)
+Theorem hmodes_fwht_i32_no_overflow : forall k y,
+  0 <= k <= 16 ->
+  Z.abs y <= 2 ^ k * 3767 ->
+  -2147483648 <= y <= 2147483647.
+Proof.
+  intros k y Hk Hy.
+  assert (Hpow : 2 ^ k <= 2 ^ 16) by (apply Z.pow_le_mono_r; lia).
+  change (2 ^ 16) with 65536 in Hpow.
+  lia.
+Qed.
+
+(* When a quantized tensor has B >= 4 (m7..m4), corr_k = 0 so Hadamard residual
+   modes (hx_u8, hx_scales) contribute 0 terms to every matmul output. *)
+Definition hmodes_corr_k (B : Z) : Z := if B <=? 3 then 4 else 0.
+
+Theorem hmodes_gate_b_ge_4_exact : forall B,
+  4 <= B -> hmodes_corr_k B = 0.
+Proof.
+  intros B HB. unfold hmodes_corr_k.
+  destruct (Z.leb_spec B 3); [lia | reflexivity].
+Qed.

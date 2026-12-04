@@ -8,12 +8,12 @@
 #include <stdlib.h>
 
 typedef struct ptlf_radix_node {
-    int32_t                  tok;
-    int                      has_val;
-    ptlf_kv_entry_1blk_t     val;
-    struct ptlf_radix_node * children;
-    size_t                   n_children;
-    size_t                   cap_children;
+    int32_t                   tok;
+    int                       has_val;
+    ptlf_kv_entry_1blk_t      val;
+    struct ptlf_radix_node ** children;
+    size_t                    n_children;
+    size_t                    cap_children;
 } ptlf_radix_node_t;
 
 static inline ptlf_radix_node_t * ptlf_radix_new(void) {
@@ -24,7 +24,8 @@ static inline ptlf_radix_node_t * ptlf_radix_new(void) {
 static inline void ptlf_radix_free(ptlf_radix_node_t * node) {
     if (!node) return;
     for (size_t i = 0; i < node->n_children; ++i) {
-        ptlf_radix_free(&node->children[i]);
+        ptlf_radix_free(node->children[i]);
+        free(node->children[i]);
     }
     free(node->children);
     node->children = NULL;
@@ -34,7 +35,7 @@ static inline void ptlf_radix_free(ptlf_radix_node_t * node) {
 
 static inline ptlf_radix_node_t * ptlf_radix_find_child(ptlf_radix_node_t * node, int32_t tok) {
     for (size_t i = 0; i < node->n_children; ++i) {
-        if (node->children[i].tok == tok) return &node->children[i];
+        if (node->children[i]->tok == tok) return node->children[i];
     }
     return NULL;
 }
@@ -44,18 +45,16 @@ static inline ptlf_radix_node_t * ptlf_radix_get_or_add_child(ptlf_radix_node_t 
     if (found) return found;
     if (node->n_children == node->cap_children) {
         size_t new_cap = node->cap_children ? node->cap_children * 2 : 4;
-        ptlf_radix_node_t * grown = (ptlf_radix_node_t *) realloc(
-            node->children, new_cap * sizeof(ptlf_radix_node_t));
+        ptlf_radix_node_t ** grown = (ptlf_radix_node_t **) realloc(
+            node->children, new_cap * sizeof(ptlf_radix_node_t *));
         if (!grown) return NULL;
         node->children = grown;
         node->cap_children = new_cap;
     }
-    ptlf_radix_node_t * c = &node->children[node->n_children++];
+    ptlf_radix_node_t * c = ptlf_radix_new();
+    if (!c) return NULL;
     c->tok = tok;
-    c->has_val = 0;
-    c->children = NULL;
-    c->n_children = 0;
-    c->cap_children = 0;
+    node->children[node->n_children++] = c;
     return c;
 }
 

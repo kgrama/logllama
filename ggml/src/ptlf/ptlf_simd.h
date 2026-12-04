@@ -2101,6 +2101,151 @@ static inline void ptlf_rot32_to_i8_qsum_simd(int8_t * dst_i8, uint8_t * dst_u8,
         (*out_qsum) = ((int16_t)(qsum));
     }
 }
+static inline void ptlf_m7_pack_hmodes_simd(uint8_t * hx_u8, uint16_t * hx_scales, const uint16_t * rot_all, size_t nb, size_t nb_pow2, int k_pow2) {
+    if (((!hx_u8) || ((!hx_scales) || (nb == 0)))) {
+        return;
+    }
+    uint16_t r_max = ptlf_p16_max_r_vec_simd(rot_all, (nb * 32));
+    if ((r_max == 0)) {
+        memset(hx_scales, 0, (nb_pow2 * sizeof(uint16_t)));
+        memset(hx_u8, 128, (nb_pow2 * 32));
+        return;
+    }
+    const int32_t q_max_u = ((int32_t)((r_max >> 8)));
+    const int32_t q_max = (q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16));
+    const uint16_t inv_sq = ((nb_pow2 > 1) ? p16_rsqrt(p16_of_pos_int(((int32_t)(nb_pow2)))) : PTLF_ONE16);
+    int32_t hbuf_stk[8192];
+    int32_t * hbuf_heap = ((nb_pow2 > 256) ? ((int32_t *)(malloc(((nb_pow2 * 32) * sizeof(int32_t))))) : NULL);
+    int32_t * hbuf = ((nb_pow2 > 256) ? hbuf_heap : hbuf_stk);
+#if defined(__AVX2__)
+    __m128i v_qmax = _mm_set1_epi32(q_max_u);
+    __m128i v_rmask = _mm_set1_epi32(PTLF_CODE_MAX16);
+    __m128i v_smask = _mm_set1_epi32(PTLF_SIGN16);
+    __m128i v_zero = _mm_setzero_si128();
+    const size_t n_elems = (nb * 32);
+    for (size_t i = 0; (i < n_elems); i += 4) {
+        __m128i vc = _mm_cvtepu16_epi32(_mm_loadl_epi64(((const __m128i *)((rot_all + i)))));
+        __m128i vr = _mm_and_si128(vc, v_rmask);
+        __m128i mnz = _mm_cmpgt_epi32(vr, v_zero);
+        __m128i vd = _mm_sub_epi32(v_qmax, _mm_srli_epi32(vr, 8));
+        __m128i vk = _mm_and_si128(vr, _mm_set1_epi32(255));
+        __m128i vt1 = _mm_add_epi32(_mm_srai_epi32(_mm_mullo_epi32(vk, _mm_set1_epi32(87)), 8), _mm_set1_epi32(388));
+        __m128i vt2 = _mm_add_epi32(_mm_srai_epi32(_mm_mullo_epi32(vt1, vk), 8), _mm_set1_epi32(1244));
+        __m128i vm = _mm_add_epi32(_mm_set1_epi32(2048), _mm_srai_epi32(_mm_add_epi32(_mm_mullo_epi32(vt2, vk), _mm_set1_epi32(128)), 8));
+        __m128i vsc = _mm_and_si128(mnz, ptlf_sse_scale_down_binexp(vm, vd));
+        __m128i mneg = _mm_cmpeq_epi32(_mm_and_si128(vc, v_smask), v_smask);
+        __m128i vout = _mm_blendv_epi8(vsc, _mm_sub_epi32(v_zero, vsc), mneg);
+        _mm_storeu_si128(((__m128i *)((hbuf + i))), vout);
+    }
+#else
+    const size_t n_elems = (nb * 32);
+    for (size_t i = 0; (i < n_elems); (++i)) {
+        uint16_t c = rot_all[i];
+        uint16_t r = ((uint16_t)((c & PTLF_CODE_MAX16)));
+        if ((r == 0)) {
+            hbuf[i] = 0;
+        } else {
+            int32_t d = (q_max_u - ((int32_t)((r >> 8))));
+            int32_t v = ptlf_scale_down_binexp_s32(ptlf_mant_poly3_s32((r & 255)), d);
+            hbuf[i] = ((c & PTLF_SIGN16) ? (-v) : v);
+        }
+    }
+#endif
+    if ((nb < nb_pow2)) {
+        memset((hbuf + (nb * 32)), 0, (((nb_pow2 - nb) * 32) * sizeof(int32_t)));
+    }
+    if ((k_pow2 > 0)) {
+        for (size_t step = 1; (step < nb_pow2); step <<= 1) {
+            for (size_t base = 0; (base < nb_pow2); base += (step * 2)) {
+                for (size_t j = 0; (j < step); (++j)) {
+                    int32_t * ra = (hbuf + ((base + j) * 32));
+                    int32_t * rb = (hbuf + (((base + j) + step) * 32));
+#if defined(__AVX2__)
+                    for (size_t k = 0; (k < 32); k += 8) {
+                        __m256i va = _mm256_loadu_si256(((const __m256i *)((ra + k))));
+                        __m256i vb = _mm256_loadu_si256(((const __m256i *)((rb + k))));
+                        _mm256_storeu_si256(((__m256i *)((ra + k))), _mm256_add_epi32(va, vb));
+                        _mm256_storeu_si256(((__m256i *)((rb + k))), _mm256_sub_epi32(va, vb));
+                    }
+#else
+                    for (size_t k = 0; (k < 32); (++k)) {
+                        int32_t va = ra[k];
+                        int32_t vb = rb[k];
+                        ra[k] = (va + vb);
+                        rb[k] = (va - vb);
+                    }
+#endif
+                }
+            }
+        }
+    }
+    for (size_t m = 0; (m < nb_pow2); (++m)) {
+        const int32_t * row = (hbuf + (m * 32));
+        uint8_t * dst_u8 = (hx_u8 + (m * 32));
+        int32_t max_abs = 0;
+        for (size_t i = 0; (i < 32); (++i)) {
+            int32_t a = ((row[i] < 0) ? (-row[i]) : row[i]);
+            if ((a > max_abs)) {
+                max_abs = a;
+            }
+        }
+        if ((max_abs == 0)) {
+            hx_scales[m] = 0;
+            memset(dst_u8, 128, 32);
+            continue;
+        }
+        int32_t s_enc = max_abs;
+        int32_t q_m = q_max;
+        while ((s_enc >= 1048576)) {
+            s_enc = (((s_enc >> 4) * 1113) >> 7);
+            (++q_m);
+        }
+        uint16_t sc = p16_encode_mant(0, q_m, (s_enc << 11));
+        if ((k_pow2 > 0)) {
+            sc = p16_mul(sc, inv_sq);
+        }
+        hx_scales[m] = sc;
+        int sh = 0;
+        int32_t m_sh = max_abs;
+        while ((m_sh > 120544)) {
+            m_sh = (m_sh >> 1);
+            (++sh);
+        }
+        const int32_t rec = ((4161536 + (m_sh >> 1)) / m_sh);
+#if defined(__AVX2__)
+        __m256i vrec = _mm256_set1_epi32(rec);
+        __m256i v16k = _mm256_set1_epi32(16384);
+        __m256i v127 = _mm256_set1_epi32(127);
+        __m128i vsh = _mm_cvtsi32_si128(sh);
+        __m256i vx0 = _mm256_sra_epi32(_mm256_loadu_si256(((const __m256i *)(row))), vsh);
+        __m256i vx1 = _mm256_sra_epi32(_mm256_loadu_si256(((const __m256i *)((row + 8)))), vsh);
+        __m256i vx2 = _mm256_sra_epi32(_mm256_loadu_si256(((const __m256i *)((row + 16)))), vsh);
+        __m256i vx3 = _mm256_sra_epi32(_mm256_loadu_si256(((const __m256i *)((row + 24)))), vsh);
+        __m256i q0 = _mm256_sign_epi32(_mm256_min_epi32(v127, _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(vx0), vrec), v16k), 15)), vx0);
+        __m256i q1 = _mm256_sign_epi32(_mm256_min_epi32(v127, _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(vx1), vrec), v16k), 15)), vx1);
+        __m256i q2 = _mm256_sign_epi32(_mm256_min_epi32(v127, _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(vx2), vrec), v16k), 15)), vx2);
+        __m256i q3 = _mm256_sign_epi32(_mm256_min_epi32(v127, _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(vx3), vrec), v16k), 15)), vx3);
+        __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 216);
+        __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 216);
+        __m256i qi8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 216);
+        _mm256_storeu_si256(((__m256i *)(dst_u8)), _mm256_xor_si256(qi8, _mm256_set1_epi8(((char)(128)))));
+#else
+        for (size_t i = 0; (i < 32); (++i)) {
+            int32_t v = (row[i] >> sh);
+            int32_t a = ((v < 0) ? (-v) : v);
+            int32_t mg = (((a * rec) + 16384) >> 15);
+            if ((mg > 127)) {
+                mg = 127;
+            }
+            int32_t qv = ((v < 0) ? (-mg) : mg);
+            dst_u8[i] = ((uint8_t)((((uint8_t)(((int8_t)(qv)))) ^ 128u)));
+        }
+#endif
+    }
+    if (hbuf_heap) {
+        free(hbuf_heap);
+    }
+}
 #if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
 typedef struct {
     uint8_t palette_id;
