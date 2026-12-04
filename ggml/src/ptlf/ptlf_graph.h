@@ -211,16 +211,22 @@ static inline struct ggml_tensor * ptlf_graph_decode_f32(struct ggml_context * c
 }
 // Rotated m7 / mB structures (aligned to ptlf_graph_ffn.v, ptlf_graph_attn.v, ptlf_radix_kv.v)
 typedef struct {
-    size_t n_blocks;
-    ptlf_m32_block_t * blocks;
-    uint16_t corr_rot[32];
-    size_t corr_len;
-} ptlf_m7_vec_t;
-typedef struct {
     int8_t qs[32];
     uint16_t scale;
     int16_t qsum;
 } ptlf_wblk_i8_t;
+typedef struct {
+    uint8_t qs[16];
+    uint16_t scale;
+    int16_t qsum;
+} ptlf_wblk_u4_t;
+typedef struct {
+    size_t n_blocks;
+    ptlf_m32_block_t * blocks;
+    ptlf_wblk_i8_t * wblks;
+    uint16_t corr_rot[32];
+    size_t corr_len;
+} ptlf_m7_vec_t;
 typedef struct {
     int bpw;
     int left_rot;
@@ -236,6 +242,7 @@ typedef struct {
     uint16_t * scales;
     int16_t * qsums;
     ptlf_wblk_i8_t * wblks;
+    ptlf_wblk_u4_t * wblks4;
     uint16_t * corr_modes;
     int8_t * corr_i8;
     uint16_t * corr_scales;
@@ -249,6 +256,8 @@ static inline void ptlf_m7_vec_free(ptlf_m7_vec_t * v) {
     if (v) {
         free(v->blocks);
         v->blocks = NULL;
+        free(v->wblks);
+        v->wblks = NULL;
         v->n_blocks = 0;
     }
 }
@@ -268,6 +277,8 @@ static inline void ptlf_quant_tensor_free(ptlf_quant_tensor_t * t) {
         t->qsums = NULL;
         free(t->wblks);
         t->wblks = NULL;
+        free(t->wblks4);
+        t->wblks4 = NULL;
         free(t->corr_modes);
         t->corr_modes = NULL;
         free(t->corr_i8);
@@ -329,10 +340,7 @@ static inline void ptlf_m7_pack_hmodes(uint8_t * hx_u8, uint16_t * hx_scales, co
         uint16_t sc = p16_max_r_vec(hm, 32);
         hx_scales[m] = sc;
         uint8_t * dst_u8 = (hx_u8 + (m * 32));
-        for (size_t i = 0; (i < 32); (++i)) {
-            ptlf_m32_elem_t q = m32_quant_elem(7, sc, hm[i]);
-            dst_u8[i] = ((uint8_t)((((uint8_t)(ptlf_m32_elem_to_i8(7, q))) ^ 128u)));
-        }
+        ptlf_m7_quant_block32_u8(NULL, dst_u8, sc, hm);
     }
     if (col_heap) {
         free(col_heap);
@@ -371,13 +379,7 @@ static inline void ptlf_m7_pack_vec_soa(ptlf_m32_block_t * blocks, uint8_t * x_u
             x_scales[b] = sc;
         }
         uint8_t * xu = (x_u8 ? (x_u8 + (b * 32)) : NULL);
-        for (size_t i = 0; (i < 32); (++i)) {
-            ptlf_m32_elem_t q = m32_quant_elem(7, sc, rot[i]);
-            blocks[b].qs[i] = m32_pack_u8(q);
-            if (xu) {
-                xu[i] = ((uint8_t)((((uint8_t)(ptlf_m32_elem_to_i8(7, q))) ^ 128u)));
-            }
-        }
+        ptlf_m7_quant_block32_u8(blocks[b].qs, xu, sc, rot);
     }
     if (rot_all) {
         ptlf_m7_pack_hmodes(hx_u8, hx_scales, rot_all, nb, nb_pow2, k_pow2);
@@ -397,7 +399,19 @@ static inline void ptlf_m7_pack_vec(ptlf_m7_vec_t * out, const uint16_t * v, siz
     out->n_blocks = nb;
     out->corr_len = ((n < 32) ? n : 32);
     out->blocks = ((ptlf_m32_block_t *)(calloc((nb ? nb : 1), sizeof(ptlf_m32_block_t))));
+    out->wblks = ((ptlf_wblk_i8_t *)(calloc((nb ? nb : 1), sizeof(ptlf_wblk_i8_t))));
     ptlf_m7_pack_vec_into(out->blocks, out->corr_rot, NULL, v, n);
+    const uint8_t * lut = ptlf_m7_u8_lut();
+    for (size_t b = 0; (b < nb); (++b)) {
+        out->wblks[b].scale = out->blocks[b].scale;
+        int32_t qsum = 0;
+        for (size_t i = 0; (i < 32); (++i)) {
+            int8_t v8 = ((int8_t)((lut[out->blocks[b].qs[i]] ^ 128u)));
+            out->wblks[b].qs[i] = v8;
+            qsum += ((int32_t)(v8));
+        }
+        out->wblks[b].qsum = ((int16_t)(qsum));
+    }
 }
 static inline uint16_t ptlf_m7_dot_blocks(const ptlf_m32_block_t * xb, const uint16_t * xc, const ptlf_m32_block_t * yb, const uint16_t * yc, size_t nb) {
     ((void)(xc));
@@ -882,16 +896,36 @@ static inline void ptlf_acc_add_corr_row(ptlf_acc_t * acc, const ptlf_quant_tens
         }
     }
 }
-// Exact Z[T] rung-bucketed accumulator (ptlf_amx_epilogue.v: bucket_distributive_exact)
+// Exact Z[T] rung-bucketed accumulator with 128-bit active bitmask (zero 512B memset)
 typedef struct {
     int32_t b[128];
+    uint32_t used[4];
     int32_t q_min;
     int32_t q_max;
 } ptlf_bucket_acc_t;
 static inline void ptlf_bucket_init(ptlf_bucket_acc_t * ba) {
-    memset(ba->b, 0, sizeof(ba->b));
+    ba->used[0] = 0u;
+    ba->used[1] = 0u;
+    ba->used[2] = 0u;
+    ba->used[3] = 0u;
     ba->q_min = 128;
     ba->q_max = -1;
+}
+static inline void ptlf_bucket_add_term(ptlf_bucket_acc_t * ba, int32_t qi, int32_t term) {
+    const uint32_t w = (((uint32_t)(qi)) >> 5);
+    const uint32_t bit = (1u << (qi & 31));
+    if ((ba->used[w] & bit)) {
+        ba->b[qi] += term;
+    } else {
+        ba->used[w] = (ba->used[w] | bit);
+        ba->b[qi] = term;
+    }
+    if ((qi > ba->q_max)) {
+        ba->q_max = qi;
+    }
+    if ((qi < ba->q_min)) {
+        ba->q_min = qi;
+    }
 }
 static inline void ptlf_bucket_add(ptlf_bucket_acc_t * ba, int32_t dot, uint16_t ws, uint16_t xs, const int32_t * mant) {
     if (((dot == 0) || ((ws == 0) || (xs == 0)))) {
@@ -900,12 +934,27 @@ static inline void ptlf_bucket_add(ptlf_bucket_acc_t * ba, int32_t dot, uint16_t
     int32_t rs_raw = ((((int32_t)(ws)) + ((int32_t)(xs))) - PTLF_BIAS16);
     int32_t rs = ((rs_raw < 1) ? 1 : ((rs_raw > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : rs_raw));
     int32_t qi = (rs >> 8);
-    ba->b[qi] += ((dot * mant[(rs & 255)]) >> 13);
-    if ((qi > ba->q_max)) {
-        ba->q_max = qi;
+    int32_t term = ((dot * mant[(rs & 255)]) >> 13);
+    ptlf_bucket_add_term(ba, qi, term);
+}
+static inline void ptlf_bucket_add_x4(ptlf_bucket_acc_t * ba0, ptlf_bucket_acc_t * ba1, ptlf_bucket_acc_t * ba2, ptlf_bucket_acc_t * ba3, const int32_t * dot4, uint16_t ws0, uint16_t ws1, uint16_t ws2, uint16_t ws3, uint16_t xs, const int32_t * mant) {
+    if ((xs == 0)) {
+        return;
     }
-    if ((qi < ba->q_min)) {
-        ba->q_min = qi;
+    int32_t qi4[4];
+    int32_t term4[4];
+    ptlf_bucket_terms_x4(qi4, term4, dot4, ws0, ws1, ws2, ws3, xs, mant);
+    if (((dot4[0] != 0) && (ws0 != 0))) {
+        ptlf_bucket_add_term(ba0, qi4[0], term4[0]);
+    }
+    if (((dot4[1] != 0) && (ws1 != 0))) {
+        ptlf_bucket_add_term(ba1, qi4[1], term4[1]);
+    }
+    if (((dot4[2] != 0) && (ws2 != 0))) {
+        ptlf_bucket_add_term(ba2, qi4[2], term4[2]);
+    }
+    if (((dot4[3] != 0) && (ws3 != 0))) {
+        ptlf_bucket_add_term(ba3, qi4[3], term4[3]);
     }
 }
 static inline uint16_t ptlf_bucket_finish(const ptlf_bucket_acc_t * ba) {
@@ -920,6 +969,9 @@ static inline uint16_t ptlf_bucket_finish(const ptlf_bucket_acc_t * ba) {
     for (int32_t qi = ba->q_max; (qi >= ba->q_min); (--qi)) {
         if (((qi < q_stop) && (acc.sum != 0))) {
             break;
+        }
+        if ((!(ba->used[(((uint32_t)(qi)) >> 5)] & (1u << (qi & 31))))) {
+            continue;
         }
         int32_t v = ba->b[qi];
         if ((v != 0)) {
@@ -959,7 +1011,7 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
     const int64_t n_tokens = x_m7->ne[1];
     const size_t nb = W->n_blocks_per_row;
     const size_t nb_pow2 = (W->nb_pow2 ? W->nb_pow2 : ptlf_nb_pow2(nb, NULL));
-    const int is_u4 = ((W->qs_i8 == NULL) && (W->blocks4 != NULL));
+    const int is_u4 = ((W->wblks == NULL) && ((W->qs_i8 == NULL) && ((W->wblks4 != NULL) || (W->blocks4 != NULL))));
     const size_t stride = ptlf_m7_packed_stride(W->n_cols);
     const uint16_t had5_scale = 16470;
 #if defined(PTLF_HAVE_CUDA)
@@ -1169,10 +1221,10 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
         uint16_t s_row_eff[4];
         for (int ri = 0; (ri < 4); (++ri)) {
             size_t rr = ((size_t)((r + ri)));
-            wi8[ri] = (is_u4 ? NULL : (W->qs_i8 + ((rr * nb) * 32)));
-            wb4[ri] = (is_u4 ? (W->blocks4 + (rr * nb)) : NULL);
-            wsc[ri] = (W->scales + (rr * nb));
-            wqs[ri] = (W->qsums + (rr * nb));
+            wi8[ri] = (W->qs_i8 ? (W->qs_i8 + ((rr * nb) * 32)) : NULL);
+            wb4[ri] = (W->blocks4 ? (W->blocks4 + (rr * nb)) : NULL);
+            wsc[ri] = (W->scales ? (W->scales + (rr * nb)) : NULL);
+            wqs[ri] = (W->qsums ? (W->qsums + (rr * nb)) : NULL);
             s_row_eff[ri] = p16_mul(p16_mul(W->s_T, W->row_scales[rr]), had5_scale);
         }
         int64_t t = 0;
@@ -1192,27 +1244,63 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
                     ptlf_bucket_init((&ba[ri][ti]));
                 }
             }
-            for (size_t b = 0; (b < nb); (++b)) {
-                int8_t wtmp[4][32];
-                const int8_t * wp[4];
-                if (is_u4) {
-                    for (int ri = 0; (ri < 4); (++ri)) {
-                        ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
-                        wp[ri] = wtmp[ri];
-                    }
-                } else {
-                    for (int ri = 0; (ri < 4); (++ri)) {
-                        wp[ri] = (wi8[ri] + (b * 32));
+            if (((!is_u4) && (W->wblks != NULL))) {
+                const ptlf_wblk_i8_t * wba[4] = {(W->wblks + (((size_t)(r)) * nb)), (W->wblks + (((size_t)((r + 1))) * nb)), (W->wblks + (((size_t)((r + 2))) * nb)), (W->wblks + (((size_t)((r + 3))) * nb))};
+                for (size_t b = 0; (b < nb); (++b)) {
+                    const uint8_t * xp[4] = {(xu8[0] + (b * 32)), (xu8[1] + (b * 32)), (xu8[2] + (b * 32)), (xu8[3] + (b * 32))};
+                    const uint16_t xs[4] = {xsc[0][b], xsc[1][b], xsc[2][b], xsc[3][b]};
+                    for (int ti = 0; (ti < 4); (++ti)) {
+                        const uint16_t xst = xs[ti];
+                        if ((xst == 0)) {
+                            continue;
+                        }
+                        int32_t dot4[4];
+                        ptlf_dot32_u8_i8_x4(dot4, xp[ti], wba[0][b].qs, wba[1][b].qs, wba[2][b].qs, wba[3][b].qs, wba[0][b].qsum, wba[1][b].qsum, wba[2][b].qsum, wba[3][b].qsum);
+                        ptlf_bucket_add_x4((&ba[0][ti]), (&ba[1][ti]), (&ba[2][ti]), (&ba[3][ti]), dot4, wba[0][b].scale, wba[1][b].scale, wba[2][b].scale, wba[3][b].scale, xst, mant);
                     }
                 }
-                const uint8_t * xp[4] = {(xu8[0] + (b * 32)), (xu8[1] + (b * 32)), (xu8[2] + (b * 32)), (xu8[3] + (b * 32))};
-                const uint16_t xs[4] = {xsc[0][b], xsc[1][b], xsc[2][b], xsc[3][b]};
-                for (int ri = 0; (ri < 4); (++ri)) {
-                    const uint16_t ws = wsc[ri][b];
-                    const int16_t wq = wqs[ri][b];
-                    for (int ti = 0; (ti < 4); (++ti)) {
-                        int32_t dot = ptlf_dot32_u8_i8_vec(xp[ti], wp[ri], wq);
-                        ptlf_bucket_add((&ba[ri][ti]), dot, ws, xs[ti], mant);
+            } else {
+                if ((W->wblks4 != NULL)) {
+                    const ptlf_wblk_u4_t * w4a[4] = {(W->wblks4 + (((size_t)(r)) * nb)), (W->wblks4 + (((size_t)((r + 1))) * nb)), (W->wblks4 + (((size_t)((r + 2))) * nb)), (W->wblks4 + (((size_t)((r + 3))) * nb))};
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        int8_t wtmp[4][32];
+                        for (int ri = 0; (ri < 4); (++ri)) {
+                            ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, w4a[ri][b].qs);
+                        }
+                        for (int ti = 0; (ti < 4); (++ti)) {
+                            const uint16_t xst = xsc[ti][b];
+                            if ((xst == 0)) {
+                                continue;
+                            }
+                            int32_t dot4[4];
+                            ptlf_dot32_u8_i8_x4(dot4, (xu8[ti] + (b * 32)), wtmp[0], wtmp[1], wtmp[2], wtmp[3], w4a[0][b].qsum, w4a[1][b].qsum, w4a[2][b].qsum, w4a[3][b].qsum);
+                            ptlf_bucket_add_x4((&ba[0][ti]), (&ba[1][ti]), (&ba[2][ti]), (&ba[3][ti]), dot4, w4a[0][b].scale, w4a[1][b].scale, w4a[2][b].scale, w4a[3][b].scale, xst, mant);
+                        }
+                    }
+                } else {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        int8_t wtmp[4][32];
+                        const int8_t * wp[4];
+                        if (is_u4) {
+                            for (int ri = 0; (ri < 4); (++ri)) {
+                                ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
+                                wp[ri] = wtmp[ri];
+                            }
+                        } else {
+                            for (int ri = 0; (ri < 4); (++ri)) {
+                                wp[ri] = (wi8[ri] + (b * 32));
+                            }
+                        }
+                        const uint8_t * xp[4] = {(xu8[0] + (b * 32)), (xu8[1] + (b * 32)), (xu8[2] + (b * 32)), (xu8[3] + (b * 32))};
+                        const uint16_t xs[4] = {xsc[0][b], xsc[1][b], xsc[2][b], xsc[3][b]};
+                        for (int ri = 0; (ri < 4); (++ri)) {
+                            const uint16_t ws = wsc[ri][b];
+                            const int16_t wq = wqs[ri][b];
+                            for (int ti = 0; (ti < 4); (++ti)) {
+                                int32_t dot = ptlf_dot32_u8_i8_vec(xp[ti], wp[ri], wq);
+                                ptlf_bucket_add((&ba[ri][ti]), dot, ws, xs[ti], mant);
+                            }
+                        }
                     }
                 }
             }
@@ -1254,34 +1342,51 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
                     const uint8_t * xp = (xu8 + (b * 32));
                     int32_t dot4[4];
                     ptlf_dot32_u8_i8_x4(dot4, xp, wb0[b].qs, wb1[b].qs, wb2[b].qs, wb3[b].qs, wb0[b].qsum, wb1[b].qsum, wb2[b].qsum, wb3[b].qsum);
-                    ptlf_bucket_add((&ba[0]), dot4[0], wb0[b].scale, xs, mant);
-                    ptlf_bucket_add((&ba[1]), dot4[1], wb1[b].scale, xs, mant);
-                    ptlf_bucket_add((&ba[2]), dot4[2], wb2[b].scale, xs, mant);
-                    ptlf_bucket_add((&ba[3]), dot4[3], wb3[b].scale, xs, mant);
+                    ptlf_bucket_add_x4((&ba[0]), (&ba[1]), (&ba[2]), (&ba[3]), dot4, wb0[b].scale, wb1[b].scale, wb2[b].scale, wb3[b].scale, xs, mant);
                 }
             } else {
-                for (size_t b = 0; (b < nb); (++b)) {
-                    const uint16_t xs = xsc[b];
-                    if ((xs == 0)) {
-                        continue;
-                    }
-                    const uint8_t * xp = (xu8 + (b * 32));
-                    int8_t wtmp[4][32];
-                    const int8_t * wp[4];
-                    if (is_u4) {
-                        for (int ri = 0; (ri < 4); (++ri)) {
-                            ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
-                            wp[ri] = wtmp[ri];
+                if ((W->wblks4 != NULL)) {
+                    const ptlf_wblk_u4_t * w4_0 = (W->wblks4 + (((size_t)(r)) * nb));
+                    const ptlf_wblk_u4_t * w4_1 = (w4_0 + nb);
+                    const ptlf_wblk_u4_t * w4_2 = (w4_1 + nb);
+                    const ptlf_wblk_u4_t * w4_3 = (w4_2 + nb);
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        const uint16_t xs = xsc[b];
+                        if ((xs == 0)) {
+                            continue;
                         }
-                    } else {
-                        for (int ri = 0; (ri < 4); (++ri)) {
-                            wp[ri] = (wi8[ri] + (b * 32));
-                        }
+                        const uint8_t * xp = (xu8 + (b * 32));
+                        int8_t wtmp[4][32];
+                        ptlf_unpack_u4_block_i8(wtmp[0], W->bpw, w4_0[b].qs);
+                        ptlf_unpack_u4_block_i8(wtmp[1], W->bpw, w4_1[b].qs);
+                        ptlf_unpack_u4_block_i8(wtmp[2], W->bpw, w4_2[b].qs);
+                        ptlf_unpack_u4_block_i8(wtmp[3], W->bpw, w4_3[b].qs);
+                        int32_t dot4[4];
+                        ptlf_dot32_u8_i8_x4(dot4, xp, wtmp[0], wtmp[1], wtmp[2], wtmp[3], w4_0[b].qsum, w4_1[b].qsum, w4_2[b].qsum, w4_3[b].qsum);
+                        ptlf_bucket_add_x4((&ba[0]), (&ba[1]), (&ba[2]), (&ba[3]), dot4, w4_0[b].scale, w4_1[b].scale, w4_2[b].scale, w4_3[b].scale, xs, mant);
                     }
-                    int32_t dot4[4];
-                    ptlf_dot32_u8_i8_x4(dot4, xp, wp[0], wp[1], wp[2], wp[3], wqs[0][b], wqs[1][b], wqs[2][b], wqs[3][b]);
-                    for (int ri = 0; (ri < 4); (++ri)) {
-                        ptlf_bucket_add((&ba[ri]), dot4[ri], wsc[ri][b], xs, mant);
+                } else {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        const uint16_t xs = xsc[b];
+                        if ((xs == 0)) {
+                            continue;
+                        }
+                        const uint8_t * xp = (xu8 + (b * 32));
+                        int8_t wtmp[4][32];
+                        const int8_t * wp[4];
+                        if (is_u4) {
+                            for (int ri = 0; (ri < 4); (++ri)) {
+                                ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
+                                wp[ri] = wtmp[ri];
+                            }
+                        } else {
+                            for (int ri = 0; (ri < 4); (++ri)) {
+                                wp[ri] = (wi8[ri] + (b * 32));
+                            }
+                        }
+                        int32_t dot4[4];
+                        ptlf_dot32_u8_i8_x4(dot4, xp, wp[0], wp[1], wp[2], wp[3], wqs[0][b], wqs[1][b], wqs[2][b], wqs[3][b]);
+                        ptlf_bucket_add_x4((&ba[0]), (&ba[1]), (&ba[2]), (&ba[3]), dot4, wsc[0][b], wsc[1][b], wsc[2][b], wsc[3][b], xs, mant);
                     }
                 }
             }
@@ -1297,10 +1402,11 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
         }
     }
     for (; (r < r1); (++r)) {
-        const int8_t * wi8 = (is_u4 ? NULL : (W->qs_i8 + ((((size_t)(r)) * nb) * 32)));
-        const ptlf_m32_block4_t * wb4 = (is_u4 ? (W->blocks4 + (((size_t)(r)) * nb)) : NULL);
-        const uint16_t * wsc = (W->scales + (((size_t)(r)) * nb));
-        const int16_t * wqs = (W->qsums + (((size_t)(r)) * nb));
+        const int8_t * wi8 = (W->qs_i8 ? (W->qs_i8 + ((((size_t)(r)) * nb) * 32)) : NULL);
+        const ptlf_m32_block4_t * wb4 = (W->blocks4 ? (W->blocks4 + (((size_t)(r)) * nb)) : NULL);
+        const uint16_t * wsc = (W->scales ? (W->scales + (((size_t)(r)) * nb)) : NULL);
+        const int16_t * wqs = (W->qsums ? (W->qsums + (((size_t)(r)) * nb)) : NULL);
+        const ptlf_wblk_i8_t * wbr = (W->wblks ? (W->wblks + (((size_t)(r)) * nb)) : NULL);
         const uint16_t s_row_eff = p16_mul(p16_mul(W->s_T, W->row_scales[r]), had5_scale);
         for (int64_t t = 0; (t < n_tokens); (++t)) {
             uint8_t * base = (((uint8_t *)(x_m7->data)) + (((size_t)(t)) * stride));
@@ -1310,17 +1416,42 @@ static inline void ptlf_graph_gemm_core(struct ggml_tensor * dst, const ptlf_qua
             const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
             ptlf_bucket_acc_t ba;
             ptlf_bucket_init((&ba));
-            for (size_t b = 0; (b < nb); (++b)) {
-                int8_t wtmp[32];
-                const int8_t * wp = NULL;
-                if (is_u4) {
-                    ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs);
-                    wp = wtmp;
-                } else {
-                    wp = (wi8 + (b * 32));
+            if (((!is_u4) && (wbr != NULL))) {
+                for (size_t b = 0; (b < nb); (++b)) {
+                    const uint16_t xs = xsc[b];
+                    if ((xs == 0)) {
+                        continue;
+                    }
+                    int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wbr[b].qs, wbr[b].qsum);
+                    ptlf_bucket_add((&ba), dot, wbr[b].scale, xs, mant);
                 }
-                int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wp, wqs[b]);
-                ptlf_bucket_add((&ba), dot, wsc[b], xsc[b], mant);
+            } else {
+                if ((W->wblks4 != NULL)) {
+                    const ptlf_wblk_u4_t * w4r = (W->wblks4 + (((size_t)(r)) * nb));
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        const uint16_t xs = xsc[b];
+                        if ((xs == 0)) {
+                            continue;
+                        }
+                        int8_t wtmp[32];
+                        ptlf_unpack_u4_block_i8(wtmp, W->bpw, w4r[b].qs);
+                        int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wtmp, w4r[b].qsum);
+                        ptlf_bucket_add((&ba), dot, w4r[b].scale, xs, mant);
+                    }
+                } else {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        int8_t wtmp[32];
+                        const int8_t * wp = NULL;
+                        if (is_u4) {
+                            ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs);
+                            wp = wtmp;
+                        } else {
+                            wp = (wi8 + (b * 32));
+                        }
+                        int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wp, wqs[b]);
+                        ptlf_bucket_add((&ba), dot, wsc[b], xsc[b], mant);
+                    }
+                }
             }
             ptlf_bucket_add_corr_row((&ba), W, ((size_t)(r)), hxu8, hxsc, mant);
             uint16_t val = p16_mul(s_row_eff, ptlf_bucket_finish((&ba)));
@@ -1675,6 +1806,12 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
     const int64_t total = (n_tokens * n_head);
     const int64_t j0 = ((total * ith) / nth);
     const int64_t j1 = ((total * (ith + 1)) / nth);
+    const size_t nb_hd = ((((size_t)(hd)) + 31) / 32);
+    const int32_t * mant = p16_mant_table();
+    const uint16_t had5_scale = 16470;
+    const uint16_t sc_attn = ly->attn_scale;
+    const uint16_t q_scale_eff = ((sc_attn == PTLF_ONE16) ? had5_scale : p16_mul(sc_attn, had5_scale));
+    const uint16_t v_corr = p16_div(p16_of_pos_int(16384), p16_of_pos_int(16129));
     for (int64_t j = j0; (j < j1); (++j)) {
         const int64_t t = (j / n_head);
         const int h = ((int)((j % n_head)));
@@ -1683,19 +1820,35 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
         const size_t c_start = kh->batch_start[t];
         const size_t c_end = kh->batch_pos[t];
         const size_t n_ctx = ((c_end >= c_start) ? ((c_end - c_start) + 1) : 1);
-        ptlf_m7_vec_t q_m7 = {};
-        ptlf_m7_pack_vec((&q_m7), ((((const uint16_t *)(q_rope->data)) + (((size_t)(t)) * q_dim)) + (h * hd)), ((size_t)(hd)));
-        uint16_t * scores = ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t)))));
-        uint16_t * probs = ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t)))));
-        const uint16_t sc_attn = ly->attn_scale;
-        if ((sc_attn == PTLF_ONE16)) {
-            for (size_t c = 0; (c < n_ctx); (++c)) {
-                scores[c] = ptlf_m7_dot_vec((&q_m7), (&kh->seq[(c_start + c)]->k));
+        ptlf_m32_block_t qblk_stk[8];
+        uint8_t qu8_stk[256];
+        uint16_t qsc_stk[8];
+        ptlf_m32_block_t * qblk_heap = ((nb_hd > 8) ? ((ptlf_m32_block_t *)(malloc((nb_hd * sizeof(ptlf_m32_block_t))))) : NULL);
+        uint8_t * qu8_heap = ((nb_hd > 8) ? ((uint8_t *)(malloc((nb_hd * 32)))) : NULL);
+        uint16_t * qsc_heap = ((nb_hd > 8) ? ((uint16_t *)(malloc((nb_hd * sizeof(uint16_t))))) : NULL);
+        ptlf_m32_block_t * qblk = ((nb_hd > 8) ? qblk_heap : qblk_stk);
+        uint8_t * qu8 = ((nb_hd > 8) ? qu8_heap : qu8_stk);
+        uint16_t * qsc = ((nb_hd > 8) ? qsc_heap : qsc_stk);
+        ptlf_m7_pack_vec_soa(qblk, qu8, qsc, NULL, NULL, ((((const uint16_t *)(q_rope->data)) + (((size_t)(t)) * q_dim)) + (h * hd)), ((size_t)(hd)), 1);
+        uint16_t scores_stk[512];
+        uint16_t probs_stk[512];
+        uint16_t * scores_heap = ((n_ctx > 512) ? ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t))))) : NULL);
+        uint16_t * probs_heap = ((n_ctx > 512) ? ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t))))) : NULL);
+        uint16_t * scores = ((n_ctx > 512) ? scores_heap : scores_stk);
+        uint16_t * probs = ((n_ctx > 512) ? probs_heap : probs_stk);
+        for (size_t c = 0; (c < n_ctx); (++c)) {
+            const ptlf_wblk_i8_t * kw = kh->seq[(c_start + c)]->k.wblks;
+            ptlf_bucket_acc_t ba;
+            ptlf_bucket_init((&ba));
+            for (size_t b = 0; (b < nb_hd); (++b)) {
+                const uint16_t xs = qsc[b];
+                if ((xs == 0)) {
+                    continue;
+                }
+                int32_t dot = ptlf_dot32_u8_i8_vec((qu8 + (b * 32)), kw[b].qs, kw[b].qsum);
+                ptlf_bucket_add((&ba), dot, kw[b].scale, xs, mant);
             }
-        } else {
-            for (size_t c = 0; (c < n_ctx); (++c)) {
-                scores[c] = p16_mul(sc_attn, ptlf_m7_dot_vec((&q_m7), (&kh->seq[(c_start + c)]->k)));
-            }
+            scores[c] = p16_mul(q_scale_eff, ptlf_bucket_finish((&ba)));
         }
         if (ly->attn_sinks) {
             ptlf_softmax_with_sink(probs, scores, n_ctx, ly->attn_sinks[h]);
@@ -1703,21 +1856,54 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
             vk_softmax(probs, scores, n_ctx);
         }
         uint16_t * out_h = ((((uint16_t *)(dst->data)) + (((size_t)(t)) * q_dim)) + (h * hd));
-        uint16_t * tmp_c = ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t)))));
-        for (int i = 0; (i < hd); (++i)) {
-            size_t b = (((size_t)(i)) / 32);
-            size_t bi = (((size_t)(i)) % 32);
-            for (size_t c = 0; (c < n_ctx); (++c)) {
-                const ptlf_m7_vec_t * vv = (&kh->seq[(c_start + c)]->v);
-                uint16_t rc = m32_dequant_elem(7, vv->blocks[b].scale, m32_unpack_u8(vv->blocks[b].qs[bi]));
-                tmp_c[c] = p16_mul(probs[c], rc);
+        for (size_t b = 0; (b < nb_hd); (++b)) {
+            const size_t off = (b * 32);
+            const size_t blen = (((((size_t)(hd)) - off) < 32) ? (((size_t)(hd)) - off) : 32);
+            ptlf_bucket_acc_t ba_v[32];
+            for (size_t bi = 0; (bi < blen); (++bi)) {
+                ptlf_bucket_init((&ba_v[bi]));
             }
-            out_h[i] = p16_sum_n(tmp_c, n_ctx);
+            for (size_t c = 0; (c < n_ctx); (++c)) {
+                const uint16_t pr = probs[c];
+                if ((pr == 0)) {
+                    continue;
+                }
+                const ptlf_wblk_i8_t * vw = (&kh->seq[(c_start + c)]->v.wblks[b]);
+                const uint16_t vs = vw->scale;
+                if ((vs == 0)) {
+                    continue;
+                }
+                int32_t rs_raw = ((((int32_t)(pr)) + ((int32_t)(vs))) - PTLF_BIAS16);
+                int32_t rs = ((rs_raw < 1) ? 1 : ((rs_raw > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : rs_raw));
+                const int32_t qi = (rs >> 8);
+                const int32_t m127 = (127 * mant[(rs & 255)]);
+                const int8_t * vqs = vw->qs;
+                for (size_t bi = 0; (bi < blen); (++bi)) {
+                    int32_t vq = ((int32_t)(vqs[bi]));
+                    if ((vq != 0)) {
+                        ptlf_bucket_add_term((&ba_v[bi]), qi, ((vq * m127) >> 13));
+                    }
+                }
+            }
+            for (size_t bi = 0; (bi < blen); (++bi)) {
+                out_h[(off + bi)] = p16_mul(v_corr, ptlf_bucket_finish((&ba_v[bi])));
+            }
         }
-        free(tmp_c);
-        free(scores);
-        free(probs);
-        ptlf_m7_vec_free((&q_m7));
+        if (scores_heap) {
+            free(scores_heap);
+        }
+        if (probs_heap) {
+            free(probs_heap);
+        }
+        if (qblk_heap) {
+            free(qblk_heap);
+        }
+        if (qu8_heap) {
+            free(qu8_heap);
+        }
+        if (qsc_heap) {
+            free(qsc_heap);
+        }
     }
 }
 static inline struct ggml_tensor * ptlf_graph_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor * * out_kv_sync) {
@@ -1927,7 +2113,7 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
     const size_t nb_pow2 = (W->nb_pow2 ? W->nb_pow2 : ptlf_nb_pow2(nb, NULL));
     const size_t stride = ptlf_m7_packed_stride(W->n_cols);
     const uint16_t had5_scale = 16470;
-    const int is_u4 = ((W->qs_i8 == NULL) && (W->blocks4 != NULL));
+    const int is_u4 = ((W->wblks == NULL) && ((W->qs_i8 == NULL) && ((W->wblks4 != NULL) || (W->blocks4 != NULL))));
     const int32_t * mant = p16_mant_table();
     const size_t nk = ((size_t)(ids->ne[0]));
     const size_t nt = ((size_t)(ids->ne[1]));
@@ -1973,10 +2159,12 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
         const size_t base_r = (e * n);
         for (size_t r = r0; (r < r1); (++r)) {
             const size_t fr = (base_r + r);
-            const int8_t * wi8 = (is_u4 ? NULL : (W->qs_i8 + ((fr * nb) * 32)));
-            const ptlf_m32_block4_t * wb4 = (is_u4 ? (W->blocks4 + (fr * nb)) : NULL);
-            const uint16_t * wsc = (W->scales + (fr * nb));
-            const int16_t * wqs = (W->qsums + (fr * nb));
+            const int8_t * wi8 = (W->qs_i8 ? (W->qs_i8 + ((fr * nb) * 32)) : NULL);
+            const ptlf_m32_block4_t * wb4 = (W->blocks4 ? (W->blocks4 + (fr * nb)) : NULL);
+            const uint16_t * wsc = (W->scales ? (W->scales + (fr * nb)) : NULL);
+            const int16_t * wqs = (W->qsums ? (W->qsums + (fr * nb)) : NULL);
+            const ptlf_wblk_i8_t * wbr = (W->wblks ? (W->wblks + (fr * nb)) : NULL);
+            const ptlf_wblk_u4_t * w4r = (W->wblks4 ? (W->wblks4 + (fr * nb)) : NULL);
             const uint16_t s_row_total = p16_mul(W->s_T, W->row_scales[fr]);
             for (size_t p = offs[e]; (p < offs[(e + 1)]); (++p)) {
                 const size_t slot = pairs[p];
@@ -1989,22 +2177,52 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
                 const uint8_t * hxu8 = ptlf_m7_tok_hxu8(base, nb);
                 const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
                 ptlf_acc_t row_acc = {0, 0};
-                for (size_t b = 0; (b < nb); (++b)) {
-                    int8_t wtmp[32];
-                    const int8_t * wp = NULL;
-                    if (is_u4) {
-                        ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs);
-                        wp = wtmp;
-                    } else {
-                        wp = (wi8 + (b * 32));
+                if (((!is_u4) && (wbr != NULL))) {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wbr[b].qs, wbr[b].qsum);
+                        if ((dot != 0)) {
+                            uint16_t rs = p16_code_r(p16_mul(wbr[b].scale, xsc[b]));
+                            if ((rs != 0)) {
+                                int32_t cq = (((int32_t)((rs >> 8))) - (PTLF_BIAS16 / PTLF_RUNGS16));
+                                int32_t cs = ((dot * mant[(rs & 255)]) >> 13);
+                                ptlf_acc_merge((&row_acc), cs, cq);
+                            }
+                        }
                     }
-                    int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wp, wqs[b]);
-                    if ((dot != 0)) {
-                        uint16_t rs = p16_code_r(p16_mul(wsc[b], xsc[b]));
-                        if ((rs != 0)) {
-                            int32_t cq = (((int32_t)((rs >> 8))) - (PTLF_BIAS16 / PTLF_RUNGS16));
-                            int32_t cs = ((dot * mant[(rs & 255)]) >> 13);
-                            ptlf_acc_merge((&row_acc), cs, cq);
+                } else {
+                    if ((w4r != NULL)) {
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            int8_t wtmp[32];
+                            ptlf_unpack_u4_block_i8(wtmp, W->bpw, w4r[b].qs);
+                            int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wtmp, w4r[b].qsum);
+                            if ((dot != 0)) {
+                                uint16_t rs = p16_code_r(p16_mul(w4r[b].scale, xsc[b]));
+                                if ((rs != 0)) {
+                                    int32_t cq = (((int32_t)((rs >> 8))) - (PTLF_BIAS16 / PTLF_RUNGS16));
+                                    int32_t cs = ((dot * mant[(rs & 255)]) >> 13);
+                                    ptlf_acc_merge((&row_acc), cs, cq);
+                                }
+                            }
+                        }
+                    } else {
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            int8_t wtmp[32];
+                            const int8_t * wp = NULL;
+                            if (is_u4) {
+                                ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs);
+                                wp = wtmp;
+                            } else {
+                                wp = (wi8 + (b * 32));
+                            }
+                            int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wp, wqs[b]);
+                            if ((dot != 0)) {
+                                uint16_t rs = p16_code_r(p16_mul(wsc[b], xsc[b]));
+                                if ((rs != 0)) {
+                                    int32_t cq = (((int32_t)((rs >> 8))) - (PTLF_BIAS16 / PTLF_RUNGS16));
+                                    int32_t cs = ((dot * mant[(rs & 255)]) >> 13);
+                                    ptlf_acc_merge((&row_acc), cs, cq);
+                                }
+                            }
                         }
                     }
                 }
@@ -3003,26 +3221,180 @@ static inline void ptlf_graph_ffn_glu_fused_op(struct ggml_tensor * dst, const s
     const int64_t n_tokens = x_m7->ne[1];
     const size_t nb = Wg->n_blocks_per_row;
     const size_t nb_pow2 = (Wg->nb_pow2 ? Wg->nb_pow2 : ptlf_nb_pow2(nb, NULL));
-    const int is_u4_g = ((Wg->qs_i8 == NULL) && (Wg->blocks4 != NULL));
-    const int is_u4_u = ((Wu->qs_i8 == NULL) && (Wu->blocks4 != NULL));
+    const int is_u4_g = ((Wg->wblks == NULL) && ((Wg->qs_i8 == NULL) && ((Wg->wblks4 != NULL) || (Wg->blocks4 != NULL))));
+    const int is_u4_u = ((Wu->wblks == NULL) && ((Wu->qs_i8 == NULL) && ((Wu->wblks4 != NULL) || (Wu->blocks4 != NULL))));
     const size_t stride = ptlf_m7_packed_stride(Wg->n_cols);
     const uint16_t * s_rms = ((const uint16_t *)(s_rms_t->data));
     const int32_t * mant = p16_mant_table();
     const uint16_t had5_scale = 16470;
+#if defined(PTLF_HAVE_CUDA)
+    if ((((!is_u4_g) && (!is_u4_u)) && ((Wg->qs_i8 != NULL) && ((Wu->qs_i8 != NULL) && ptlf_cuda_enabled())))) {
+        if ((ith > 0)) {
+            return;
+        }
+        const size_t nt_sz = ((size_t)(n_tokens));
+        const size_t nr_sz = ((size_t)(n_rows));
+        int8_t * x_i8_cu = ((int8_t *)(malloc(((nt_sz * nb) * 32))));
+        uint16_t * x_sc_cu = ((uint16_t *)(malloc(((nt_sz * nb) * sizeof(uint16_t)))));
+        uint16_t * g_cu = ((uint16_t *)(malloc(((nt_sz * nr_sz) * sizeof(uint16_t)))));
+        uint16_t * u_cu = ((uint16_t *)(malloc(((nt_sz * nr_sz) * sizeof(uint16_t)))));
+        if ((x_i8_cu && (x_sc_cu && (g_cu && u_cu)))) {
+            for (size_t tc = 0; (tc < nt_sz); (++tc)) {
+                const uint8_t * base_c = (((const uint8_t *)(x_m7->data)) + (tc * stride));
+                const uint8_t * xu_c = ptlf_m7_tok_u8(base_c, nb);
+                const uint16_t * xs_c = ptlf_m7_tok_scales(base_c, nb);
+                int8_t * di_c = (x_i8_cu + ((tc * nb) * 32));
+                for (size_t ic = 0; (ic < (nb * 32)); (++ic)) {
+                    di_c[ic] = ((int8_t)((xu_c[ic] ^ 128u)));
+                }
+                memcpy((x_sc_cu + (tc * nb)), xs_c, (nb * sizeof(uint16_t)));
+            }
+            int ok_g = ptlf_cuda_m_gemm_run(g_cu, Wg->qs_i8, Wg->scales, Wg->row_scales, x_i8_cu, x_sc_cu, Wg->s_T, had5_scale, ((uint32_t)(n_rows)), ((uint32_t)(n_tokens)), ((uint32_t)(nb)));
+            int ok_u = (ok_g ? ptlf_cuda_m_gemm_run(u_cu, Wu->qs_i8, Wu->scales, Wu->row_scales, x_i8_cu, x_sc_cu, Wu->s_T, had5_scale, ((uint32_t)(n_rows)), ((uint32_t)(n_tokens)), ((uint32_t)(nb))) : 0);
+            if ((ok_g && ok_u)) {
+                for (size_t tc = 0; (tc < nt_sz); (++tc)) {
+                    const uint16_t sr_c = (s_rms ? s_rms[tc] : PTLF_ONE16);
+                    uint16_t * drow_c = (((uint16_t *)(dst->data)) + (tc * nr_sz));
+                    const uint16_t * grow_c = (g_cu + (tc * nr_sz));
+                    const uint16_t * urow_c = (u_cu + (tc * nr_sz));
+                    for (size_t rc = 0; (rc < nr_sz); (++rc)) {
+                        uint16_t gv = (s_rms ? p16_mul(sr_c, grow_c[rc]) : grow_c[rc]);
+                        uint16_t uv = (s_rms ? p16_mul(sr_c, urow_c[rc]) : urow_c[rc]);
+                        drow_c[rc] = (use_geglu ? p16_geglu(gv, uv) : p16_swiglu(gv, uv));
+                    }
+                }
+                free(x_i8_cu);
+                free(x_sc_cu);
+                free(g_cu);
+                free(u_cu);
+                return;
+            }
+        }
+        free(x_i8_cu);
+        free(x_sc_cu);
+        free(g_cu);
+        free(u_cu);
+    }
+#endif
     const int64_t r0 = ((n_rows * ith) / nth);
     const int64_t r1 = ((n_rows * (ith + 1)) / nth);
     for (int64_t r = r0; (r < r1); (++r)) {
-        const int8_t * wgi8 = (is_u4_g ? NULL : (Wg->qs_i8 + ((((size_t)(r)) * nb) * 32)));
-        const int8_t * wui8 = (is_u4_u ? NULL : (Wu->qs_i8 + ((((size_t)(r)) * nb) * 32)));
-        const ptlf_m32_block4_t * wgb4 = (is_u4_g ? (Wg->blocks4 + (((size_t)(r)) * nb)) : NULL);
-        const ptlf_m32_block4_t * wub4 = (is_u4_u ? (Wu->blocks4 + (((size_t)(r)) * nb)) : NULL);
-        const uint16_t * wgsc = (Wg->scales + (((size_t)(r)) * nb));
-        const uint16_t * wusc = (Wu->scales + (((size_t)(r)) * nb));
-        const int16_t * wgqs = (Wg->qsums + (((size_t)(r)) * nb));
-        const int16_t * wuqs = (Wu->qsums + (((size_t)(r)) * nb));
+        const int8_t * wgi8 = (Wg->qs_i8 ? (Wg->qs_i8 + ((((size_t)(r)) * nb) * 32)) : NULL);
+        const int8_t * wui8 = (Wu->qs_i8 ? (Wu->qs_i8 + ((((size_t)(r)) * nb) * 32)) : NULL);
+        const ptlf_m32_block4_t * wgb4 = (Wg->blocks4 ? (Wg->blocks4 + (((size_t)(r)) * nb)) : NULL);
+        const ptlf_m32_block4_t * wub4 = (Wu->blocks4 ? (Wu->blocks4 + (((size_t)(r)) * nb)) : NULL);
+        const uint16_t * wgsc = (Wg->scales ? (Wg->scales + (((size_t)(r)) * nb)) : NULL);
+        const uint16_t * wusc = (Wu->scales ? (Wu->scales + (((size_t)(r)) * nb)) : NULL);
+        const int16_t * wgqs = (Wg->qsums ? (Wg->qsums + (((size_t)(r)) * nb)) : NULL);
+        const int16_t * wuqs = (Wu->qsums ? (Wu->qsums + (((size_t)(r)) * nb)) : NULL);
         const uint16_t sg_eff = p16_mul(p16_mul(Wg->s_T, Wg->row_scales[r]), had5_scale);
         const uint16_t su_eff = p16_mul(p16_mul(Wu->s_T, Wu->row_scales[r]), had5_scale);
-        for (int64_t t = 0; (t < n_tokens); (++t)) {
+        int64_t t = 0;
+        for (; ((t + 4) <= n_tokens); t += 4) {
+            const uint8_t * xu8[4];
+            const uint16_t * xsc[4];
+            const uint8_t * hxu8[4];
+            const uint16_t * hxsc[4];
+            ptlf_bucket_acc_t bag[4];
+            ptlf_bucket_acc_t bau[4];
+            for (int ti = 0; (ti < 4); (++ti)) {
+                uint8_t * base = (((uint8_t *)(x_m7->data)) + (((size_t)((t + ti))) * stride));
+                xu8[ti] = ptlf_m7_tok_u8(base, nb);
+                xsc[ti] = ptlf_m7_tok_scales(base, nb);
+                hxu8[ti] = ptlf_m7_tok_hxu8(base, nb);
+                hxsc[ti] = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
+                ptlf_bucket_init((&bag[ti]));
+                ptlf_bucket_init((&bau[ti]));
+            }
+            if (((Wg->wblks != NULL) && (Wu->wblks != NULL))) {
+                const ptlf_wblk_i8_t * wbg = (Wg->wblks + (((size_t)(r)) * nb));
+                const ptlf_wblk_i8_t * wbu = (Wu->wblks + (((size_t)(r)) * nb));
+                for (size_t b = 0; (b < nb); (++b)) {
+                    const int8_t * wpg = wbg[b].qs;
+                    const int8_t * wpu = wbu[b].qs;
+                    const int16_t qg = wbg[b].qsum;
+                    const int16_t qu = wbu[b].qsum;
+                    const uint16_t sg = wbg[b].scale;
+                    const uint16_t su = wbu[b].scale;
+                    for (int ti = 0; (ti < 4); (++ti)) {
+                        const uint16_t xst = xsc[ti][b];
+                        if ((xst == 0)) {
+                            continue;
+                        }
+                        int32_t dot2[2];
+                        ptlf_dot32_u8_i8_x2(dot2, (xu8[ti] + (b * 32)), wpg, wpu, qg, qu);
+                        ptlf_bucket_add((&bag[ti]), dot2[0], sg, xst, mant);
+                        ptlf_bucket_add((&bau[ti]), dot2[1], su, xst, mant);
+                    }
+                }
+            } else {
+                if (((Wg->wblks4 != NULL) && (Wu->wblks4 != NULL))) {
+                    const ptlf_wblk_u4_t * w4g = (Wg->wblks4 + (((size_t)(r)) * nb));
+                    const ptlf_wblk_u4_t * w4u = (Wu->wblks4 + (((size_t)(r)) * nb));
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        int8_t wtmp_g[32];
+                        int8_t wtmp_u[32];
+                        ptlf_unpack_u4_block_i8(wtmp_g, Wg->bpw, w4g[b].qs);
+                        ptlf_unpack_u4_block_i8(wtmp_u, Wu->bpw, w4u[b].qs);
+                        const int16_t qg = w4g[b].qsum;
+                        const int16_t qu = w4u[b].qsum;
+                        const uint16_t sg = w4g[b].scale;
+                        const uint16_t su = w4u[b].scale;
+                        for (int ti = 0; (ti < 4); (++ti)) {
+                            const uint16_t xst = xsc[ti][b];
+                            if ((xst == 0)) {
+                                continue;
+                            }
+                            int32_t dot2[2];
+                            ptlf_dot32_u8_i8_x2(dot2, (xu8[ti] + (b * 32)), wtmp_g, wtmp_u, qg, qu);
+                            ptlf_bucket_add((&bag[ti]), dot2[0], sg, xst, mant);
+                            ptlf_bucket_add((&bau[ti]), dot2[1], su, xst, mant);
+                        }
+                    }
+                } else {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        int8_t wtmp_g[32];
+                        int8_t wtmp_u[32];
+                        const int8_t * wpg = NULL;
+                        const int8_t * wpu = NULL;
+                        if (is_u4_g) {
+                            ptlf_unpack_u4_block_i8(wtmp_g, Wg->bpw, wgb4[b].qs);
+                            wpg = wtmp_g;
+                        } else {
+                            wpg = (wgi8 + (b * 32));
+                        }
+                        if (is_u4_u) {
+                            ptlf_unpack_u4_block_i8(wtmp_u, Wu->bpw, wub4[b].qs);
+                            wpu = wtmp_u;
+                        } else {
+                            wpu = (wui8 + (b * 32));
+                        }
+                        for (int ti = 0; (ti < 4); (++ti)) {
+                            const uint16_t xst = xsc[ti][b];
+                            if ((xst == 0)) {
+                                continue;
+                            }
+                            int32_t dot2[2];
+                            ptlf_dot32_u8_i8_x2(dot2, (xu8[ti] + (b * 32)), wpg, wpu, wgqs[b], wuqs[b]);
+                            ptlf_bucket_add((&bag[ti]), dot2[0], wgsc[b], xst, mant);
+                            ptlf_bucket_add((&bau[ti]), dot2[1], wusc[b], xst, mant);
+                        }
+                    }
+                }
+            }
+            for (int ti = 0; (ti < 4); (++ti)) {
+                ptlf_bucket_add_corr_row((&bag[ti]), Wg, ((size_t)(r)), hxu8[ti], hxsc[ti], mant);
+                ptlf_bucket_add_corr_row((&bau[ti]), Wu, ((size_t)(r)), hxu8[ti], hxsc[ti], mant);
+                uint16_t g_val = p16_mul(sg_eff, ptlf_bucket_finish((&bag[ti])));
+                uint16_t u_val = p16_mul(su_eff, ptlf_bucket_finish((&bau[ti])));
+                if (s_rms) {
+                    g_val = p16_mul(s_rms[(t + ti)], g_val);
+                    u_val = p16_mul(s_rms[(t + ti)], u_val);
+                }
+                ((uint16_t *)(dst->data))[((((size_t)((t + ti))) * n_rows) + ((size_t)(r)))] = (use_geglu ? p16_geglu(g_val, u_val) : p16_swiglu(g_val, u_val));
+            }
+        }
+        for (; (t < n_tokens); (++t)) {
             uint8_t * base = (((uint8_t *)(x_m7->data)) + (((size_t)(t)) * stride));
             const uint8_t * xu8 = ptlf_m7_tok_u8(base, nb);
             const uint16_t * xsc = ptlf_m7_tok_scales(base, nb);
@@ -3032,7 +3404,7 @@ static inline void ptlf_graph_ffn_glu_fused_op(struct ggml_tensor * dst, const s
             ptlf_bucket_acc_t bau;
             ptlf_bucket_init((&bag));
             ptlf_bucket_init((&bau));
-            if ((((!is_u4_g) && (!is_u4_u)) && ((Wg->wblks != NULL) && (Wu->wblks != NULL)))) {
+            if (((Wg->wblks != NULL) && (Wu->wblks != NULL))) {
                 const ptlf_wblk_i8_t * wbg = (Wg->wblks + (((size_t)(r)) * nb));
                 const ptlf_wblk_i8_t * wbu = (Wu->wblks + (((size_t)(r)) * nb));
                 for (size_t b = 0; (b < nb); (++b)) {
@@ -3047,32 +3419,52 @@ static inline void ptlf_graph_ffn_glu_fused_op(struct ggml_tensor * dst, const s
                     ptlf_bucket_add((&bau), dot2[1], wbu[b].scale, xs, mant);
                 }
             } else {
-                for (size_t b = 0; (b < nb); (++b)) {
-                    const uint16_t xs = xsc[b];
-                    if ((xs == 0)) {
-                        continue;
+                if (((Wg->wblks4 != NULL) && (Wu->wblks4 != NULL))) {
+                    const ptlf_wblk_u4_t * w4g = (Wg->wblks4 + (((size_t)(r)) * nb));
+                    const ptlf_wblk_u4_t * w4u = (Wu->wblks4 + (((size_t)(r)) * nb));
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        const uint16_t xs = xsc[b];
+                        if ((xs == 0)) {
+                            continue;
+                        }
+                        const uint8_t * xp = (xu8 + (b * 32));
+                        int8_t wtmp_g[32];
+                        int8_t wtmp_u[32];
+                        ptlf_unpack_u4_block_i8(wtmp_g, Wg->bpw, w4g[b].qs);
+                        ptlf_unpack_u4_block_i8(wtmp_u, Wu->bpw, w4u[b].qs);
+                        int32_t dot2[2];
+                        ptlf_dot32_u8_i8_x2(dot2, xp, wtmp_g, wtmp_u, w4g[b].qsum, w4u[b].qsum);
+                        ptlf_bucket_add((&bag), dot2[0], w4g[b].scale, xs, mant);
+                        ptlf_bucket_add((&bau), dot2[1], w4u[b].scale, xs, mant);
                     }
-                    const uint8_t * xp = (xu8 + (b * 32));
-                    int8_t wtmp_g[32];
-                    int8_t wtmp_u[32];
-                    const int8_t * wpg = NULL;
-                    const int8_t * wpu = NULL;
-                    if (is_u4_g) {
-                        ptlf_unpack_u4_block_i8(wtmp_g, Wg->bpw, wgb4[b].qs);
-                        wpg = wtmp_g;
-                    } else {
-                        wpg = (wgi8 + (b * 32));
+                } else {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        const uint16_t xs = xsc[b];
+                        if ((xs == 0)) {
+                            continue;
+                        }
+                        const uint8_t * xp = (xu8 + (b * 32));
+                        int8_t wtmp_g[32];
+                        int8_t wtmp_u[32];
+                        const int8_t * wpg = NULL;
+                        const int8_t * wpu = NULL;
+                        if (is_u4_g) {
+                            ptlf_unpack_u4_block_i8(wtmp_g, Wg->bpw, wgb4[b].qs);
+                            wpg = wtmp_g;
+                        } else {
+                            wpg = (wgi8 + (b * 32));
+                        }
+                        if (is_u4_u) {
+                            ptlf_unpack_u4_block_i8(wtmp_u, Wu->bpw, wub4[b].qs);
+                            wpu = wtmp_u;
+                        } else {
+                            wpu = (wui8 + (b * 32));
+                        }
+                        int32_t dot2[2];
+                        ptlf_dot32_u8_i8_x2(dot2, xp, wpg, wpu, wgqs[b], wuqs[b]);
+                        ptlf_bucket_add((&bag), dot2[0], wgsc[b], xs, mant);
+                        ptlf_bucket_add((&bau), dot2[1], wusc[b], xs, mant);
                     }
-                    if (is_u4_u) {
-                        ptlf_unpack_u4_block_i8(wtmp_u, Wu->bpw, wub4[b].qs);
-                        wpu = wtmp_u;
-                    } else {
-                        wpu = (wui8 + (b * 32));
-                    }
-                    int32_t dot2[2];
-                    ptlf_dot32_u8_i8_x2(dot2, xp, wpg, wpu, wgqs[b], wuqs[b]);
-                    ptlf_bucket_add((&bag), dot2[0], wgsc[b], xs, mant);
-                    ptlf_bucket_add((&bau), dot2[1], wusc[b], xs, mant);
                 }
             }
             ptlf_bucket_add_corr_row((&bag), Wg, ((size_t)(r)), hxu8, hxsc, mant);
@@ -3108,6 +3500,67 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
     uint16_t * dst_q = ((uint16_t *)(dst->data));
     uint16_t * dst_k = (dst_q + (((size_t)(nq)) * ((size_t)(n_tokens))));
     uint16_t * dst_v = (dst_k + (((size_t)(nk)) * ((size_t)(n_tokens))));
+#if defined(PTLF_HAVE_CUDA)
+    if (((ly->wq.qs_i8 != NULL) && ((ly->wk.qs_i8 != NULL) && ((ly->wv.qs_i8 != NULL) && ptlf_cuda_enabled())))) {
+        if ((ith > 0)) {
+            return;
+        }
+        const size_t nb_c = ly->wq.n_blocks_per_row;
+        const size_t stride_c = ptlf_m7_packed_stride(ly->wq.n_cols);
+        const size_t nt_sz = ((size_t)(n_tokens));
+        int8_t * x_i8_cu = ((int8_t *)(malloc(((nt_sz * nb_c) * 32))));
+        uint16_t * x_sc_cu = ((uint16_t *)(malloc(((nt_sz * nb_c) * sizeof(uint16_t)))));
+        if ((x_i8_cu && x_sc_cu)) {
+            for (size_t tc = 0; (tc < nt_sz); (++tc)) {
+                const uint8_t * base_c = (((const uint8_t *)(x_m7->data)) + (tc * stride_c));
+                const uint8_t * xu_c = ptlf_m7_tok_u8(base_c, nb_c);
+                const uint16_t * xs_c = ptlf_m7_tok_scales(base_c, nb_c);
+                int8_t * di_c = (x_i8_cu + ((tc * nb_c) * 32));
+                for (size_t ic = 0; (ic < (nb_c * 32)); (++ic)) {
+                    di_c[ic] = ((int8_t)((xu_c[ic] ^ 128u)));
+                }
+                memcpy((x_sc_cu + (tc * nb_c)), xs_c, (nb_c * sizeof(uint16_t)));
+            }
+            int ok_q = ptlf_cuda_m_gemm_run(dst_q, ly->wq.qs_i8, ly->wq.scales, ly->wq.row_scales, x_i8_cu, x_sc_cu, ly->wq.s_T, had5_scale, ((uint32_t)(nq)), ((uint32_t)(n_tokens)), ((uint32_t)(nb_c)));
+            int ok_k = (ok_q ? ptlf_cuda_m_gemm_run(dst_k, ly->wk.qs_i8, ly->wk.scales, ly->wk.row_scales, x_i8_cu, x_sc_cu, ly->wk.s_T, had5_scale, ((uint32_t)(nk)), ((uint32_t)(n_tokens)), ((uint32_t)(nb_c))) : 0);
+            int ok_v = (ok_k ? ptlf_cuda_m_gemm_run(dst_v, ly->wv.qs_i8, ly->wv.scales, ly->wv.row_scales, x_i8_cu, x_sc_cu, ly->wv.s_T, had5_scale, ((uint32_t)(nv)), ((uint32_t)(n_tokens)), ((uint32_t)(nb_c))) : 0);
+            free(x_i8_cu);
+            free(x_sc_cu);
+            if (ok_v) {
+                for (size_t tc = 0; (tc < nt_sz); (++tc)) {
+                    const uint16_t sr_c = (s_rms ? s_rms[tc] : PTLF_ONE16);
+                    uint16_t * pq = (dst_q + (tc * ((size_t)(nq))));
+                    uint16_t * pk = (dst_k + (tc * ((size_t)(nk))));
+                    uint16_t * pv = (dst_v + (tc * ((size_t)(nv))));
+                    for (size_t rc = 0; (rc < ((size_t)(nq))); (++rc)) {
+                        uint16_t v = (s_rms ? p16_mul(sr_c, pq[rc]) : pq[rc]);
+                        if (ly->bq) {
+                            v = p16_add(v, ly->bq[rc]);
+                        }
+                        pq[rc] = v;
+                    }
+                    for (size_t rc = 0; (rc < ((size_t)(nk))); (++rc)) {
+                        uint16_t v = (s_rms ? p16_mul(sr_c, pk[rc]) : pk[rc]);
+                        if (ly->bk) {
+                            v = p16_add(v, ly->bk[rc]);
+                        }
+                        pk[rc] = v;
+                    }
+                    for (size_t rc = 0; (rc < ((size_t)(nv))); (++rc)) {
+                        uint16_t v = (s_rms ? p16_mul(sr_c, pv[rc]) : pv[rc]);
+                        if (ly->bv) {
+                            v = p16_add(v, ly->bv[rc]);
+                        }
+                        pv[rc] = v;
+                    }
+                }
+                return;
+            }
+        }
+        free(x_i8_cu);
+        free(x_sc_cu);
+    }
+#endif
     int64_t rg = r0;
     for (; (rg < r1); ) {
         const ptlf_quant_tensor_t * W = NULL;
@@ -3138,7 +3591,7 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
         }
         const size_t nb = W->n_blocks_per_row;
         const size_t nb_pow2 = (W->nb_pow2 ? W->nb_pow2 : ptlf_nb_pow2(nb, NULL));
-        const int is_u4 = ((W->qs_i8 == NULL) && (W->blocks4 != NULL));
+        const int is_u4 = ((W->wblks == NULL) && ((W->qs_i8 == NULL) && ((W->wblks4 != NULL) || (W->blocks4 != NULL))));
         const size_t stride = ptlf_m7_packed_stride(W->n_cols);
         if ((((rg + 4) <= r1) && ((lr + 4) <= W->n_rows))) {
             const int8_t * wi8[4];
@@ -3148,13 +3601,115 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
             uint16_t s_row_eff[4];
             for (int ri = 0; (ri < 4); (++ri)) {
                 const size_t rr = (lr + ((size_t)(ri)));
-                wi8[ri] = (is_u4 ? NULL : (W->qs_i8 + ((rr * nb) * 32)));
-                wb4[ri] = (is_u4 ? (W->blocks4 + (rr * nb)) : NULL);
-                wsc[ri] = (W->scales + (rr * nb));
-                wqs[ri] = (W->qsums + (rr * nb));
+                wi8[ri] = (W->qs_i8 ? (W->qs_i8 + ((rr * nb) * 32)) : NULL);
+                wb4[ri] = (W->blocks4 ? (W->blocks4 + (rr * nb)) : NULL);
+                wsc[ri] = (W->scales ? (W->scales + (rr * nb)) : NULL);
+                wqs[ri] = (W->qsums ? (W->qsums + (rr * nb)) : NULL);
                 s_row_eff[ri] = p16_mul(p16_mul(W->s_T, W->row_scales[rr]), had5_scale);
             }
-            for (int64_t t = 0; (t < n_tokens); (++t)) {
+            int64_t t = 0;
+            for (; ((t + 4) <= n_tokens); t += 4) {
+                const uint8_t * xu8[4];
+                const uint16_t * xsc[4];
+                const uint8_t * hxu8[4];
+                const uint16_t * hxsc[4];
+                ptlf_bucket_acc_t ba[4][4];
+                for (int ti = 0; (ti < 4); (++ti)) {
+                    uint8_t * base = (((uint8_t *)(x_m7->data)) + (((size_t)((t + ti))) * stride));
+                    xu8[ti] = ptlf_m7_tok_u8(base, nb);
+                    xsc[ti] = ptlf_m7_tok_scales(base, nb);
+                    hxu8[ti] = ptlf_m7_tok_hxu8(base, nb);
+                    hxsc[ti] = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
+                    for (int ri = 0; (ri < 4); (++ri)) {
+                        ptlf_bucket_init((&ba[ri][ti]));
+                    }
+                }
+                if (((!is_u4) && (W->wblks != NULL))) {
+                    const ptlf_wblk_i8_t * wb0 = (W->wblks + (lr * nb));
+                    const ptlf_wblk_i8_t * wb1 = (wb0 + nb);
+                    const ptlf_wblk_i8_t * wb2 = (wb1 + nb);
+                    const ptlf_wblk_i8_t * wb3 = (wb2 + nb);
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        for (int ti = 0; (ti < 4); (++ti)) {
+                            const uint16_t xst = xsc[ti][b];
+                            if ((xst == 0)) {
+                                continue;
+                            }
+                            int32_t dot4[4];
+                            ptlf_dot32_u8_i8_x4(dot4, (xu8[ti] + (b * 32)), wb0[b].qs, wb1[b].qs, wb2[b].qs, wb3[b].qs, wb0[b].qsum, wb1[b].qsum, wb2[b].qsum, wb3[b].qsum);
+                            ptlf_bucket_add_x4((&ba[0][ti]), (&ba[1][ti]), (&ba[2][ti]), (&ba[3][ti]), dot4, wb0[b].scale, wb1[b].scale, wb2[b].scale, wb3[b].scale, xst, mant);
+                        }
+                    }
+                } else {
+                    if ((W->wblks4 != NULL)) {
+                        const ptlf_wblk_u4_t * w4_0 = (W->wblks4 + (lr * nb));
+                        const ptlf_wblk_u4_t * w4_1 = (w4_0 + nb);
+                        const ptlf_wblk_u4_t * w4_2 = (w4_1 + nb);
+                        const ptlf_wblk_u4_t * w4_3 = (w4_2 + nb);
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            int8_t wtmp[4][32];
+                            ptlf_unpack_u4_block_i8(wtmp[0], W->bpw, w4_0[b].qs);
+                            ptlf_unpack_u4_block_i8(wtmp[1], W->bpw, w4_1[b].qs);
+                            ptlf_unpack_u4_block_i8(wtmp[2], W->bpw, w4_2[b].qs);
+                            ptlf_unpack_u4_block_i8(wtmp[3], W->bpw, w4_3[b].qs);
+                            for (int ti = 0; (ti < 4); (++ti)) {
+                                const uint16_t xst = xsc[ti][b];
+                                if ((xst == 0)) {
+                                    continue;
+                                }
+                                int32_t dot4[4];
+                                ptlf_dot32_u8_i8_x4(dot4, (xu8[ti] + (b * 32)), wtmp[0], wtmp[1], wtmp[2], wtmp[3], w4_0[b].qsum, w4_1[b].qsum, w4_2[b].qsum, w4_3[b].qsum);
+                                ptlf_bucket_add_x4((&ba[0][ti]), (&ba[1][ti]), (&ba[2][ti]), (&ba[3][ti]), dot4, w4_0[b].scale, w4_1[b].scale, w4_2[b].scale, w4_3[b].scale, xst, mant);
+                            }
+                        }
+                    } else {
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            int8_t wtmp[4][32];
+                            const int8_t * wp[4];
+                            if (is_u4) {
+                                for (int ri = 0; (ri < 4); (++ri)) {
+                                    ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
+                                    wp[ri] = wtmp[ri];
+                                }
+                            } else {
+                                for (int ri = 0; (ri < 4); (++ri)) {
+                                    wp[ri] = (wi8[ri] + (b * 32));
+                                }
+                            }
+                            for (int ti = 0; (ti < 4); (++ti)) {
+                                const uint16_t xst = xsc[ti][b];
+                                if ((xst == 0)) {
+                                    continue;
+                                }
+                                int32_t dot4[4];
+                                ptlf_dot32_u8_i8_x4(dot4, (xu8[ti] + (b * 32)), wp[0], wp[1], wp[2], wp[3], wqs[0][b], wqs[1][b], wqs[2][b], wqs[3][b]);
+                                ptlf_bucket_add_x4((&ba[0][ti]), (&ba[1][ti]), (&ba[2][ti]), (&ba[3][ti]), dot4, wsc[0][b], wsc[1][b], wsc[2][b], wsc[3][b], xst, mant);
+                            }
+                        }
+                    }
+                }
+                if (W->corr_i8) {
+                    for (int ri = 0; (ri < 4); (++ri)) {
+                        for (int ti = 0; (ti < 4); (++ti)) {
+                            ptlf_bucket_add_corr_row((&ba[ri][ti]), W, (lr + ((size_t)(ri))), hxu8[ti], hxsc[ti], mant);
+                        }
+                    }
+                }
+                for (int ri = 0; (ri < 4); (++ri)) {
+                    const size_t rr = (lr + ((size_t)(ri)));
+                    for (int ti = 0; (ti < 4); (++ti)) {
+                        uint16_t val = p16_mul(s_row_eff[ri], ptlf_bucket_finish((&ba[ri][ti])));
+                        if (s_rms) {
+                            val = p16_mul(s_rms[(t + ti)], val);
+                        }
+                        if (bias) {
+                            val = p16_add(val, bias[rr]);
+                        }
+                        out_base[((((size_t)((t + ti))) * out_stride) + rr)] = val;
+                    }
+                }
+            }
+            for (; (t < n_tokens); (++t)) {
                 uint8_t * base = (((uint8_t *)(x_m7->data)) + (((size_t)(t)) * stride));
                 const uint8_t * xu8 = ptlf_m7_tok_u8(base, nb);
                 const uint16_t * xsc = ptlf_m7_tok_scales(base, nb);
@@ -3177,34 +3732,51 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
                         const uint8_t * xp = (xu8 + (b * 32));
                         int32_t dot4[4];
                         ptlf_dot32_u8_i8_x4(dot4, xp, wb0[b].qs, wb1[b].qs, wb2[b].qs, wb3[b].qs, wb0[b].qsum, wb1[b].qsum, wb2[b].qsum, wb3[b].qsum);
-                        ptlf_bucket_add((&ba[0]), dot4[0], wb0[b].scale, xs, mant);
-                        ptlf_bucket_add((&ba[1]), dot4[1], wb1[b].scale, xs, mant);
-                        ptlf_bucket_add((&ba[2]), dot4[2], wb2[b].scale, xs, mant);
-                        ptlf_bucket_add((&ba[3]), dot4[3], wb3[b].scale, xs, mant);
+                        ptlf_bucket_add_x4((&ba[0]), (&ba[1]), (&ba[2]), (&ba[3]), dot4, wb0[b].scale, wb1[b].scale, wb2[b].scale, wb3[b].scale, xs, mant);
                     }
                 } else {
-                    for (size_t b = 0; (b < nb); (++b)) {
-                        const uint16_t xs = xsc[b];
-                        if ((xs == 0)) {
-                            continue;
-                        }
-                        const uint8_t * xp = (xu8 + (b * 32));
-                        int8_t wtmp[4][32];
-                        const int8_t * wp[4];
-                        if (is_u4) {
-                            for (int ri = 0; (ri < 4); (++ri)) {
-                                ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
-                                wp[ri] = wtmp[ri];
+                    if ((W->wblks4 != NULL)) {
+                        const ptlf_wblk_u4_t * w4_0 = (W->wblks4 + (lr * nb));
+                        const ptlf_wblk_u4_t * w4_1 = (w4_0 + nb);
+                        const ptlf_wblk_u4_t * w4_2 = (w4_1 + nb);
+                        const ptlf_wblk_u4_t * w4_3 = (w4_2 + nb);
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            const uint16_t xs = xsc[b];
+                            if ((xs == 0)) {
+                                continue;
                             }
-                        } else {
-                            for (int ri = 0; (ri < 4); (++ri)) {
-                                wp[ri] = (wi8[ri] + (b * 32));
-                            }
+                            const uint8_t * xp = (xu8 + (b * 32));
+                            int8_t wtmp[4][32];
+                            ptlf_unpack_u4_block_i8(wtmp[0], W->bpw, w4_0[b].qs);
+                            ptlf_unpack_u4_block_i8(wtmp[1], W->bpw, w4_1[b].qs);
+                            ptlf_unpack_u4_block_i8(wtmp[2], W->bpw, w4_2[b].qs);
+                            ptlf_unpack_u4_block_i8(wtmp[3], W->bpw, w4_3[b].qs);
+                            int32_t dot4[4];
+                            ptlf_dot32_u8_i8_x4(dot4, xp, wtmp[0], wtmp[1], wtmp[2], wtmp[3], w4_0[b].qsum, w4_1[b].qsum, w4_2[b].qsum, w4_3[b].qsum);
+                            ptlf_bucket_add_x4((&ba[0]), (&ba[1]), (&ba[2]), (&ba[3]), dot4, w4_0[b].scale, w4_1[b].scale, w4_2[b].scale, w4_3[b].scale, xs, mant);
                         }
-                        int32_t dot4[4];
-                        ptlf_dot32_u8_i8_x4(dot4, xp, wp[0], wp[1], wp[2], wp[3], wqs[0][b], wqs[1][b], wqs[2][b], wqs[3][b]);
-                        for (int ri = 0; (ri < 4); (++ri)) {
-                            ptlf_bucket_add((&ba[ri]), dot4[ri], wsc[ri][b], xs, mant);
+                    } else {
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            const uint16_t xs = xsc[b];
+                            if ((xs == 0)) {
+                                continue;
+                            }
+                            const uint8_t * xp = (xu8 + (b * 32));
+                            int8_t wtmp[4][32];
+                            const int8_t * wp[4];
+                            if (is_u4) {
+                                for (int ri = 0; (ri < 4); (++ri)) {
+                                    ptlf_unpack_u4_block_i8(wtmp[ri], W->bpw, wb4[ri][b].qs);
+                                    wp[ri] = wtmp[ri];
+                                }
+                            } else {
+                                for (int ri = 0; (ri < 4); (++ri)) {
+                                    wp[ri] = (wi8[ri] + (b * 32));
+                                }
+                            }
+                            int32_t dot4[4];
+                            ptlf_dot32_u8_i8_x4(dot4, xp, wp[0], wp[1], wp[2], wp[3], wqs[0][b], wqs[1][b], wqs[2][b], wqs[3][b]);
+                            ptlf_bucket_add_x4((&ba[0]), (&ba[1]), (&ba[2]), (&ba[3]), dot4, wsc[0][b], wsc[1][b], wsc[2][b], wsc[3][b], xs, mant);
                         }
                     }
                 }
@@ -3227,10 +3799,12 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
             }
             rg += 4;
         } else {
-            const int8_t * wi8 = (is_u4 ? NULL : (W->qs_i8 + ((lr * nb) * 32)));
-            const ptlf_m32_block4_t * wb4 = (is_u4 ? (W->blocks4 + (lr * nb)) : NULL);
-            const uint16_t * wsc = (W->scales + (lr * nb));
-            const int16_t * wqs = (W->qsums + (lr * nb));
+            const int8_t * wi8 = (W->qs_i8 ? (W->qs_i8 + ((lr * nb) * 32)) : NULL);
+            const ptlf_m32_block4_t * wb4 = (W->blocks4 ? (W->blocks4 + (lr * nb)) : NULL);
+            const uint16_t * wsc = (W->scales ? (W->scales + (lr * nb)) : NULL);
+            const int16_t * wqs = (W->qsums ? (W->qsums + (lr * nb)) : NULL);
+            const ptlf_wblk_i8_t * wbr = (W->wblks ? (W->wblks + (lr * nb)) : NULL);
+            const ptlf_wblk_u4_t * w4r = (W->wblks4 ? (W->wblks4 + (lr * nb)) : NULL);
             const uint16_t s_row_eff = p16_mul(p16_mul(W->s_T, W->row_scales[lr]), had5_scale);
             for (int64_t t = 0; (t < n_tokens); (++t)) {
                 uint8_t * base = (((uint8_t *)(x_m7->data)) + (((size_t)(t)) * stride));
@@ -3240,21 +3814,45 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
                 const uint16_t * hxsc = ptlf_m7_tok_hxscales(base, nb, nb_pow2);
                 ptlf_bucket_acc_t ba;
                 ptlf_bucket_init((&ba));
-                for (size_t b = 0; (b < nb); (++b)) {
-                    const uint16_t xs = xsc[b];
-                    if ((xs == 0)) {
-                        continue;
+                if (((!is_u4) && (wbr != NULL))) {
+                    for (size_t b = 0; (b < nb); (++b)) {
+                        const uint16_t xs = xsc[b];
+                        if ((xs == 0)) {
+                            continue;
+                        }
+                        int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wbr[b].qs, wbr[b].qsum);
+                        ptlf_bucket_add((&ba), dot, wbr[b].scale, xs, mant);
                     }
-                    int8_t wtmp[32];
-                    const int8_t * wp = NULL;
-                    if (is_u4) {
-                        ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs);
-                        wp = wtmp;
+                } else {
+                    if ((w4r != NULL)) {
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            const uint16_t xs = xsc[b];
+                            if ((xs == 0)) {
+                                continue;
+                            }
+                            int8_t wtmp[32];
+                            ptlf_unpack_u4_block_i8(wtmp, W->bpw, w4r[b].qs);
+                            int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wtmp, w4r[b].qsum);
+                            ptlf_bucket_add((&ba), dot, w4r[b].scale, xs, mant);
+                        }
                     } else {
-                        wp = (wi8 + (b * 32));
+                        for (size_t b = 0; (b < nb); (++b)) {
+                            const uint16_t xs = xsc[b];
+                            if ((xs == 0)) {
+                                continue;
+                            }
+                            int8_t wtmp[32];
+                            const int8_t * wp = NULL;
+                            if (is_u4) {
+                                ptlf_unpack_u4_block_i8(wtmp, W->bpw, wb4[b].qs);
+                                wp = wtmp;
+                            } else {
+                                wp = (wi8 + (b * 32));
+                            }
+                            int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wp, wqs[b]);
+                            ptlf_bucket_add((&ba), dot, wsc[b], xs, mant);
+                        }
                     }
-                    int32_t dot = ptlf_dot32_u8_i8_vec((xu8 + (b * 32)), wp, wqs[b]);
-                    ptlf_bucket_add((&ba), dot, wsc[b], xs, mant);
                 }
                 ptlf_bucket_add_corr_row((&ba), W, lr, hxu8, hxsc, mant);
                 uint16_t val = p16_mul(s_row_eff, ptlf_bucket_finish((&ba)));

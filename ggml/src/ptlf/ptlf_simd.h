@@ -1192,6 +1192,94 @@ static inline void ptlf_unpack_u4_block_i8_simd(int8_t * dst32, int B, const uin
 #endif
 #endif
 }
+// 256-entry m7 packed->u8 LUT + AVX2 block32 m7 quantizer + 4-wide SIMD bucket term kernel (exact)
+static inline const uint8_t * ptlf_m7_u8_lut(void) {
+    static uint8_t lut[256];
+    static int inited = 0;
+    if ((!inited)) {
+        for (int p = 0; (p < 256); (++p)) {
+            ptlf_m32_elem_t q = m32_unpack_u8(((uint8_t)(p)));
+            lut[p] = ((uint8_t)((((uint8_t)(ptlf_m32_elem_to_i8(7, q))) ^ 128u)));
+        }
+        inited = 1;
+    }
+    return lut;
+}
+static inline void ptlf_m7_quant_block32_u8(uint8_t * dst_qs, uint8_t * dst_xu, uint16_t sc, const uint16_t * rot) {
+    if ((sc == 0)) {
+        if (dst_qs) {
+            memset(dst_qs, 0, 32);
+        }
+        if (dst_xu) {
+            memset(dst_xu, 128, 32);
+        }
+        return;
+    }
+    const uint8_t * lut = (dst_xu ? ptlf_m7_u8_lut() : NULL);
+#if defined(__AVX2__)
+    __m256i vsc = _mm256_set1_epi16(((int16_t)(sc)));
+    __m256i vmask_r = _mm256_set1_epi16(32767);
+    __m256i vmask_s = _mm256_set1_epi16(((int16_t)(-32768)));
+    __m256i v8 = _mm256_set1_epi16(8);
+    __m256i v127 = _mm256_set1_epi16(127);
+    __m256i v0 = _mm256_setzero_si256();
+    __m256i vc0 = _mm256_loadu_si256(((const __m256i *)(rot)));
+    __m256i vr0 = _mm256_and_si256(vc0, vmask_r);
+    __m256i vi0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_subs_epu16(vsc, vr0), v8), 4);
+    __m256i vm0 = _mm256_andnot_si256(_mm256_cmpeq_epi16(vr0, v0), _mm256_subs_epu16(v127, vi0));
+    __m256i vs0 = _mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(vc0, vmask_s), 8), _mm256_cmpgt_epi16(vm0, v0));
+    __m256i vp0 = _mm256_or_si256(vm0, vs0);
+    __m256i vc1 = _mm256_loadu_si256(((const __m256i *)((rot + 16))));
+    __m256i vr1 = _mm256_and_si256(vc1, vmask_r);
+    __m256i vi1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_subs_epu16(vsc, vr1), v8), 4);
+    __m256i vm1 = _mm256_andnot_si256(_mm256_cmpeq_epi16(vr1, v0), _mm256_subs_epu16(v127, vi1));
+    __m256i vs1 = _mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(vc1, vmask_s), 8), _mm256_cmpgt_epi16(vm1, v0));
+    __m256i vp1 = _mm256_or_si256(vm1, vs1);
+    __m256i vq32 = _mm256_permute4x64_epi64(_mm256_packus_epi16(vp0, vp1), 216);
+    uint8_t qtmp[32];
+    uint8_t * qp = (dst_qs ? dst_qs : qtmp);
+    _mm256_storeu_si256(((__m256i *)(qp)), vq32);
+    if (dst_xu) {
+        for (size_t i = 0; (i < 32); (++i)) {
+            dst_xu[i] = lut[qp[i]];
+        }
+    }
+#else
+    for (size_t i = 0; (i < 32); (++i)) {
+        ptlf_m32_elem_t q = m32_quant_elem(7, sc, rot[i]);
+        uint8_t p = m32_pack_u8(q);
+        if (dst_qs) {
+            dst_qs[i] = p;
+        }
+        if (dst_xu) {
+            dst_xu[i] = lut[p];
+        }
+    }
+#endif
+}
+static inline void ptlf_bucket_terms_x4(int32_t * out_qi4, int32_t * out_term4, const int32_t * dot4, uint16_t ws0, uint16_t ws1, uint16_t ws2, uint16_t ws3, uint16_t xs, const int32_t * mant) {
+#if defined(__AVX2__)
+    __m128i vws = _mm_set_epi32(((int32_t)(ws3)), ((int32_t)(ws2)), ((int32_t)(ws1)), ((int32_t)(ws0)));
+    __m128i vxs = _mm_set1_epi32((((int32_t)(xs)) - PTLF_BIAS16));
+    __m128i vrs = _mm_min_epi32(_mm_max_epi32(_mm_add_epi32(vws, vxs), _mm_set1_epi32(1)), _mm_set1_epi32(PTLF_CODE_MAX16));
+    __m128i vqi = _mm_srli_epi32(vrs, 8);
+    __m128i vk = _mm_and_si128(vrs, _mm_set1_epi32(255));
+    __m128i vm = _mm_i32gather_epi32(mant, vk, 4);
+    __m128i vd = _mm_loadu_si128(((const __m128i *)(dot4)));
+    __m128i vt = _mm_srai_epi32(_mm_mullo_epi32(vd, vm), 13);
+    _mm_storeu_si128(((__m128i *)(out_qi4)), vqi);
+    _mm_storeu_si128(((__m128i *)(out_term4)), vt);
+#else
+    uint16_t wsa[4] = {ws0, ws1, ws2, ws3};
+    int32_t xs_b = (((int32_t)(xs)) - PTLF_BIAS16);
+    for (int i = 0; (i < 4); (++i)) {
+        int32_t rs_raw = (((int32_t)(wsa[i])) + xs_b);
+        int32_t rs = ((rs_raw < 1) ? 1 : ((rs_raw > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : rs_raw));
+        out_qi4[i] = (rs >> 8);
+        out_term4[i] = ((dot4[i] * mant[(rs & 255)]) >> 13);
+    }
+#endif
+}
 // 32-element uint8(x_i8 + 128) x int8(w_i8) dot product using AVX512-VNNI dpbusd / AVX2 maddubs (zero gather/shuffle/float)
 static inline int32_t ptlf_dot32_u8_i8_vec(const uint8_t * x_u8, const int8_t * w_i8, int16_t w_qsum) {
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)

@@ -1180,6 +1180,83 @@ Definition fn_unpack_u4_block_i8_simd : cdecl :=
                   set_ (idx (V "dst32") (mul (V "i") (I 2))) (idx (V "lut") (band (V "b") (I 15)));
                   set_ (idx (V "dst32") (add (mul (V "i") (I 2)) (I 1))) (idx (V "lut") (shr (V "b") (I 4))) ] ] ] ].
 
+Definition fn_m7_u8_lut : cdecl :=
+  CD_StaticInlineFn (cptr CT_U8) "ptlf_m7_u8_lut"
+    []
+    [ CS_DeclArr false true CT_U8 "lut" [256%nat] None;
+      sdecl CT_Int "inited" (I 0);
+      if1 (lnot (V "inited"))
+        [ for_inc CT_Int "p" (I 0) (I 256)
+            [ decl t_m32elem "q" (C "m32_unpack_u8" [cast CT_U8 (V "p")]);
+              set_ (idx (V "lut") (V "p"))
+                   (cast CT_U8 (bxor (cast CT_U8 (C "ptlf_m32_elem_to_i8" [I 7; V "q"])) (U 128))) ];
+          set_ (V "inited") (I 1) ];
+      ret (V "lut") ].
+
+Definition fn_m7_quant_block32_u8 : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_m7_quant_block32_u8"
+    [(ptr CT_U8, "dst_qs"); (ptr CT_U8, "dst_xu"); (CT_U16, "sc"); (cptr CT_U16, "rot")]
+    [ if1 (ceq (V "sc") (I 0))
+        [ if1 (V "dst_qs") [CS_Expr (C "memset" [V "dst_qs"; I 0; I 32])];
+          if1 (V "dst_xu") [CS_Expr (C "memset" [V "dst_xu"; I 128; I 32])];
+          retv ];
+      decl (cptr CT_U8) "lut" (tern (V "dst_xu") (C "ptlf_m7_u8_lut" []) (V "NULL"));
+      CS_IfDef "defined(__AVX2__)"
+        [ decl CT_Vec256 "vsc"     (C "_mm256_set1_epi16" [cast CT_I16 (V "sc")]);
+          decl CT_Vec256 "vmask_r" (C "_mm256_set1_epi16" [I 32767]);
+          decl CT_Vec256 "vmask_s" (C "_mm256_set1_epi16" [cast CT_I16 (I (-32768))]);
+          decl CT_Vec256 "v8"      (C "_mm256_set1_epi16" [I 8]);
+          decl CT_Vec256 "v127"    (C "_mm256_set1_epi16" [I 127]);
+          decl CT_Vec256 "v0"      (C "_mm256_setzero_si256" []);
+          decl CT_Vec256 "vc0"     (C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "rot")]);
+          decl CT_Vec256 "vr0"     (C "_mm256_and_si256" [V "vc0"; V "vmask_r"]);
+          decl CT_Vec256 "vi0"     (C "_mm256_srli_epi16" [C "_mm256_add_epi16" [C "_mm256_subs_epu16" [V "vsc"; V "vr0"]; V "v8"]; I 4]);
+          decl CT_Vec256 "vm0"     (C "_mm256_andnot_si256" [C "_mm256_cmpeq_epi16" [V "vr0"; V "v0"]; C "_mm256_subs_epu16" [V "v127"; V "vi0"]]);
+          decl CT_Vec256 "vs0"     (C "_mm256_and_si256" [C "_mm256_srli_epi16" [C "_mm256_and_si256" [V "vc0"; V "vmask_s"]; I 8]; C "_mm256_cmpgt_epi16" [V "vm0"; V "v0"]]);
+          decl CT_Vec256 "vp0"     (C "_mm256_or_si256" [V "vm0"; V "vs0"]);
+          decl CT_Vec256 "vc1"     (C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (add (V "rot") (I 16))]);
+          decl CT_Vec256 "vr1"     (C "_mm256_and_si256" [V "vc1"; V "vmask_r"]);
+          decl CT_Vec256 "vi1"     (C "_mm256_srli_epi16" [C "_mm256_add_epi16" [C "_mm256_subs_epu16" [V "vsc"; V "vr1"]; V "v8"]; I 4]);
+          decl CT_Vec256 "vm1"     (C "_mm256_andnot_si256" [C "_mm256_cmpeq_epi16" [V "vr1"; V "v0"]; C "_mm256_subs_epu16" [V "v127"; V "vi1"]]);
+          decl CT_Vec256 "vs1"     (C "_mm256_and_si256" [C "_mm256_srli_epi16" [C "_mm256_and_si256" [V "vc1"; V "vmask_s"]; I 8]; C "_mm256_cmpgt_epi16" [V "vm1"; V "v0"]]);
+          decl CT_Vec256 "vp1"     (C "_mm256_or_si256" [V "vm1"; V "vs1"]);
+          decl CT_Vec256 "vq32"    (C "_mm256_permute4x64_epi64" [C "_mm256_packus_epi16" [V "vp0"; V "vp1"]; I 216]);
+          CS_DeclArr false false CT_U8 "qtmp" [32%nat] None;
+          decl (ptr CT_U8) "qp"    (tern (V "dst_qs") (V "dst_qs") (V "qtmp"));
+          CS_Expr (C "_mm256_storeu_si256" [cast (ptr CT_Vec256) (V "qp"); V "vq32"]);
+          if1 (V "dst_xu")
+            [ for_inc CT_Size "i" (I 0) (I 32)
+                [ set_ (idx (V "dst_xu") (V "i")) (idx (V "lut") (idx (V "qp") (V "i"))) ] ] ]
+        [ for_inc CT_Size "i" (I 0) (I 32)
+            [ decl t_m32elem "q" (C "m32_quant_elem" [I 7; V "sc"; idx (V "rot") (V "i")]);
+              decl CT_U8 "p" (C "m32_pack_u8" [V "q"]);
+              if1 (V "dst_qs") [set_ (idx (V "dst_qs") (V "i")) (V "p")];
+              if1 (V "dst_xu") [set_ (idx (V "dst_xu") (V "i")) (idx (V "lut") (V "p"))] ] ] ].
+
+Definition fn_bucket_terms_x4 : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_bucket_terms_x4"
+    [(ptr CT_I32, "out_qi4"); (ptr CT_I32, "out_term4"); (cptr CT_I32, "dot4");
+     (CT_U16, "ws0"); (CT_U16, "ws1"); (CT_U16, "ws2"); (CT_U16, "ws3");
+     (CT_U16, "xs"); (cptr CT_I32, "mant")]
+    [ CS_IfDef "defined(__AVX2__)"
+        [ decl t_m128 "vws" (C "_mm_set_epi32" [cast CT_I32 (V "ws3"); cast CT_I32 (V "ws2"); cast CT_I32 (V "ws1"); cast CT_I32 (V "ws0")]);
+          decl t_m128 "vxs" (C "_mm_set1_epi32" [sub (cast CT_I32 (V "xs")) (V "PTLF_BIAS16")]);
+          decl t_m128 "vrs" (C "_mm_min_epi32" [C "_mm_max_epi32" [C "_mm_add_epi32" [V "vws"; V "vxs"]; C "_mm_set1_epi32" [I 1]]; C "_mm_set1_epi32" [V "PTLF_CODE_MAX16"]]);
+          decl t_m128 "vqi" (C "_mm_srli_epi32" [V "vrs"; I 8]);
+          decl t_m128 "vk"  (C "_mm_and_si128"  [V "vrs"; C "_mm_set1_epi32" [I 255]]);
+          decl t_m128 "vm"  (C "_mm_i32gather_epi32" [V "mant"; V "vk"; I 4]);
+          decl t_m128 "vd"  (C "_mm_loadu_si128" [cast (cptr t_m128) (V "dot4")]);
+          decl t_m128 "vt"  (C "_mm_srai_epi32" [C "_mm_mullo_epi32" [V "vd"; V "vm"]; I 13]);
+          CS_Expr (C "_mm_storeu_si128" [cast (ptr t_m128) (V "out_qi4"); V "vqi"]);
+          CS_Expr (C "_mm_storeu_si128" [cast (ptr t_m128) (V "out_term4"); V "vt"]) ]
+        [ CS_DeclArr false false CT_U16 "wsa" [4%nat] (Some [V "ws0"; V "ws1"; V "ws2"; V "ws3"]);
+          decl CT_I32 "xs_b" (sub (cast CT_I32 (V "xs")) (V "PTLF_BIAS16"));
+          for_inc CT_Int "i" (I 0) (I 4)
+            [ decl CT_I32 "rs_raw" (add (cast CT_I32 (idx (V "wsa") (V "i"))) (V "xs_b"));
+              decl CT_I32 "rs" (tern (clt (V "rs_raw") (I 1)) (I 1) (tern (cgt (V "rs_raw") (V "PTLF_CODE_MAX16")) (V "PTLF_CODE_MAX16") (V "rs_raw")));
+              set_ (idx (V "out_qi4") (V "i")) (shr (V "rs") (I 8));
+              set_ (idx (V "out_term4") (V "i")) (shr (mul (idx (V "dot4") (V "i")) (idx (V "mant") (band (V "rs") (I 255)))) (I 13)) ] ] ].
+
 Definition fn_dot32_u8_i8_vec : cdecl :=
   CD_StaticInlineFn CT_I32 "ptlf_dot32_u8_i8_vec"
     [(cptr CT_U8, "x_u8"); (cptr CT_I8, "w_i8"); (CT_I16, "w_qsum")]
@@ -1516,6 +1593,10 @@ Definition ptlf_simd_ast : list cdecl :=
     CD_Comment "16-entry signed int8 LUT + SIMD pshufb/vtbl nibble unpacker for m3/m2 (exact)";
     fn_m32_u4_lut16;
     fn_unpack_u4_block_i8_simd;
+    CD_Comment "256-entry m7 packed->u8 LUT + AVX2 block32 m7 quantizer + 4-wide SIMD bucket term kernel (exact)";
+    fn_m7_u8_lut;
+    fn_m7_quant_block32_u8;
+    fn_bucket_terms_x4;
     CD_Comment "32-element uint8(x_i8 + 128) x int8(w_i8) dot product using AVX512-VNNI dpbusd / AVX2 maddubs (zero gather/shuffle/float)";
     fn_dot32_u8_i8_vec;
     fn_dot32_u8_i8_x2;

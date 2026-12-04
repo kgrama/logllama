@@ -73,6 +73,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
             out->scales      = key_sc;
             out->qsums       = NULL;
             out->wblks       = NULL;
+            out->wblks4      = NULL;
             out->corr_k      = 0;
             out->corr_modes  = NULL;
             out->corr_i8     = NULL;
@@ -94,13 +95,22 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     // Residual Hadamard correlation modes are only needed for low-bit widths (B <= 3).
     const int corr_k = (B <= 3) ? 4 : 0;
     const size_t total_blks = (n_rows && nb) ? (n_rows * nb) : 1;
+    int need_soa = 0;
+#if defined(PTLF_HAVE_CUDA)
+    if (ptlf_cuda_enabled()) need_soa = 1;
+#endif
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
+    need_soa = 1;
+#endif
+    const int pack_u4 = (B <= 3 && !need_soa);
     out->row_scales  = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
     out->blocks      = NULL;
     out->blocks4     = NULL;
-    out->qs_i8       = (int8_t *) calloc(total_blks * 32, sizeof(int8_t));
-    out->scales      = (uint16_t *) calloc(total_blks, sizeof(uint16_t));
-    out->qsums       = (int16_t *) calloc(total_blks, sizeof(int16_t));
-    out->wblks       = (ptlf_wblk_i8_t *) calloc(total_blks, sizeof(ptlf_wblk_i8_t));
+    out->qs_i8       = need_soa ? (int8_t *)   calloc(total_blks * 32, sizeof(int8_t))   : NULL;
+    out->scales      = need_soa ? (uint16_t *) calloc(total_blks,      sizeof(uint16_t)) : NULL;
+    out->qsums       = need_soa ? (int16_t *)  calloc(total_blks,      sizeof(int16_t))  : NULL;
+    out->wblks       = pack_u4  ? NULL : (ptlf_wblk_i8_t *) calloc(total_blks, sizeof(ptlf_wblk_i8_t));
+    out->wblks4      = pack_u4  ? (ptlf_wblk_u4_t *) calloc(total_blks, sizeof(ptlf_wblk_u4_t)) : NULL;
     out->corr_k      = corr_k;
     out->corr_modes  = (corr_k > 0 && n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
     out->corr_i8     = (corr_k > 0 && n_rows && nb) ? (int8_t *)   calloc(n_rows * (size_t) corr_k * 32, sizeof(int8_t)) : NULL;
@@ -136,34 +146,39 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
         out->row_scales[r] = s_r;
         for (size_t c = 0; c < n_cols; ++c) r2[c] = p16_div(r1[c], s_r);
 
-        int8_t   * row_i8     = out->qs_i8  + r * nb * 32;
-        uint16_t * row_scales = out->scales + r * nb;
-        int16_t  * row_qsums  = out->qsums  + r * nb;
-        ptlf_wblk_i8_t * row_wblks = out->wblks + r * nb;
+        int8_t   * row_i8     = out->qs_i8  ? (out->qs_i8  + r * nb * 32) : NULL;
+        uint16_t * row_scales = out->scales ? (out->scales + r * nb)      : NULL;
+        int16_t  * row_qsums  = out->qsums  ? (out->qsums  + r * nb)      : NULL;
+        ptlf_wblk_i8_t * row_wblks  = out->wblks  ? (out->wblks  + r * nb) : NULL;
+        ptlf_wblk_u4_t * row_wblks4 = out->wblks4 ? (out->wblks4 + r * nb) : NULL;
         for (size_t b = 0; b < nb; ++b) {
             size_t off = b * 32;
             size_t len = (n_cols - off) < 32 ? (n_cols - off) : 32;
             uint16_t rot[32];
             p16_pad_rot32(rot, r2 + off, len);
             uint16_t sc = p16_max_r_vec(rot, 32);
-            row_scales[b] = sc;
-            row_wblks[b].scale = sc;
+            if (row_scales) row_scales[b] = sc;
+            if (row_wblks)  row_wblks[b].scale = sc;
+            if (row_wblks4) row_wblks4[b].scale = sc;
             int32_t qsum = 0;
             uint16_t * res_b = res_all ? (res_all + b * 32) : NULL;
-            int8_t * dst_i8 = row_i8 + b * 32;
-            int8_t * dst_wb = row_wblks[b].qs;
+            int8_t * dst_i8 = row_i8 ? (row_i8 + b * 32) : NULL;
+            int8_t * dst_wb = row_wblks ? row_wblks[b].qs : NULL;
+            uint8_t * dst_u4 = row_wblks4 ? row_wblks4[b].qs : NULL;
             for (size_t i = 0; i < 32; ++i) {
                 ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
                 int8_t v8 = ptlf_m32_elem_to_i8(B, q);
-                dst_i8[i] = v8;
-                dst_wb[i] = v8;
+                if (dst_i8) dst_i8[i] = v8;
+                if (dst_wb) dst_wb[i] = v8;
+                if (dst_u4) m32_set_u4(dst_u4, i, q);
                 qsum += (int32_t) v8;
                 if (res_b) {
                     res_b[i] = p16_sub(rot[i], m32_dequant_elem(B, sc, q));
                 }
             }
-            row_qsums[b] = (int16_t) qsum;
-            row_wblks[b].qsum = (int16_t) qsum;
+            if (row_qsums)  row_qsums[b] = (int16_t) qsum;
+            if (row_wblks)  row_wblks[b].qsum = (int16_t) qsum;
+            if (row_wblks4) row_wblks4[b].qsum = (int16_t) qsum;
         }
 
         if (out->corr_i8 && nb > 0) {
