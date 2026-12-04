@@ -278,6 +278,10 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                             dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_m7_head_t));
                         }
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
+                        if (!dst_l.attn_q_norm && !dst_l.bq && !dst_l.has_q_gate && dst_l.attn_scale != PTLF_ONE16) {
+                            dst_l.wq.s_T = p16_mul(dst_l.wq.s_T, dst_l.attn_scale);
+                            dst_l.attn_scale = PTLF_ONE16;
+                        }
                         if (dst_l.kv_src_layer < 0) {
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", wv_t,     dst_l.attn_norm, &dst_l.wv);

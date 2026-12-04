@@ -72,6 +72,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
             out->qs_i8       = key_i8;
             out->scales      = key_sc;
             out->qsums       = NULL;
+            out->wblks       = NULL;
             out->corr_k      = 0;
             out->corr_modes  = NULL;
             out->corr_i8     = NULL;
@@ -99,6 +100,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
     out->qs_i8       = (int8_t *) calloc(total_blks * 32, sizeof(int8_t));
     out->scales      = (uint16_t *) calloc(total_blks, sizeof(uint16_t));
     out->qsums       = (int16_t *) calloc(total_blks, sizeof(int16_t));
+    out->wblks       = (ptlf_wblk_i8_t *) calloc(total_blks, sizeof(ptlf_wblk_i8_t));
     out->corr_k      = corr_k;
     out->corr_modes  = (corr_k > 0 && n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
     out->corr_i8     = (corr_k > 0 && n_rows && nb) ? (int8_t *)   calloc(n_rows * (size_t) corr_k * 32, sizeof(int8_t)) : NULL;
@@ -137,6 +139,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
         int8_t   * row_i8     = out->qs_i8  + r * nb * 32;
         uint16_t * row_scales = out->scales + r * nb;
         int16_t  * row_qsums  = out->qsums  + r * nb;
+        ptlf_wblk_i8_t * row_wblks = out->wblks + r * nb;
         for (size_t b = 0; b < nb; ++b) {
             size_t off = b * 32;
             size_t len = (n_cols - off) < 32 ? (n_cols - off) : 32;
@@ -144,19 +147,23 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma(
             p16_pad_rot32(rot, r2 + off, len);
             uint16_t sc = p16_max_r_vec(rot, 32);
             row_scales[b] = sc;
+            row_wblks[b].scale = sc;
             int32_t qsum = 0;
             uint16_t * res_b = res_all ? (res_all + b * 32) : NULL;
             int8_t * dst_i8 = row_i8 + b * 32;
+            int8_t * dst_wb = row_wblks[b].qs;
             for (size_t i = 0; i < 32; ++i) {
                 ptlf_m32_elem_t q = m32_quant_elem(B, sc, rot[i]);
                 int8_t v8 = ptlf_m32_elem_to_i8(B, q);
                 dst_i8[i] = v8;
+                dst_wb[i] = v8;
                 qsum += (int32_t) v8;
                 if (res_b) {
                     res_b[i] = p16_sub(rot[i], m32_dequant_elem(B, sc, q));
                 }
             }
             row_qsums[b] = (int16_t) qsum;
+            row_wblks[b].qsum = (int16_t) qsum;
         }
 
         if (out->corr_i8 && nb > 0) {

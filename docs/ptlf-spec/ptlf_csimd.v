@@ -1134,6 +1134,52 @@ Definition fn_m32_elem_to_i8 : cdecl :=
       decl CT_I8 "mag" (idx (C "ptlf_m32_level_i8_table" [V "B"]) (fld (V "q") "mag"));
       ret (tern (fld (V "q") "neg") (cast CT_I8 (neg (V "mag"))) (V "mag")) ].
 
+Definition fn_m32_u4_lut16 : cdecl :=
+  CD_StaticInlineFn (cptr CT_I8) "ptlf_m32_u4_lut16"
+    [(CT_Int, "B")]
+    [ CS_DeclArr false true CT_I8 "lut" [4%nat; 16%nat] None;
+      sdecl CT_Int "inited" (I 0);
+      if1 (lnot (V "inited"))
+        [ for_inc_le CT_Int "b" (I 2) (I 3)
+            [ for_inc CT_Int "n" (I 0) (I 16)
+                [ set_ (idx (idx (V "lut") (V "b")) (V "n"))
+                       (C "ptlf_m32_elem_to_i8"
+                          [ V "b";
+                            C "m32_make_elem"
+                              [ cast CT_U8 (band (shr (V "n") (I 3)) (I 1));
+                                cast CT_U8 (band (V "n") (I 7)) ] ]) ] ];
+          set_ (V "inited") (I 1) ];
+      ret (idx (V "lut") (tern (ceq (V "B") (I 2)) (I 2) (I 3))) ].
+
+Definition fn_unpack_u4_block_i8_simd : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_unpack_u4_block_i8_simd"
+    [(ptr CT_I8, "dst32"); (CT_Int, "B"); (cptr CT_U8, "qs16")]
+    [ decl (cptr CT_I8) "lut" (C "ptlf_m32_u4_lut16" [V "B"]);
+      CS_IfDef "defined(__AVX2__)"
+        [ decl t_m128 "raw" (C "_mm_loadu_si128" [cast (cptr t_m128) (V "qs16")]);
+          decl t_m128 "mask" (C "_mm_set1_epi8" [I 15]);
+          decl t_m128 "lo" (C "_mm_and_si128" [V "raw"; V "mask"]);
+          decl t_m128 "hi" (C "_mm_and_si128" [C "_mm_srli_epi16" [V "raw"; I 4]; V "mask"]);
+          decl t_m128 "nib0" (C "_mm_unpacklo_epi8" [V "lo"; V "hi"]);
+          decl t_m128 "nib1" (C "_mm_unpackhi_epi8" [V "lo"; V "hi"]);
+          decl CT_Vec256 "nibs" (C "_mm256_inserti128_si256" [C "_mm256_castsi128_si256" [V "nib0"]; V "nib1"; I 1]);
+          decl CT_Vec256 "lut256" (C "_mm256_broadcastsi128_si256" [C "_mm_loadu_si128" [cast (cptr t_m128) (V "lut")]]);
+          decl CT_Vec256 "out" (C "_mm256_shuffle_epi8" [V "lut256"; V "nibs"]);
+          CS_Expr (C "_mm256_storeu_si256" [cast (ptr CT_Vec256) (V "dst32"); V "out"]) ]
+        [ CS_IfDef "defined(__aarch64__)"
+            [ decl t_u8x16 "raw" (C "vld1q_u8" [V "qs16"]);
+              decl t_u8x16 "lo" (C "vandq_u8" [V "raw"; C "vdupq_n_u8" [I 15]]);
+              decl t_u8x16 "hi" (C "vshrq_n_u8" [V "raw"; I 4]);
+              decl t_i8x16 "tbl" (C "vld1q_s8" [V "lut"]);
+              decl t_i8x16 "r_lo" (C "vqtbl1q_s8" [V "tbl"; V "lo"]);
+              decl t_i8x16 "r_hi" (C "vqtbl1q_s8" [V "tbl"; V "hi"]);
+              CS_Expr (C "vst1q_s8" [V "dst32"; C "vzip1q_s8" [V "r_lo"; V "r_hi"]]);
+              CS_Expr (C "vst1q_s8" [add (V "dst32") (I 16); C "vzip2q_s8" [V "r_lo"; V "r_hi"]]) ]
+            [ for_inc CT_Size "i" (I 0) (I 16)
+                [ decl CT_U8 "b" (idx (V "qs16") (V "i"));
+                  set_ (idx (V "dst32") (mul (V "i") (I 2))) (idx (V "lut") (band (V "b") (I 15)));
+                  set_ (idx (V "dst32") (add (mul (V "i") (I 2)) (I 1))) (idx (V "lut") (shr (V "b") (I 4))) ] ] ] ].
+
 Definition fn_dot32_u8_i8_vec : cdecl :=
   CD_StaticInlineFn CT_I32 "ptlf_dot32_u8_i8_vec"
     [(cptr CT_U8, "x_u8"); (cptr CT_I8, "w_i8"); (CT_I16, "w_qsum")]
@@ -1467,6 +1513,9 @@ Definition ptlf_simd_ast : list cdecl :=
     CD_Comment "Pure-integer mB mag -> signed int8_t magnitude table (127 * T^(-(lvls - mag) * stride(B) / 256))";
     fn_m32_level_i8_table;
     fn_m32_elem_to_i8;
+    CD_Comment "16-entry signed int8 LUT + SIMD pshufb/vtbl nibble unpacker for m3/m2 (exact)";
+    fn_m32_u4_lut16;
+    fn_unpack_u4_block_i8_simd;
     CD_Comment "32-element uint8(x_i8 + 128) x int8(w_i8) dot product using AVX512-VNNI dpbusd / AVX2 maddubs (zero gather/shuffle/float)";
     fn_dot32_u8_i8_vec;
     fn_dot32_u8_i8_x2;

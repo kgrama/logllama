@@ -1146,6 +1146,52 @@ static inline int8_t ptlf_m32_elem_to_i8(int B, ptlf_m32_elem_t q) {
     int8_t mag = ptlf_m32_level_i8_table(B)[q.mag];
     return (q.neg ? ((int8_t)((-mag))) : mag);
 }
+// 16-entry signed int8 LUT + SIMD pshufb/vtbl nibble unpacker for m3/m2 (exact)
+static inline const int8_t * ptlf_m32_u4_lut16(int B) {
+    static int8_t lut[4][16];
+    static int inited = 0;
+    if ((!inited)) {
+        for (int b = 2; (b <= 3); (++b)) {
+            for (int n = 0; (n < 16); (++n)) {
+                lut[b][n] = ptlf_m32_elem_to_i8(b, m32_make_elem(((uint8_t)(((n >> 3) & 1))), ((uint8_t)((n & 7)))));
+            }
+        }
+        inited = 1;
+    }
+    return lut[((B == 2) ? 2 : 3)];
+}
+static inline void ptlf_unpack_u4_block_i8_simd(int8_t * dst32, int B, const uint8_t * qs16) {
+    const int8_t * lut = ptlf_m32_u4_lut16(B);
+#if defined(__AVX2__)
+    __m128i raw = _mm_loadu_si128(((const __m128i *)(qs16)));
+    __m128i mask = _mm_set1_epi8(15);
+    __m128i lo = _mm_and_si128(raw, mask);
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+    __m128i nib0 = _mm_unpacklo_epi8(lo, hi);
+    __m128i nib1 = _mm_unpackhi_epi8(lo, hi);
+    __m256i nibs = _mm256_inserti128_si256(_mm256_castsi128_si256(nib0), nib1, 1);
+    __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(((const __m128i *)(lut))));
+    __m256i out = _mm256_shuffle_epi8(lut256, nibs);
+    _mm256_storeu_si256(((__m256i *)(dst32)), out);
+#else
+#if defined(__aarch64__)
+    uint8x16_t raw = vld1q_u8(qs16);
+    uint8x16_t lo = vandq_u8(raw, vdupq_n_u8(15));
+    uint8x16_t hi = vshrq_n_u8(raw, 4);
+    int8x16_t tbl = vld1q_s8(lut);
+    int8x16_t r_lo = vqtbl1q_s8(tbl, lo);
+    int8x16_t r_hi = vqtbl1q_s8(tbl, hi);
+    vst1q_s8(dst32, vzip1q_s8(r_lo, r_hi));
+    vst1q_s8((dst32 + 16), vzip2q_s8(r_lo, r_hi));
+#else
+    for (size_t i = 0; (i < 16); (++i)) {
+        uint8_t b = qs16[i];
+        dst32[(i * 2)] = lut[(b & 15)];
+        dst32[((i * 2) + 1)] = lut[(b >> 4)];
+    }
+#endif
+#endif
+}
 // 32-element uint8(x_i8 + 128) x int8(w_i8) dot product using AVX512-VNNI dpbusd / AVX2 maddubs (zero gather/shuffle/float)
 static inline int32_t ptlf_dot32_u8_i8_vec(const uint8_t * x_u8, const int8_t * w_i8, int16_t w_qsum) {
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)

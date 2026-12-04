@@ -253,3 +253,49 @@ Example attn_step_exec :
   let r2   := attn_step p rope (snd r1) (fst r1) in
   map (@length kv_entry) (snd r2) = [2%nat] /\ m7_shape (fst r2) = [2%nat].
 Proof. vm_compute. split; reflexivity. Qed.
+
+(* Block-contiguous single-pass QKV projection over shared x_m7:
+   Q, K, V live at contiguous offsets [0, nq), [nq, nq+nk), [nq+nk, nq+nk+nv). *)
+Definition qkv_fused_flat (s : Z) (Wq Wk Wv : ptlf_quant_tensor) (x : ptlf_quant_act) : list Z :=
+  p16_scaled_mulmat s Wq x ++ p16_scaled_mulmat s Wk x ++ p16_scaled_mulmat s Wv x.
+
+Theorem qkv_fused_split_eq : forall s Wq Wk Wv x,
+  let nq := length (qten_rows Wq) in
+  let nk := length (qten_rows Wk) in
+  let flat := qkv_fused_flat s Wq Wk Wv x in
+  firstn nq flat = p16_scaled_mulmat s Wq x /\
+  firstn nk (skipn nq flat) = p16_scaled_mulmat s Wk x /\
+  skipn (nq + nk) flat = p16_scaled_mulmat s Wv x.
+Proof.
+  intros s Wq Wk Wv x.
+  cbv zeta. unfold qkv_fused_flat.
+  pose proof (p16_scaled_mulmat_length s Wq x) as Hq.
+  pose proof (p16_scaled_mulmat_length s Wk x) as Hk.
+  repeat split.
+  - rewrite <- Hq, firstn_app, Nat.sub_diag, firstn_all, firstn_O, app_nil_r. reflexivity.
+  - rewrite <- Hq, skipn_app, Nat.sub_diag, skipn_all, app_nil_l. cbn [skipn].
+    rewrite <- Hk, firstn_app, Nat.sub_diag, firstn_all, firstn_O, app_nil_r. reflexivity.
+  - rewrite app_assoc, <- Hq, <- Hk, <- length_app, skipn_app, Nat.sub_diag, skipn_all, app_nil_l.
+    cbn [skipn]. reflexivity.
+Qed.
+
+(* Folding attn_scale into W_q at load time:
+   1. RoPE 2D rotation is linear: R(alpha * q) = alpha * R(q).
+   2. Dot product is bilinear: (alpha * q) . k = alpha * (q . k). *)
+Theorem rope_scale_comm_Z : forall alpha c s q0 q1 : Z,
+  (c * (alpha * q0) - s * (alpha * q1) = alpha * (c * q0 - s * q1)) /\
+  (s * (alpha * q0) + c * (alpha * q1) = alpha * (s * q0 + c * q1)).
+Proof. intros. split; ring. Qed.
+
+Fixpoint dot_Z (u v : list Z) : Z :=
+  match u, v with
+  | x :: xs, y :: ys => x * y + dot_Z xs ys
+  | _, _ => 0
+  end.
+
+Theorem attn_scale_fold_wq_Z : forall (alpha : Z) (q k : list Z),
+  dot_Z (map (fun x => alpha * x) q) k = alpha * dot_Z q k.
+Proof.
+  intros alpha q. induction q as [|x xs IH]; intros [|y ys]; cbn [map dot_Z]; try lia.
+  rewrite IH. ring.
+Qed.
