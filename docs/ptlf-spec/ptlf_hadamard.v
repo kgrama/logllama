@@ -660,3 +660,71 @@ Proof.
   assert (Hpos : length (filter negb had32_signs) = 16%nat) by (vm_compute; reflexivity).
   rewrite Hpos, had32_signs_balanced. ring.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 8. Left-rotation associativity: H (W x) = (H W) x                     *)
+(* --------------------------------------------------------------------- *)
+
+Lemma rot_vadd : forall k u w,
+  length u = (2 ^ k)%nat -> length w = (2 ^ k)%nat ->
+  rot k (vadd u w) = vadd (rot k u) (rot k w).
+Proof.
+  intros k u w Hu Hw. unfold rot. rewrite fwht_vadd by assumption.
+  set (fu := fwht k u). set (fw := fwht k w). clearbody fu fw. clear Hu Hw.
+  revert fw. induction fu as [|a u' IH]; intros [|b w']; cbn [vscale vadd vzip map combine]; try reflexivity.
+  f_equal; [ring | apply IH].
+Qed.
+
+Lemma vscale_0_repeat : forall n,
+  vscale 0 (repeat 0 n) = repeat 0 n.
+Proof.
+  induction n as [|n IH]; simpl; [reflexivity | f_equal; [ring | exact IH]].
+Qed.
+
+Lemma fwht_repeat0 : forall k,
+  fwht k (repeat 0 (2 ^ k)) = repeat 0 (2 ^ k).
+Proof.
+  intro k.
+  replace (repeat 0 (2 ^ k)) with (vscale 0 (repeat 0 (2 ^ k))) at 1 by apply vscale_0_repeat.
+  rewrite fwht_vscale.
+  pose proof (fwht_length k (repeat 0 (2 ^ k)) (repeat_length 0 (2 ^ k))) as Hl.
+  set (w := fwht k (repeat 0 (2 ^ k))) in *. clearbody w.
+  revert Hl. generalize (2 ^ k)%nat.
+  induction w as [|a w' IH]; intros [|m] Hl; simpl in *; try discriminate; [reflexivity |].
+  f_equal; [ring | apply IH; lia].
+Qed.
+
+Lemma rot_repeat0 : forall k,
+  rot k (repeat 0 (2 ^ k)) = repeat 0 (2 ^ k).
+Proof.
+  intro k. unfold rot. rewrite fwht_repeat0.
+  generalize (2 ^ k)%nat. induction n as [|n IH]; simpl; [reflexivity | f_equal; [ring | exact IH]].
+Qed.
+
+Fixpoint vlincomb (n : nat) (xs : list R) (cols : list (list R)) : list R :=
+  match xs, cols with
+  | x :: xs', c :: cols' => vadd (vscale x c) (vlincomb n xs' cols')
+  | _, _ => repeat 0 n
+  end.
+
+Lemma vlincomb_length : forall n xs cols,
+  Forall (fun c => length c = n) cols ->
+  length (vlincomb n xs cols) = n.
+Proof.
+  intros n xs. induction xs as [|x xs' IH]; intros [|c cols'] H; simpl; try apply repeat_length.
+  rewrite Forall_cons_iff in H. destruct H as [Hc Htl].
+  unfold vadd. rewrite vzip_length; [rewrite vscale_length; exact Hc | rewrite vscale_length, IH by exact Htl; exact Hc].
+Qed.
+
+(* Left-multiplying a matrix W by H (rotating each column) commutes with
+   matrix-vector multiplication: H (W x) = (H W) x. *)
+Theorem rot_lincomb : forall k xs cols,
+  Forall (fun c => length c = (2 ^ k)%nat) cols ->
+  rot k (vlincomb (2 ^ k) xs cols) = vlincomb (2 ^ k) xs (map (rot k) cols).
+Proof.
+  intros k xs. induction xs as [|x xs' IH]; intros [|c cols'] H; simpl; try apply rot_repeat0.
+  rewrite Forall_cons_iff in H. destruct H as [Hc Htl].
+  rewrite rot_vadd; [| rewrite vscale_length; exact Hc | apply vlincomb_length; exact Htl].
+  rewrite rot_vscale, IH by exact Htl.
+  reflexivity.
+Qed.

@@ -54,6 +54,7 @@ Local Definition ty_blk    := CT_Named "ptlf_m32_block_t".
 Local Definition ty_blk4   := CT_Named "ptlf_m32_block4_t".
 Local Definition ty_elem   := CT_Named "ptlf_m32_elem_t".
 Local Definition ty_acc    := CT_Named "ptlf_acc_t".
+Local Definition ty_bacc   := CT_Named "ptlf_bucket_acc_t".
 Local Definition ty_m7v    := CT_Named "ptlf_m7_vec_t".
 Local Definition ty_qt     := CT_Named "ptlf_quant_tensor_t".
 Local Definition ty_nt     := CT_Named "ptlf_native_tensor_t".
@@ -366,6 +367,7 @@ Definition ptlf_graph_structs_ast : list cdecl :=
         FF CT_Size "corr_len" ];
     CD_TypedefStruct "ptlf_quant_tensor_t"
       [ FF CT_Int "bpw";
+        FF CT_Int "left_rot";
         FF CT_U16 "s_T";
         FF CT_Size "n_rows";
         FF CT_Size "n_cols";
@@ -452,9 +454,15 @@ Definition ptlf_graph_structs_ast : list cdecl :=
       [ CDECL CT_Size "nb" (DIV (ADD (V "n") (ZI 31)) (ZI 32));
         DECL CT_Int "k_pow2" (ZI 0);
         CDECL CT_Size "nb_pow2" (CALL "ptlf_nb_pow2" [V "nb"; ADR (V "k_pow2")]);
-        DECL p_u16 "rot_all"
-          (TERN (LAND (V "hx_u8") (LAND (V "hx_scales") (GT (V "nb") (ZI 0))))
+        CDECL CT_Int "need_rot_all" (LAND (V "hx_u8") (LAND (V "hx_scales") (GT (V "nb") (ZI 0))));
+        DA CT_U16 "rot_stk" [8192%nat];
+        DECL p_u16 "rot_heap"
+          (TERN (LAND (V "need_rot_all") (GT (V "nb") (ZI 256)))
                 (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nb") (ZI 32)) (SZ CT_U16)]))
+                (V "NULL"));
+        DECL p_u16 "rot_all"
+          (TERN (V "need_rot_all")
+                (TERN (GT (V "nb") (ZI 256)) (V "rot_heap") (V "rot_stk"))
                 (V "NULL"));
         FOR_INC CT_Size "b" (ZI 0) (V "nb")
           [ DECL CT_Size "off" (MUL (V "b") (ZI 32));
@@ -480,7 +488,7 @@ Definition ptlf_graph_structs_ast : list cdecl :=
                         (CAST CT_U8 (BXOR (CAST CT_U8 (CALL "ptlf_m32_elem_to_i8" [ZI 7; V "q"])) (ZU 128))) ] ] ];
         IF1 (V "rot_all")
           [ EX (CALL "ptlf_m7_pack_hmodes" [V "hx_u8"; V "hx_scales"; V "rot_all"; V "nb"; V "nb_pow2"; V "k_pow2"]);
-            EX (CALL "free" [V "rot_all"]) ]
+            EX (CALL "free" [V "rot_heap"]) ]
       ];
     FN CT_Void "ptlf_m7_pack_vec_core"
       [(P ty_blk, "blocks"); (p_u16, "corr_rot"); (p_u16, "sum_rot"); (cp_u16, "v"); (CT_Size, "n"); (CT_Int, "do_rot")]
@@ -957,6 +965,61 @@ Definition ptlf_graph_m7_ops_ast : list cdecl :=
                   [ DECL CT_I32 "cq" (SUB (CAST CT_I32 (SHR (V "rs") (ZI 8))) (DIV (V "PTLF_BIAS16") (V "PTLF_RUNGS16")));
                     DECL CT_I32 "cs" (SHR (MUL (V "dot") (IDX (V "mant") (BAND (V "rs") (ZI 255)))) (ZI 13));
                     EX (CALL "ptlf_acc_merge" [V "acc"; V "cs"; V "cq"]) ] ] ]
+      ];
+    CD_Comment "Exact Z[T] rung-bucketed accumulator (ptlf_amx_epilogue.v: bucket_distributive_exact)";
+    CD_TypedefStruct "ptlf_bucket_acc_t"
+      [ CF_Field CT_I32 "b" (Some 128%nat);
+        FF CT_I32 "q_min";
+        FF CT_I32 "q_max" ];
+    FN CT_Void "ptlf_bucket_init" [(P ty_bacc, "ba")]
+      [ EX (CALL "memset" [ARR (V "ba") "b"; ZI 0; SZE (ARR (V "ba") "b")]);
+        SET (ARR (V "ba") "q_min") (ZI 128);
+        SET (ARR (V "ba") "q_max") (ZI (-1))
+      ];
+    FN CT_Void "ptlf_bucket_add"
+      [(P ty_bacc, "ba"); (CT_I32, "dot"); (CT_U16, "ws"); (CT_U16, "xs"); (cp_i32, "mant")]
+      [ IF1 (LOR (EQ (V "dot") (ZI 0)) (LOR (EQ (V "ws") (ZI 0)) (EQ (V "xs") (ZI 0)))) [RETV];
+        DECL CT_I32 "rs_raw" (SUB (ADD (CAST CT_I32 (V "ws")) (CAST CT_I32 (V "xs"))) (V "PTLF_BIAS16"));
+        DECL CT_I32 "rs" (TERN (LT (V "rs_raw") (ZI 1)) (ZI 1) (TERN (GT (V "rs_raw") (V "PTLF_CODE_MAX16")) (V "PTLF_CODE_MAX16") (V "rs_raw")));
+        DECL CT_I32 "qi" (SHR (V "rs") (ZI 8));
+        SET_ADD (IDX (ARR (V "ba") "b") (V "qi")) (SHR (MUL (V "dot") (IDX (V "mant") (BAND (V "rs") (ZI 255)))) (ZI 13));
+        IF1 (GT (V "qi") (ARR (V "ba") "q_max")) [SET (ARR (V "ba") "q_max") (V "qi")];
+        IF1 (LT (V "qi") (ARR (V "ba") "q_min")) [SET (ARR (V "ba") "q_min") (V "qi")]
+      ];
+    FN CT_U16 "ptlf_bucket_finish" [(CP ty_bacc, "ba")]
+      [ IF1 (LT (ARR (V "ba") "q_max") (ZI 0)) [RET (ZI 0)];
+        DECL ty_acc "acc" (IL [ZI 0; ZI 0]);
+        DECL CT_I32 "q_stop" (SUB (ARR (V "ba") "q_max") (ZI 13));
+        IF1 (LT (V "q_stop") (ARR (V "ba") "q_min")) [SET (V "q_stop") (ARR (V "ba") "q_min")];
+        FOR_ (DECL CT_I32 "qi" (ARR (V "ba") "q_max")) (GE (V "qi") (ARR (V "ba") "q_min")) (EX (DEC (V "qi")))
+          [ IF1 (LAND (LT (V "qi") (V "q_stop")) (NE (FLD (V "acc") "sum") (ZI 0))) [CS_Break];
+            DECL CT_I32 "v" (IDX (ARR (V "ba") "b") (V "qi"));
+            IF1 (NE (V "v") (ZI 0))
+              [ DECL CT_I32 "qv" (SUB (V "qi") (DIV (V "PTLF_BIAS16") (V "PTLF_RUNGS16")));
+                CS_While (LOR (GE (V "v") (ZI 16777216)) (LE (V "v") (ZI (-16777216))))
+                  [ SET (V "v") (MUL (SHR (V "v") (ZI 11)) (ZI 1113));
+                    EX (INC (V "qv")) ];
+                CS_While (LOR (GE (V "v") (ZI 1048576)) (LE (V "v") (ZI (-1048576))))
+                  [ SET (V "v") (SHR (MUL (SHR (V "v") (ZI 4)) (ZI 1113)) (ZI 7));
+                    EX (INC (V "qv")) ];
+                EX (CALL "ptlf_acc_merge" [ADR (V "acc"); V "v"; V "qv"]) ] ];
+        RET (CALL "ptlf_acc_finish" [V "acc"])
+      ];
+    FN CT_Void "ptlf_bucket_add_corr_row"
+      [(P ty_bacc, "ba"); (CP ty_qt, "W"); (CT_Size, "rr"); (cp_u8, "hxu8"); (cp_u16, "hxsc"); (cp_i32, "mant")]
+      [ IF1 (NOT (ARR (V "W") "corr_i8")) [RETV];
+        CDECL CT_Int "ck" (TERN (GT (ARR (V "W") "corr_k") (ZI 0)) (ARR (V "W") "corr_k") (ZI 1));
+        FOR_INC CT_Int "cj" (ZI 0) (V "ck")
+          [ CDECL CT_Size "slot" (ADD (MUL (V "rr") (CAST CT_Size (V "ck"))) (CAST CT_Size (V "cj")));
+            CDECL CT_U16 "cs_w" (IDX (ARR (V "W") "corr_scales") (V "slot"));
+            IF1 (EQ (V "cs_w") (ZI 0)) [CS_Continue];
+            CDECL CT_Size "cm" (CAST CT_Size (IDX (ARR (V "W") "corr_modes") (V "slot")));
+            DECL CT_I32 "dot"
+              (CALL "ptlf_dot32_u8_i8_vec"
+                    [ ADD (V "hxu8") (MUL (V "cm") (ZI 32));
+                      ADD (ARR (V "W") "corr_i8") (MUL (V "slot") (ZI 32));
+                      IDX (ARR (V "W") "corr_qsums") (V "slot") ]);
+            EX (CALL "ptlf_bucket_add" [V "ba"; V "dot"; V "cs_w"; IDX (V "hxsc") (V "cm"); V "mant"]) ]
       ]
   ].
 
@@ -985,12 +1048,7 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
         CDECL CT_Size "nb_pow2" (TERN (ARR (V "W") "nb_pow2") (ARR (V "W") "nb_pow2") (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]));
         CDECL CT_Int "is_u4" (LAND (EQ (ARR (V "W") "qs_i8") (V "NULL")) (NE (ARR (V "W") "blocks4") (V "NULL")));
         CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [ARR (V "W") "n_cols"]);
-        CDECL CT_U16 "p128" (CALL "p16_of_pos_int" [ZI 128]);
-        CDECL CT_U16 "p127" (CALL "p16_of_pos_int" [ZI 127]);
-        CDECL CT_U16 "had5_scale"
-          (CALL "p16_mul"
-                [ CALL "had_trib_corr_c" [ZI 5];
-                  CALL "p16_div" [CALL "p16_mul" [V "p128"; V "p128"]; CALL "p16_mul" [V "p127"; V "p127"]] ]);
+        CDECL CT_U16 "had5_scale" (ZI 16470);
         CS_IfDef "defined(PTLF_HAVE_CUDA)"
           [ IF1 (LAND (NOT (V "is_u4"))
                      (LAND (NE (ARR (V "W") "qs_i8") (V "NULL"))
@@ -1162,21 +1220,21 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
             DA (CP ty_blk4) "wb4" [4%nat];
             DA cp_u16 "wsc" [4%nat];
             DA cp_i16 "wqs" [4%nat];
-            DA CT_U16 "s_row_total" [4%nat];
+            DA CT_U16 "s_row_eff" [4%nat];
             FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
               [ DECL CT_Size "rr" (CAST CT_Size (ADD (V "r") (V "ri")));
                 SET (IDX (V "wi8") (V "ri")) (TERN (V "is_u4") (V "NULL") (ADD (ARR (V "W") "qs_i8") (MUL (MUL (V "rr") (V "nb")) (ZI 32))));
                 SET (IDX (V "wb4") (V "ri")) (TERN (V "is_u4") (ADD (ARR (V "W") "blocks4") (MUL (V "rr") (V "nb"))) (V "NULL"));
                 SET (IDX (V "wsc") (V "ri")) (ADD (ARR (V "W") "scales") (MUL (V "rr") (V "nb")));
                 SET (IDX (V "wqs") (V "ri")) (ADD (ARR (V "W") "qsums")  (MUL (V "rr") (V "nb")));
-                SET (IDX (V "s_row_total") (V "ri")) (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "rr")]) ];
+                SET (IDX (V "s_row_eff") (V "ri")) (CALL "p16_mul" [CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "rr")]; V "had5_scale"]) ];
             DECL CT_I64 "t" (ZI 0);
             FOR_ CS_Skip (LE (ADD (V "t") (ZI 4)) (V "n_tokens")) (SET_ADD (V "t") (ZI 4))
               [ DA cp_u8  "xu8"  [4%nat];
                 DA cp_u16 "xsc"  [4%nat];
                 DA cp_u8  "hxu8" [4%nat];
                 DA cp_u16 "hxsc" [4%nat];
-                DA ty_acc "acc"  [4%nat; 4%nat];
+                DA ty_bacc "ba"  [4%nat; 4%nat];
                 FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
                   [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (ADD (V "t") (V "ti"))) (V "stride")));
                     SET (IDX (V "xu8")  (V "ti")) (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
@@ -1184,8 +1242,7 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
                     SET (IDX (V "hxu8") (V "ti")) (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
                     SET (IDX (V "hxsc") (V "ti")) (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
                     FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
-                      [ SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "sum") (ZI 0);
-                        SET (FLD (IDX (IDX (V "acc") (V "ri")) (V "ti")) "q")   (ZI 0) ] ];
+                      [ EX (CALL "ptlf_bucket_init" [ADR (IDX (IDX (V "ba") (V "ri")) (V "ti"))]) ] ];
                 FOR_INC CT_Size "b" (ZI 0) (V "nb")
                   [ DA CT_I8 "wtmp" [4%nat; 32%nat];
                     DA cp_i8 "wp" [4%nat];
@@ -1209,19 +1266,18 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
                       [ CDECL CT_U16 "ws" (IDX (IDX (V "wsc") (V "ri")) (V "b"));
                         CDECL CT_I16 "wq" (IDX (IDX (V "wqs") (V "ri")) (V "b"));
                         FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
-                          (stmt_dot_merge
-                             (CALL "ptlf_dot32_u8_i8_vec" [IDX (V "xp") (V "ti"); IDX (V "wp") (V "ri"); V "wq"])
-                             (V "ws") (IDX (V "xs") (V "ti")) (ADR (IDX (IDX (V "acc") (V "ri")) (V "ti")))) ] ];
+                          [ DECL CT_I32 "dot" (CALL "ptlf_dot32_u8_i8_vec" [IDX (V "xp") (V "ti"); IDX (V "wp") (V "ri"); V "wq"]);
+                            EX (CALL "ptlf_bucket_add" [ADR (IDX (IDX (V "ba") (V "ri")) (V "ti")); V "dot"; V "ws"; IDX (V "xs") (V "ti"); V "mant"]) ] ] ];
                 IF1 (ARR (V "W") "corr_i8")
                   [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
                       [ CDECL CT_Size "rr" (CAST CT_Size (ADD (V "r") (V "ri")));
                         FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
-                          [ EX (CALL "ptlf_acc_add_corr_row"
-                                  [ADR (IDX (IDX (V "acc") (V "ri")) (V "ti")); V "W"; V "rr";
+                          [ EX (CALL "ptlf_bucket_add_corr_row"
+                                  [ADR (IDX (IDX (V "ba") (V "ri")) (V "ti")); V "W"; V "rr";
                                    IDX (V "hxu8") (V "ti"); IDX (V "hxsc") (V "ti"); V "mant"]) ] ] ];
                 FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
                   [ FOR_INC CT_Int "ti" (ZI 0) (ZI 4)
-                      [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "s_row_total") (V "ri"); CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [IDX (IDX (V "acc") (V "ri")) (V "ti")]]]);
+                      [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "s_row_eff") (V "ri"); CALL "ptlf_bucket_finish" [ADR (IDX (IDX (V "ba") (V "ri")) (V "ti"))]]);
                         SET (IDX (CAST p_u16 (ARR (V "dst") "data"))
                                  (ADD (MUL (CAST CT_Size (ADD (V "t") (V "ti"))) (V "n_rows")) (CAST CT_Size (ADD (V "r") (V "ri")))))
                             (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (ADD (V "t") (V "ti")); V "val"]) (V "val")) ] ] ];
@@ -1231,25 +1287,34 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
                 CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
                 CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
                 CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
-                DAI ty_acc "acc" [4%nat] [IL [ZI 0; ZI 0]; IL [ZI 0; ZI 0]; IL [ZI 0; ZI 0]; IL [ZI 0; ZI 0]];
+                DA ty_bacc "ba" [4%nat];
+                FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                  [ EX (CALL "ptlf_bucket_init" [ADR (IDX (V "ba") (V "ri"))]) ];
                 FOR_INC CT_Size "b" (ZI 0) (V "nb")
-                  [ CDECL cp_u8 "xp" (ADD (V "xu8") (MUL (V "b") (ZI 32)));
-                    CDECL CT_U16 "xs" (IDX (V "xsc") (V "b"));
+                  [ CDECL CT_U16 "xs" (IDX (V "xsc") (V "b"));
+                    IF1 (EQ (V "xs") (ZI 0)) [CS_Continue];
+                    CDECL cp_u8 "xp" (ADD (V "xu8") (MUL (V "b") (ZI 32)));
+                    DA CT_I8 "wtmp" [4%nat; 32%nat];
+                    DA cp_i8 "wp" [4%nat];
+                    IF2 (V "is_u4")
+                      [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                          [ EX (CALL "ptlf_unpack_u4_block_i8" [IDX (V "wtmp") (V "ri"); ARR (V "W") "bpw"; FLD (IDX (IDX (V "wb4") (V "ri")) (V "b")) "qs"]);
+                            SET (IDX (V "wp") (V "ri")) (IDX (V "wtmp") (V "ri")) ] ]
+                      [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
+                          [ SET (IDX (V "wp") (V "ri")) (ADD (IDX (V "wi8") (V "ri")) (MUL (V "b") (ZI 32))) ] ];
+                    DA CT_I32 "dot4" [4%nat];
+                    EX (CALL "ptlf_dot32_u8_i8_x4"
+                          [ V "dot4"; V "xp";
+                            IDX (V "wp") (ZI 0); IDX (V "wp") (ZI 1); IDX (V "wp") (ZI 2); IDX (V "wp") (ZI 3);
+                            IDX (IDX (V "wqs") (ZI 0)) (V "b"); IDX (IDX (V "wqs") (ZI 1)) (V "b");
+                            IDX (IDX (V "wqs") (ZI 2)) (V "b"); IDX (IDX (V "wqs") (ZI 3)) (V "b") ]);
                     FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
-                      ([ DA CT_I8 "wtmp" [32%nat];
-                         DECL cp_i8 "wp" (V "NULL");
-                         IF2 (V "is_u4")
-                           [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp"; ARR (V "W") "bpw"; FLD (IDX (IDX (V "wb4") (V "ri")) (V "b")) "qs"]);
-                             SET (V "wp") (V "wtmp") ]
-                           [ SET (V "wp") (ADD (IDX (V "wi8") (V "ri")) (MUL (V "b") (ZI 32))) ] ]
-                       ++ stmt_dot_merge
-                            (CALL "ptlf_dot32_u8_i8_vec" [V "xp"; V "wp"; IDX (IDX (V "wqs") (V "ri")) (V "b")])
-                            (IDX (IDX (V "wsc") (V "ri")) (V "b")) (V "xs") (ADR (IDX (V "acc") (V "ri")))) ];
+                      [ EX (CALL "ptlf_bucket_add" [ADR (IDX (V "ba") (V "ri")); IDX (V "dot4") (V "ri"); IDX (IDX (V "wsc") (V "ri")) (V "b"); V "xs"; V "mant"]) ] ];
                 IF1 (ARR (V "W") "corr_i8")
                   [ FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
-                      [ EX (CALL "ptlf_acc_add_corr_row" [ADR (IDX (V "acc") (V "ri")); V "W"; CAST CT_Size (ADD (V "r") (V "ri")); V "hxu8"; V "hxsc"; V "mant"]) ] ];
+                      [ EX (CALL "ptlf_bucket_add_corr_row" [ADR (IDX (V "ba") (V "ri")); V "W"; CAST CT_Size (ADD (V "r") (V "ri")); V "hxu8"; V "hxsc"; V "mant"]) ] ];
                 FOR_INC CT_Int "ri" (ZI 0) (ZI 4)
-                  [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "s_row_total") (V "ri"); CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [IDX (V "acc") (V "ri")]]]);
+                  [ DECL CT_U16 "val" (CALL "p16_mul" [IDX (V "s_row_eff") (V "ri"); CALL "ptlf_bucket_finish" [ADR (IDX (V "ba") (V "ri"))]]);
                     SET (IDX (CAST p_u16 (ARR (V "dst") "data"))
                              (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (CAST CT_Size (ADD (V "r") (V "ri")))))
                         (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "val"]) (V "val")) ] ] ];
@@ -1258,26 +1323,26 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
             CDECL (CP ty_blk4) "wb4" (TERN (V "is_u4") (ADD (ARR (V "W") "blocks4") (MUL (CAST CT_Size (V "r")) (V "nb"))) (V "NULL"));
             CDECL cp_u16 "wsc" (ADD (ARR (V "W") "scales") (MUL (CAST CT_Size (V "r")) (V "nb")));
             CDECL cp_i16 "wqs" (ADD (ARR (V "W") "qsums")  (MUL (CAST CT_Size (V "r")) (V "nb")));
-            CDECL CT_U16 "s_row_total" (CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "r")]);
+            CDECL CT_U16 "s_row_eff" (CALL "p16_mul" [CALL "p16_mul" [ARR (V "W") "s_T"; IDX (ARR (V "W") "row_scales") (V "r")]; V "had5_scale"]);
             FOR_INC CT_I64 "t" (ZI 0) (V "n_tokens")
               [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
                 CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
                 CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
                 CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
                 CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
-                DECL ty_acc "acc" (IL [ZI 0; ZI 0]);
+                CS_Decl false false ty_bacc "ba" None;
+                EX (CALL "ptlf_bucket_init" [ADR (V "ba")]);
                 FOR_INC CT_Size "b" (ZI 0) (V "nb")
-                  ([ DA CT_I8 "wtmp" [32%nat];
-                     DECL cp_i8 "wp" (V "NULL");
-                     IF2 (V "is_u4")
-                       [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp"; ARR (V "W") "bpw"; FLD (IDX (V "wb4") (V "b")) "qs"]);
-                         SET (V "wp") (V "wtmp") ]
-                       [ SET (V "wp") (ADD (V "wi8") (MUL (V "b") (ZI 32))) ] ]
-                   ++ stmt_dot_merge
-                        (CALL "ptlf_dot32_u8_i8_vec" [ADD (V "xu8") (MUL (V "b") (ZI 32)); V "wp"; IDX (V "wqs") (V "b")])
-                        (IDX (V "wsc") (V "b")) (IDX (V "xsc") (V "b")) (ADR (V "acc")));
-                EX (CALL "ptlf_acc_add_corr_row" [ADR (V "acc"); V "W"; CAST CT_Size (V "r"); V "hxu8"; V "hxsc"; V "mant"]);
-                DECL CT_U16 "val" (CALL "p16_mul" [V "s_row_total"; CALL "p16_mul" [V "had5_scale"; CALL "ptlf_acc_finish" [V "acc"]]]);
+                  [ DA CT_I8 "wtmp" [32%nat];
+                    DECL cp_i8 "wp" (V "NULL");
+                    IF2 (V "is_u4")
+                      [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp"; ARR (V "W") "bpw"; FLD (IDX (V "wb4") (V "b")) "qs"]);
+                        SET (V "wp") (V "wtmp") ]
+                      [ SET (V "wp") (ADD (V "wi8") (MUL (V "b") (ZI 32))) ];
+                    DECL CT_I32 "dot" (CALL "ptlf_dot32_u8_i8_vec" [ADD (V "xu8") (MUL (V "b") (ZI 32)); V "wp"; IDX (V "wqs") (V "b")]);
+                    EX (CALL "ptlf_bucket_add" [ADR (V "ba"); V "dot"; IDX (V "wsc") (V "b"); IDX (V "xsc") (V "b"); V "mant"]) ];
+                EX (CALL "ptlf_bucket_add_corr_row" [ADR (V "ba"); V "W"; CAST CT_Size (V "r"); V "hxu8"; V "hxsc"; V "mant"]);
+                DECL CT_U16 "val" (CALL "p16_mul" [V "s_row_eff"; CALL "ptlf_bucket_finish" [ADR (V "ba")]]);
                 SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (CAST CT_Size (V "r"))))
                     (TERN (V "s_rms") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "val"]) (V "val")) ] ]
       ];
@@ -1298,7 +1363,7 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
     CD_Comment "Graph Op 4b: Rotated-domain residual add (x_m7 + delta_p16 -> x_next_m7)";
     FN CT_Void "ptlf_graph_res_add_m7_op"
       [(p_ten, "dst"); (cp_ten, "x_m7"); (cp_ten, "delta_p16"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
-      [ VUSE "userdata";
+      [ CDECL CT_Int "do_rot" (CAST CT_Int (CAST ty_intptr (V "userdata")));
         CDECL CT_I64 "n_cols" (IDX (ARR (V "delta_p16") "ne") (ZI 0));
         CDECL CT_I64 "n_tokens" (IDX (ARR (V "delta_p16") "ne") (ZI 1));
         CDECL CT_Size "nb" (DIV (CAST CT_Size (ADD (V "n_cols") (ZI 31))) (ZI 32));
@@ -1307,8 +1372,11 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
         CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [CAST CT_Size (V "n_cols")]);
         CDECL CT_I64 "t0" (DIV (MUL (V "n_tokens") (V "ith")) (V "nth"));
         CDECL CT_I64 "t1" (DIV (MUL (V "n_tokens") (ADD (V "ith") (ZI 1))) (V "nth"));
+        DA CT_U16 "rot_stk" [8192%nat];
+        DECL p_u16 "rot_heap"
+          (TERN (GT (V "nb") (ZI 256)) (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nb") (ZI 32)) (SZ CT_U16)])) (V "NULL"));
         DECL p_u16 "rot_all"
-          (TERN (GT (V "nb") (ZI 0)) (CAST p_u16 (CALL "malloc" [MUL (MUL (V "nb") (ZI 32)) (SZ CT_U16)])) (V "NULL"));
+          (TERN (GT (V "nb") (ZI 256)) (V "rot_heap") (TERN (GT (V "nb") (ZI 0)) (V "rot_stk") (V "NULL")));
         FOR_INC CT_I64 "t" (V "t0") (V "t1")
           [ CDECL cp_u16 "delta_t" (ADD (CAST cp_u16 (ARR (V "delta_p16") "data")) (MUL (CAST CT_Size (V "t")) (V "n_cols")));
             CDECL (CP ty_blk) "x_blks" (CAST (CP ty_blk) (ADD (CAST cp_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride"))));
@@ -1323,7 +1391,11 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
                         (SUB (CAST CT_Size (V "n_cols")) (V "off")) (ZI 32));
                 DA CT_U16 "rd" [32%nat];
                 DA CT_U16 "rs" [32%nat];
-                EX (CALL "p16_pad_rot32" [V "rd"; ADD (V "delta_t") (V "off"); V "len"]);
+                IF2 (V "do_rot")
+                  [ EX (CALL "p16_pad_rot32" [V "rd"; ADD (V "delta_t") (V "off"); V "len"]) ]
+                  [ EX (CALL "memcpy" [V "rd"; ADD (V "delta_t") (V "off"); MUL (V "len") (SZ CT_U16)]);
+                    IF1 (LT (V "len") (ZI 32))
+                      [ EX (CALL "memset" [ADD (V "rd") (V "len"); ZI 0; MUL (SUB (ZI 32) (V "len")) (SZ CT_U16)]) ] ];
                 FOR_INC CT_Size "i" (ZI 0) (ZI 32)
                   [ DECL CT_U16 "rx" (CALL "m32_dequant_elem" [ZI 7; FLD (IDX (V "x_blks") (V "b")) "scale"; CALL "m32_unpack_u8" [IDX (FLD (IDX (V "x_blks") (V "b")) "qs") (V "i")]]);
                     SET (IDX (V "rs") (V "i")) (CALL "p16_add" [V "rx"; IDX (V "rd") (V "i")]) ];
@@ -1343,10 +1415,12 @@ Definition ptlf_graph_gemm_ast : list cdecl :=
                       [ CALL "ptlf_m7_tok_hxu8" [V "o_base"; V "nb"];
                         CALL "ptlf_m7_tok_hxscales" [V "o_base"; V "nb"; V "nb_pow2"];
                         V "rot_all"; V "nb"; V "nb_pow2"; V "k_pow2" ]) ] ];
-        EX (CALL "free" [V "rot_all"])
+        EX (CALL "free" [V "rot_heap"])
       ];
     FN p_ten "ptlf_graph_res_add_m7" [(p_ctx, "ctx"); (p_ten, "x_m7"); (p_ten, "delta_p16")]
-      [ RET (CALL "ggml_map_custom2" [V "ctx"; V "x_m7"; V "delta_p16"; V "ptlf_graph_res_add_m7_op"; V "GGML_N_TASKS_MAX"; V "NULL"]) ];
+      [ RET (CALL "ggml_map_custom2" [V "ctx"; V "x_m7"; V "delta_p16"; V "ptlf_graph_res_add_m7_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (ZI 1))]) ];
+    FN p_ten "ptlf_graph_res_add_m7_rot" [(p_ctx, "ctx"); (p_ten, "x_m7"); (p_ten, "delta_rot")]
+      [ RET (CALL "ggml_map_custom2" [V "ctx"; V "x_m7"; V "delta_rot"; V "ptlf_graph_res_add_m7_op"; V "GGML_N_TASKS_MAX"; CAST p_void (CAST ty_intptr (ZI 0))]) ];
     CD_Comment "Graph Op 5: Broadcast 1D bias add over 2D PTLF16 tensor";
     FN CT_Void "ptlf_graph_bias_add_op"
       [(p_ten, "dst"); (cp_ten, "x"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
@@ -1774,12 +1848,7 @@ Definition ptlf_graph_moe_ast : list cdecl :=
         CDECL CT_Size "nb" (ARR (V "W") "n_blocks_per_row");
         CDECL CT_Size "nb_pow2" (TERN (ARR (V "W") "nb_pow2") (ARR (V "W") "nb_pow2") (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]));
         CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [ARR (V "W") "n_cols"]);
-        CDECL CT_U16 "p128" (CALL "p16_of_pos_int" [ZI 128]);
-        CDECL CT_U16 "p127" (CALL "p16_of_pos_int" [ZI 127]);
-        CDECL CT_U16 "had5_scale"
-          (CALL "p16_mul"
-                [ CALL "had_trib_corr_c" [ZI 5];
-                  CALL "p16_div" [CALL "p16_mul" [V "p128"; V "p128"]; CALL "p16_mul" [V "p127"; V "p127"]] ]);
+        CDECL CT_U16 "had5_scale" (ZI 16470);
         CDECL CT_Int "is_u4" (LAND (EQ (ARR (V "W") "qs_i8") (V "NULL")) (NE (ARR (V "W") "blocks4") (V "NULL")));
         CDECL cp_i32 "mant" (CALL "p16_mant_table" []);
         CDECL CT_Size "nk" (CAST CT_Size (IDX (ARR (V "ids") "ne") (ZI 0)));
@@ -2741,7 +2810,81 @@ Local Definition set_rmsnorm (args_e n_cols_e eps_e : cexpr) (gamma_o : option c
      end.
 
 Definition ptlf_graph_builders_ast : list cdecl :=
-  [ CD_Comment "Gather arbitrary output rows selected by out_ids (works on both m7 I8 and PTLF16 2D tensors)";
+  [ CD_Comment "Fused single-pass Gate + Up + SwiGLU/GeGLU over shared x_m7 (ptlf_graph_ffn.v: ffn_glu_fused_eq)";
+    FN CT_Void "ptlf_graph_ffn_glu_fused_op"
+      [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "x_m7"); (cp_ten, "s_rms_t"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
+      [ VUSE "shape";
+        CDECL (CP ty_layer) "ly" (CAST (CP ty_layer) (V "userdata"));
+        CDECL (CP ty_qt) "Wg" (ADR (ARR (V "ly") "w_gate"));
+        CDECL (CP ty_qt) "Wu" (ADR (ARR (V "ly") "w_up"));
+        CDECL CT_Int "use_geglu" (ARR (V "ly") "use_geglu");
+        CDECL CT_I64 "n_rows" (CAST CT_I64 (ARR (V "Wg") "n_rows"));
+        CDECL CT_I64 "n_tokens" (IDX (ARR (V "x_m7") "ne") (ZI 1));
+        CDECL CT_Size "nb" (ARR (V "Wg") "n_blocks_per_row");
+        CDECL CT_Size "nb_pow2" (TERN (ARR (V "Wg") "nb_pow2") (ARR (V "Wg") "nb_pow2") (CALL "ptlf_nb_pow2" [V "nb"; V "NULL"]));
+        CDECL CT_Int "is_u4_g" (LAND (EQ (ARR (V "Wg") "qs_i8") (V "NULL")) (NE (ARR (V "Wg") "blocks4") (V "NULL")));
+        CDECL CT_Int "is_u4_u" (LAND (EQ (ARR (V "Wu") "qs_i8") (V "NULL")) (NE (ARR (V "Wu") "blocks4") (V "NULL")));
+        CDECL CT_Size "stride" (CALL "ptlf_m7_packed_stride" [ARR (V "Wg") "n_cols"]);
+        CDECL cp_u16 "s_rms" (CAST cp_u16 (ARR (V "s_rms_t") "data"));
+        CDECL cp_i32 "mant" (CALL "p16_mant_table" []);
+        CDECL CT_U16 "had5_scale" (ZI 16470);
+        CDECL CT_I64 "r0" (DIV (MUL (V "n_rows") (V "ith")) (V "nth"));
+        CDECL CT_I64 "r1" (DIV (MUL (V "n_rows") (ADD (V "ith") (ZI 1))) (V "nth"));
+        FOR_INC CT_I64 "r" (V "r0") (V "r1")
+          [ CDECL cp_i8 "wgi8" (TERN (V "is_u4_g") (V "NULL") (ADD (ARR (V "Wg") "qs_i8") (MUL (MUL (CAST CT_Size (V "r")) (V "nb")) (ZI 32))));
+            CDECL cp_i8 "wui8" (TERN (V "is_u4_u") (V "NULL") (ADD (ARR (V "Wu") "qs_i8") (MUL (MUL (CAST CT_Size (V "r")) (V "nb")) (ZI 32))));
+            CDECL (CP ty_blk4) "wgb4" (TERN (V "is_u4_g") (ADD (ARR (V "Wg") "blocks4") (MUL (CAST CT_Size (V "r")) (V "nb"))) (V "NULL"));
+            CDECL (CP ty_blk4) "wub4" (TERN (V "is_u4_u") (ADD (ARR (V "Wu") "blocks4") (MUL (CAST CT_Size (V "r")) (V "nb"))) (V "NULL"));
+            CDECL cp_u16 "wgsc" (ADD (ARR (V "Wg") "scales") (MUL (CAST CT_Size (V "r")) (V "nb")));
+            CDECL cp_u16 "wusc" (ADD (ARR (V "Wu") "scales") (MUL (CAST CT_Size (V "r")) (V "nb")));
+            CDECL cp_i16 "wgqs" (ADD (ARR (V "Wg") "qsums")  (MUL (CAST CT_Size (V "r")) (V "nb")));
+            CDECL cp_i16 "wuqs" (ADD (ARR (V "Wu") "qsums")  (MUL (CAST CT_Size (V "r")) (V "nb")));
+            CDECL CT_U16 "sg_eff" (CALL "p16_mul" [CALL "p16_mul" [ARR (V "Wg") "s_T"; IDX (ARR (V "Wg") "row_scales") (V "r")]; V "had5_scale"]);
+            CDECL CT_U16 "su_eff" (CALL "p16_mul" [CALL "p16_mul" [ARR (V "Wu") "s_T"; IDX (ARR (V "Wu") "row_scales") (V "r")]; V "had5_scale"]);
+            FOR_INC CT_I64 "t" (ZI 0) (V "n_tokens")
+              [ DECL p_u8 "base" (ADD (CAST p_u8 (ARR (V "x_m7") "data")) (MUL (CAST CT_Size (V "t")) (V "stride")));
+                CDECL cp_u8  "xu8"  (CALL "ptlf_m7_tok_u8" [V "base"; V "nb"]);
+                CDECL cp_u16 "xsc"  (CALL "ptlf_m7_tok_scales" [V "base"; V "nb"]);
+                CDECL cp_u8  "hxu8" (CALL "ptlf_m7_tok_hxu8" [V "base"; V "nb"]);
+                CDECL cp_u16 "hxsc" (CALL "ptlf_m7_tok_hxscales" [V "base"; V "nb"; V "nb_pow2"]);
+                CS_Decl false false ty_bacc "bag" None;
+                CS_Decl false false ty_bacc "bau" None;
+                EX (CALL "ptlf_bucket_init" [ADR (V "bag")]);
+                EX (CALL "ptlf_bucket_init" [ADR (V "bau")]);
+                FOR_INC CT_Size "b" (ZI 0) (V "nb")
+                  [ CDECL CT_U16 "xs" (IDX (V "xsc") (V "b"));
+                    IF1 (EQ (V "xs") (ZI 0)) [CS_Continue];
+                    CDECL cp_u8 "xp" (ADD (V "xu8") (MUL (V "b") (ZI 32)));
+                    DA CT_I8 "wtmp_g" [32%nat];
+                    DA CT_I8 "wtmp_u" [32%nat];
+                    DECL cp_i8 "wpg" (V "NULL");
+                    DECL cp_i8 "wpu" (V "NULL");
+                    IF2 (V "is_u4_g")
+                      [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp_g"; ARR (V "Wg") "bpw"; FLD (IDX (V "wgb4") (V "b")) "qs"]);
+                        SET (V "wpg") (V "wtmp_g") ]
+                      [ SET (V "wpg") (ADD (V "wgi8") (MUL (V "b") (ZI 32))) ];
+                    IF2 (V "is_u4_u")
+                      [ EX (CALL "ptlf_unpack_u4_block_i8" [V "wtmp_u"; ARR (V "Wu") "bpw"; FLD (IDX (V "wub4") (V "b")) "qs"]);
+                        SET (V "wpu") (V "wtmp_u") ]
+                      [ SET (V "wpu") (ADD (V "wui8") (MUL (V "b") (ZI 32))) ];
+                    DA CT_I32 "dot2" [2%nat];
+                    EX (CALL "ptlf_dot32_u8_i8_x2" [V "dot2"; V "xp"; V "wpg"; V "wpu"; IDX (V "wgqs") (V "b"); IDX (V "wuqs") (V "b")]);
+                    EX (CALL "ptlf_bucket_add" [ADR (V "bag"); IDX (V "dot2") (ZI 0); IDX (V "wgsc") (V "b"); V "xs"; V "mant"]);
+                    EX (CALL "ptlf_bucket_add" [ADR (V "bau"); IDX (V "dot2") (ZI 1); IDX (V "wusc") (V "b"); V "xs"; V "mant"]) ];
+                EX (CALL "ptlf_bucket_add_corr_row" [ADR (V "bag"); V "Wg"; CAST CT_Size (V "r"); V "hxu8"; V "hxsc"; V "mant"]);
+                EX (CALL "ptlf_bucket_add_corr_row" [ADR (V "bau"); V "Wu"; CAST CT_Size (V "r"); V "hxu8"; V "hxsc"; V "mant"]);
+                DECL CT_U16 "g_val" (CALL "p16_mul" [V "sg_eff"; CALL "ptlf_bucket_finish" [ADR (V "bag")]]);
+                DECL CT_U16 "u_val" (CALL "p16_mul" [V "su_eff"; CALL "ptlf_bucket_finish" [ADR (V "bau")]]);
+                IF1 (V "s_rms")
+                  [ SET (V "g_val") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "g_val"]);
+                    SET (V "u_val") (CALL "p16_mul" [IDX (V "s_rms") (V "t"); V "u_val"]) ];
+                SET (IDX (CAST p_u16 (ARR (V "dst") "data")) (ADD (MUL (CAST CT_Size (V "t")) (V "n_rows")) (CAST CT_Size (V "r"))))
+                    (TERN (V "use_geglu") (CALL "p16_geglu" [V "g_val"; V "u_val"]) (CALL "p16_swiglu" [V "g_val"; V "u_val"])) ] ]
+      ];
+    FN p_ten "ptlf_graph_ffn_glu_fused" [(p_ctx, "ctx"); (P ty_layer, "ly"); (p_ten, "x_m7"); (p_ten, "s_rms")]
+      [ DECL p_ten "shape" (CALL "ggml_new_tensor_2d" [V "ctx"; V "GGML_TYPE_PTLF16"; CAST CT_I64 (FLD (ARR (V "ly") "w_gate") "n_rows"); IDX (ARR (V "x_m7") "ne") (ZI 1)]);
+        RET (CALL "ggml_map_custom3" [V "ctx"; V "shape"; V "x_m7"; V "s_rms"; V "ptlf_graph_ffn_glu_fused_op"; V "GGML_N_TASKS_MAX"; V "ly"]) ];
+    CD_Comment "Gather arbitrary output rows selected by out_ids (works on both m7 I8 and PTLF16 2D tensors)";
     FN CT_Void "ptlf_graph_gather_rows_op"
       [(p_ten, "dst"); (cp_ten, "shape"); (cp_ten, "src"); (cp_ten, "t_out_ids"); (CT_Int, "ith"); (CT_Int, "nth"); (p_void, "userdata")]
       [ VUSE "shape"; VUSE "userdata";
@@ -2858,7 +3001,9 @@ Definition ptlf_graph_builders_ast : list cdecl :=
                   [ IF2 (V "has_altup")
                       [ SET (V "attn_laurel") (CALL "ptlf_graph_add" [V "ctx"; V "act_pred"; V "attn_out"]);
                         SET (V "x_m7") (CALL "ptlf_graph_pack_m7" [V "ctx"; V "attn_laurel"]) ]
-                      [ SET (V "x_m7") (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "attn_out"]);
+                      [ SET (V "x_m7") (TERN (FLD (ARR (V "ly") "wo") "left_rot")
+                                             (CALL "ptlf_graph_res_add_m7_rot" [V "ctx"; V "x_m7"; V "attn_out"])
+                                             (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "attn_out"]));
                         IF1 (V "x_p16") [SET (V "x_p16") (CALL "ptlf_graph_add" [V "ctx"; V "x_p16"; V "attn_out"])] ] ] ]
            ++ set_rmsnorm (ARR (V "ly") "ffn_norm_args") (ARR (V "pm") "n_embd") (ARR (V "pm") "eps_p16") None
            ++ [ DECL p_ten "s_ffn" (CALL "ptlf_graph_rms_scale_m7" [V "ctx"; V "x_m7"; ADR (ARR (V "ly") "ffn_norm_args")]);
@@ -2899,9 +3044,14 @@ Definition ptlf_graph_builders_ast : list cdecl :=
                             DECL p_ten "su" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_up_shexp");   V "x_m7"; V "s_ffn"]);
                             DECL p_ten "sh" (CALL "ptlf_graph_pack_m7" [V "ctx"; TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "sg"; V "su"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "sg"; V "su"])]);
                             SET (V "ff_out") (CALL "ptlf_graph_add" [V "ctx"; V "ff_out"; CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down_shexp"); V "sh"]]) ] ] ]
-                  [ DECL p_ten "gate" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_gate"); V "x_m7"; V "s_ffn"]);
-                    DECL p_ten "up"   (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_up");   V "x_m7"; V "s_ffn"]);
-                    DECL p_ten "ff_h" (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "gate"; V "up"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "gate"; V "up"]));
+                  [ DECL p_ten "ff_h" (V "NULL");
+                    CS_IfDef "defined(PTLF_HAVE_CUDA)"
+                      [ IF2 (CALL "ptlf_cuda_enabled" [])
+                          [ DECL p_ten "gate" (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_gate"); V "x_m7"; V "s_ffn"]);
+                            DECL p_ten "up"   (CALL "ptlf_graph_gemm_scaled" [V "ctx"; ADR (ARR (V "ly") "w_up");   V "x_m7"; V "s_ffn"]);
+                            SET (V "ff_h") (TERN (ARR (V "ly") "use_geglu") (CALL "ptlf_graph_geglu" [V "ctx"; V "gate"; V "up"]) (CALL "ptlf_graph_swiglu" [V "ctx"; V "gate"; V "up"])) ]
+                          [ SET (V "ff_h") (CALL "ptlf_graph_ffn_glu_fused" [V "ctx"; V "ly"; V "x_m7"; V "s_ffn"]) ] ]
+                      [ SET (V "ff_h") (CALL "ptlf_graph_ffn_glu_fused" [V "ctx"; V "ly"; V "x_m7"; V "s_ffn"]) ];
                     DECL p_ten "ff_m7" (CALL "ptlf_graph_pack_m7" [V "ctx"; V "ff_h"]);
                     SET (V "ff_out") (CALL "ptlf_graph_gemm" [V "ctx"; ADR (ARR (V "ly") "w_down"); V "ff_m7"]) ];
                 IF1 (ARR (V "ly") "ffn_post_norm")
@@ -2922,7 +3072,9 @@ Definition ptlf_graph_builders_ast : list cdecl :=
                            ++ [ SET (V "fp") (CALL "ptlf_graph_rmsnorm_p16" [V "ctx"; V "fp"; ADR (ARR (V "ly") "per_layer_post_norm_args")]) ]);
                         SET (V "corrected") (CALL "ptlf_graph_altup_ple_add" [V "ctx"; V "pm"; V "corrected"; V "fp"]) ];
                     SET (V "streams") (V "corrected") ]
-                  [ SET (V "x_m7") (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "ff_out"]);
+                  [ SET (V "x_m7") (TERN (FLD (ARR (V "ly") "w_down") "left_rot")
+                                         (CALL "ptlf_graph_res_add_m7_rot" [V "ctx"; V "x_m7"; V "ff_out"])
+                                         (CALL "ptlf_graph_res_add_m7" [V "ctx"; V "x_m7"; V "ff_out"]));
                     IF1 (V "x_p16") [SET (V "x_p16") (CALL "ptlf_graph_add" [V "ctx"; V "x_p16"; V "ff_out"])];
                     IF1 (LAND (V "has_ple") (LAND (FLD (ARR (V "ly") "per_layer_inp_gate_raw") "data") (FLD (ARR (V "ly") "per_layer_proj_raw") "data")))
                       [ DECL p_ten "pe" (CALL "ptlf_graph_gelu_p16" [V "ctx"; CALL "ptlf_graph_native_gemm" [V "ctx"; ADR (ARR (V "ly") "per_layer_inp_gate_raw"); V "x_p16"]]);

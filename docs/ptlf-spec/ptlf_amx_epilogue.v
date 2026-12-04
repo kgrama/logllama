@@ -328,3 +328,126 @@ Proof.
     pose proof (acc_norm2_restores _ (Z.max acc_q cq) Hsum) as Hn.
     destruct (acc_norm1 _ _) as [s1 q1]. exact Hn.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 5. Exact Z[T] rung-bucketed accumulator (blocks + hmodes)             *)
+(* --------------------------------------------------------------------- *)
+
+Theorem bucket_qi_bounds : forall rs,
+  1 <= rs <= 32767 ->
+  0 <= Z.shiftr rs 8 <= 127.
+Proof.
+  intros rs Hrs.
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 8) with 256.
+  assert (Hlo : 0 <= rs / 256) by (apply Z.div_le_lower_bound; lia).
+  assert (Hhi : rs / 256 < 128) by (apply Z.div_lt_upper_bound; lia).
+  lia.
+Qed.
+
+Theorem bucket_cs_no_overflow : forall dot m,
+  Z.abs dot <= 32 * 127 * 127 ->
+  2048 <= m <= 3758 ->
+  -2147483648 <= dot * m <= 2147483647 /\
+  Z.abs (Z.shiftr (dot * m) 13) <= 236769.
+Proof.
+  intros dot m Hdot Hm.
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 13) with 8192.
+  assert (Hprod : -1939609024 <= dot * m <= 1939609024) by nia.
+  split; [lia |].
+  assert (Hlo : -236769 <= (dot * m) / 8192) by (apply Z.div_le_lower_bound; lia).
+  assert (Hhi : (dot * m) / 8192 < 236769) by (apply Z.div_lt_upper_bound; lia).
+  lia.
+Qed.
+
+Theorem bucket_sum_no_overflow : forall n acc,
+  0 <= n <= 8192 ->
+  Z.abs acc <= n * 236769 ->
+  -2147483648 <= acc <= 2147483647.
+Proof.
+  intros n acc Hn Hacc. nia.
+Qed.
+
+Fixpoint bucket_add_all (terms : list (Z * Z)) (q : Z) : Z :=
+  match terms with
+  | [] => 0
+  | (cs, qi) :: tl => (if qi =? q then cs else 0) + bucket_add_all tl q
+  end.
+
+Fixpoint eval_terms (base : Z -> Z) (terms : list (Z * Z)) : Z :=
+  match terms with
+  | [] => 0
+  | (cs, qi) :: tl => cs * base qi + eval_terms base tl
+  end.
+
+Fixpoint eval_buckets (base : Z -> Z) (qs : list Z) (b : Z -> Z) : Z :=
+  match qs with
+  | [] => 0
+  | q :: tl => b q * base q + eval_buckets base tl b
+  end.
+
+Lemma eval_buckets_add : forall base qs f g,
+  eval_buckets base qs (fun q => f q + g q) =
+  eval_buckets base qs f + eval_buckets base qs g.
+Proof.
+  intros base qs f g. induction qs as [|q tl IH]; simpl; [lia |].
+  rewrite IH. ring.
+Qed.
+
+Lemma eval_buckets_singleton : forall base qs cs qi,
+  NoDup qs ->
+  In qi qs ->
+  eval_buckets base qs (fun q => if qi =? q then cs else 0) = cs * base qi.
+Proof.
+  intros base qs cs qi Hnd Hin.
+  induction qs as [|q tl IH]; simpl in *; [contradiction |].
+  inversion Hnd as [| ? ? Hnotin Hnd']; subst.
+  destruct Hin as [-> | Hin'].
+  - rewrite Z.eqb_refl.
+    assert (Hz : eval_buckets base tl (fun q0 => if qi =? q0 then cs else 0) = 0).
+    { clear IH Hnd Hnd'. revert Hnotin. induction tl as [|q1 tl1 IH1]; intros Hnotin; simpl; [reflexivity |].
+      destruct (Z.eqb_spec qi q1) as [<- | Hne].
+      - exfalso. apply Hnotin. left. reflexivity.
+      - assert (Hni : ~ In qi tl1) by (intro Hc; apply Hnotin; right; exact Hc).
+        rewrite (IH1 Hni). ring. }
+    rewrite Hz. ring.
+  - destruct (Z.eqb_spec qi q) as [-> | Hne].
+    + exfalso. exact (Hnotin Hin').
+    + rewrite IH by assumption. ring.
+Qed.
+
+Theorem bucket_distributive_exact : forall base qs terms,
+  NoDup qs ->
+  (forall cs qi, In (cs, qi) terms -> In qi qs) ->
+  eval_buckets base qs (bucket_add_all terms) = eval_terms base terms.
+Proof.
+  intros base qs terms Hnd Hdom.
+  induction terms as [|[cs qi] tl IH]; simpl.
+  - clear Hnd Hdom. induction qs as [|q qtl IHq]; simpl; [reflexivity | rewrite IHq; ring].
+  - rewrite eval_buckets_add.
+    rewrite eval_buckets_singleton by (assumption || (apply Hdom with cs; left; reflexivity)).
+    rewrite IH by (intros c0 q0 H0; apply Hdom with c0; right; exact H0).
+    reflexivity.
+Qed.
+
+(* Exact power-of-2 rounding shift replaces division in m32_quant_elem for B in 2..7. *)
+Theorem div_rnd_pow2_exact : forall delta s,
+  0 <= delta -> 1 <= s ->
+  (2 * delta + 2 ^ s) / (2 * 2 ^ s) = Z.shiftr (delta + 2 ^ (s - 1)) s.
+Proof.
+  intros delta s Hd Hs.
+  rewrite Z.shiftr_div_pow2 by lia.
+  replace (2 ^ s) with (2 * 2 ^ (s - 1)) at 1 by (rewrite <- Z.pow_succ_r by lia; f_equal; lia).
+  replace (2 * delta + 2 * 2 ^ (s - 1)) with (2 * (delta + 2 ^ (s - 1))) by ring.
+  rewrite Z.mul_comm, (Z.mul_comm 2 (2 ^ s)).
+  apply Z.div_mul_cancel_r; [| lia].
+  pose proof (Z.pow_pos_nonneg 2 s ltac:(lia) ltac:(lia)). lia.
+Qed.
+
+(* Non-negative block scales ws, xs in [0, 32767] need no sign masks or sign XOR. *)
+Theorem scale_mul_nonneg_exact : forall ws xs,
+  0 <= ws <= 32767 -> 0 <= xs <= 32767 ->
+  Z.land ws 32767 = ws /\ Z.land xs 32767 = xs.
+Proof.
+  intros ws xs Hw Hx.
+  split; change 32767 with (Z.ones 15); rewrite Z.land_ones by lia; apply Z.mod_small; lia.
+Qed.

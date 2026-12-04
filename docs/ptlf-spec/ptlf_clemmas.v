@@ -1225,9 +1225,9 @@ Definition ptlf_lemmas_ast : list cdecl := [
       cret (ccall "m32_make_elem" [ci 0; ci 0])
     ];
     clet CT_I32 "delta" (ctern (cle (cv "s_B") (cv "r")) (ci 0) (ccast CT_I32 (csub (cv "s_B") (cv "r"))));
-    clet CT_I32 "stride" (cmul (ci 16) (cshl (ci 1) (csub (ci 7) (cv "B"))));
+    clet CT_I32 "sh" (csub (ci 11) (cv "B"));
     clet CT_I32 "lvls" (csub (cshl (ci 1) (cv "B")) (ci 1));
-    clet CT_I32 "idx" (ccall "p16_div_rnd" [cv "delta"; cv "stride"]);
+    clet CT_I32 "idx" (cshr (cadd (cv "delta") (cshl (ci 1) (csub (cv "sh") (ci 1)))) (cv "sh"));
     cif (cge (cv "idx") (cv "lvls")) [cret (ccall "m32_make_elem" [ci 0; ci 0])];
     cret (ccall "m32_make_elem" [
       ccast CT_U8 (ccall "p16_code_neg" [cv "c"]);

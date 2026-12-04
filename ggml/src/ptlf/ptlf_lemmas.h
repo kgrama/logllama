@@ -483,9 +483,9 @@ static inline ptlf_m32_elem_t m32_quant_elem(int B, uint16_t s_B, uint16_t c) {
         return m32_make_elem(0, 0);
     }
     int32_t delta = ((s_B <= r) ? 0 : ((int32_t)((s_B - r))));
-    int32_t stride = (16 * (1 << (7 - B)));
+    int32_t sh = (11 - B);
     int32_t lvls = ((1 << B) - 1);
-    int32_t idx = p16_div_rnd(delta, stride);
+    int32_t idx = ((delta + (1 << (sh - 1))) >> sh);
     if ((idx >= lvls)) {
         return m32_make_elem(0, 0);
     }

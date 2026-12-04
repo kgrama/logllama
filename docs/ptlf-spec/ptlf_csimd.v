@@ -1180,6 +1180,84 @@ Definition fn_dot32_u8_i8_vec : cdecl :=
                   CS_Expr (cast CT_Void (V "w_qsum"));
                   ret (V "sum") ] ] ] ].
 
+(* Shared-activation 2-row dot32: loads/transforms x_u8 ONCE for Gate+Up *)
+Definition fn_dot32_u8_i8_x2 : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_dot32_u8_i8_x2"
+    [(ptr CT_I32, "out2"); (cptr CT_U8, "x_u8");
+     (cptr CT_I8, "w0"); (cptr CT_I8, "w1");
+     (CT_I16, "wq0"); (CT_I16, "wq1")]
+    [ CS_IfDef "defined(__AVX512VNNI__) && defined(__AVX512VL__)"
+        [ decl CT_Vec256 "xv" (C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "x_u8")]);
+          decl CT_Vec256 "a0" (C "_mm256_dpbusd_epi32" [C "_mm256_setzero_si256" []; V "xv"; C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w0")]]);
+          decl CT_Vec256 "a1" (C "_mm256_dpbusd_epi32" [C "_mm256_setzero_si256" []; V "xv"; C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w1")]]);
+          decl t_m128 "s0" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a0"]; C "_mm256_extracti128_si256" [V "a0"; I 1]]);
+          decl t_m128 "s1" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a1"]; C "_mm256_extracti128_si256" [V "a1"; I 1]]);
+          decl t_m128 "h01" (C "_mm_hadd_epi32" [V "s0"; V "s1"]);
+          decl t_m128 "r01" (C "_mm_hadd_epi32" [V "h01"; V "h01"]);
+          set_ (idx (V "out2") (I 0)) (sub (C "_mm_cvtsi128_si32" [V "r01"]) (shl (cast CT_I32 (V "wq0")) (I 7)));
+          set_ (idx (V "out2") (I 1)) (sub (C "_mm_extract_epi32" [V "r01"; I 1]) (shl (cast CT_I32 (V "wq1")) (I 7))) ]
+        [ CS_IfDef "defined(__AVX2__)"
+            [ decl CT_Vec256 "x_i8" (C "_mm256_xor_si256" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "x_u8")];
+                                                           C "_mm256_set1_epi8" [cast t_char (I 128)]]);
+              decl CT_Vec256 "ax"   (C "_mm256_abs_epi8" [V "x_i8"]);
+              decl CT_Vec256 "ones" (C "_mm256_set1_epi16" [I 1]);
+              decl CT_Vec256 "a0"   (C "_mm256_madd_epi16" [C "_mm256_maddubs_epi16" [V "ax"; C "_mm256_sign_epi8" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w0")]; V "x_i8"]]; V "ones"]);
+              decl CT_Vec256 "a1"   (C "_mm256_madd_epi16" [C "_mm256_maddubs_epi16" [V "ax"; C "_mm256_sign_epi8" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w1")]; V "x_i8"]]; V "ones"]);
+              decl t_m128 "s0" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a0"]; C "_mm256_extracti128_si256" [V "a0"; I 1]]);
+              decl t_m128 "s1" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a1"]; C "_mm256_extracti128_si256" [V "a1"; I 1]]);
+              decl t_m128 "h01" (C "_mm_hadd_epi32" [V "s0"; V "s1"]);
+              decl t_m128 "r01" (C "_mm_hadd_epi32" [V "h01"; V "h01"]);
+              CS_Expr (cast CT_Void (V "wq0")); CS_Expr (cast CT_Void (V "wq1"));
+              set_ (idx (V "out2") (I 0)) (C "_mm_cvtsi128_si32" [V "r01"]);
+              set_ (idx (V "out2") (I 1)) (C "_mm_extract_epi32" [V "r01"; I 1]) ]
+            [ set_ (idx (V "out2") (I 0)) (C "ptlf_dot32_u8_i8_vec" [V "x_u8"; V "w0"; V "wq0"]);
+              set_ (idx (V "out2") (I 1)) (C "ptlf_dot32_u8_i8_vec" [V "x_u8"; V "w1"; V "wq1"]) ] ] ].
+
+(* Shared-activation 4-row dot32: loads/transforms x_u8 ONCE for 4 GEMV rows *)
+Definition fn_dot32_u8_i8_x4 : cdecl :=
+  CD_StaticInlineFn CT_Void "ptlf_dot32_u8_i8_x4"
+    [(ptr CT_I32, "out4"); (cptr CT_U8, "x_u8");
+     (cptr CT_I8, "w0"); (cptr CT_I8, "w1"); (cptr CT_I8, "w2"); (cptr CT_I8, "w3");
+     (CT_I16, "wq0"); (CT_I16, "wq1"); (CT_I16, "wq2"); (CT_I16, "wq3")]
+    [ CS_IfDef "defined(__AVX512VNNI__) && defined(__AVX512VL__)"
+        [ decl CT_Vec256 "xv" (C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "x_u8")]);
+          decl CT_Vec256 "a0" (C "_mm256_dpbusd_epi32" [C "_mm256_setzero_si256" []; V "xv"; C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w0")]]);
+          decl CT_Vec256 "a1" (C "_mm256_dpbusd_epi32" [C "_mm256_setzero_si256" []; V "xv"; C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w1")]]);
+          decl CT_Vec256 "a2" (C "_mm256_dpbusd_epi32" [C "_mm256_setzero_si256" []; V "xv"; C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w2")]]);
+          decl CT_Vec256 "a3" (C "_mm256_dpbusd_epi32" [C "_mm256_setzero_si256" []; V "xv"; C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w3")]]);
+          decl t_m128 "s0" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a0"]; C "_mm256_extracti128_si256" [V "a0"; I 1]]);
+          decl t_m128 "s1" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a1"]; C "_mm256_extracti128_si256" [V "a1"; I 1]]);
+          decl t_m128 "s2" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a2"]; C "_mm256_extracti128_si256" [V "a2"; I 1]]);
+          decl t_m128 "s3" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a3"]; C "_mm256_extracti128_si256" [V "a3"; I 1]]);
+          decl t_m128 "h01" (C "_mm_hadd_epi32" [V "s0"; V "s1"]);
+          decl t_m128 "h23" (C "_mm_hadd_epi32" [V "s2"; V "s3"]);
+          decl t_m128 "r4"  (C "_mm_hadd_epi32" [V "h01"; V "h23"]);
+          decl t_m128 "q4"  (C "_mm_slli_epi32" [C "_mm_set_epi32" [cast CT_I32 (V "wq3"); cast CT_I32 (V "wq2"); cast CT_I32 (V "wq1"); cast CT_I32 (V "wq0")]; I 7]);
+          CS_Expr (C "_mm_storeu_si128" [cast (ptr t_m128) (V "out4"); C "_mm_sub_epi32" [V "r4"; V "q4"]]) ]
+        [ CS_IfDef "defined(__AVX2__)"
+            [ decl CT_Vec256 "x_i8" (C "_mm256_xor_si256" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "x_u8")];
+                                                           C "_mm256_set1_epi8" [cast t_char (I 128)]]);
+              decl CT_Vec256 "ax"   (C "_mm256_abs_epi8" [V "x_i8"]);
+              decl CT_Vec256 "ones" (C "_mm256_set1_epi16" [I 1]);
+              decl CT_Vec256 "a0"   (C "_mm256_madd_epi16" [C "_mm256_maddubs_epi16" [V "ax"; C "_mm256_sign_epi8" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w0")]; V "x_i8"]]; V "ones"]);
+              decl CT_Vec256 "a1"   (C "_mm256_madd_epi16" [C "_mm256_maddubs_epi16" [V "ax"; C "_mm256_sign_epi8" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w1")]; V "x_i8"]]; V "ones"]);
+              decl CT_Vec256 "a2"   (C "_mm256_madd_epi16" [C "_mm256_maddubs_epi16" [V "ax"; C "_mm256_sign_epi8" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w2")]; V "x_i8"]]; V "ones"]);
+              decl CT_Vec256 "a3"   (C "_mm256_madd_epi16" [C "_mm256_maddubs_epi16" [V "ax"; C "_mm256_sign_epi8" [C "_mm256_loadu_si256" [cast (cptr CT_Vec256) (V "w3")]; V "x_i8"]]; V "ones"]);
+              decl t_m128 "s0" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a0"]; C "_mm256_extracti128_si256" [V "a0"; I 1]]);
+              decl t_m128 "s1" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a1"]; C "_mm256_extracti128_si256" [V "a1"; I 1]]);
+              decl t_m128 "s2" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a2"]; C "_mm256_extracti128_si256" [V "a2"; I 1]]);
+              decl t_m128 "s3" (C "_mm_add_epi32" [C "_mm256_castsi256_si128" [V "a3"]; C "_mm256_extracti128_si256" [V "a3"; I 1]]);
+              decl t_m128 "h01" (C "_mm_hadd_epi32" [V "s0"; V "s1"]);
+              decl t_m128 "h23" (C "_mm_hadd_epi32" [V "s2"; V "s3"]);
+              decl t_m128 "r4"  (C "_mm_hadd_epi32" [V "h01"; V "h23"]);
+              CS_Expr (cast CT_Void (V "wq0")); CS_Expr (cast CT_Void (V "wq1"));
+              CS_Expr (cast CT_Void (V "wq2")); CS_Expr (cast CT_Void (V "wq3"));
+              CS_Expr (C "_mm_storeu_si128" [cast (ptr t_m128) (V "out4"); V "r4"]) ]
+            [ set_ (idx (V "out4") (I 0)) (C "ptlf_dot32_u8_i8_vec" [V "x_u8"; V "w0"; V "wq0"]);
+              set_ (idx (V "out4") (I 1)) (C "ptlf_dot32_u8_i8_vec" [V "x_u8"; V "w1"; V "wq1"]);
+              set_ (idx (V "out4") (I 2)) (C "ptlf_dot32_u8_i8_vec" [V "x_u8"; V "w2"; V "wq2"]);
+              set_ (idx (V "out4") (I 3)) (C "ptlf_dot32_u8_i8_vec" [V "x_u8"; V "w3"; V "wq3"]) ] ] ].
+
 (* --------------------------------------------------------------------- *)
 (* 7. Intel AMX-INT8 + AVX512F/DQ Epilogue                               *)
 (* --------------------------------------------------------------------- *)
@@ -1391,6 +1469,8 @@ Definition ptlf_simd_ast : list cdecl :=
     fn_m32_elem_to_i8;
     CD_Comment "32-element uint8(x_i8 + 128) x int8(w_i8) dot product using AVX512-VNNI dpbusd / AVX2 maddubs (zero gather/shuffle/float)";
     fn_dot32_u8_i8_vec;
+    fn_dot32_u8_i8_x2;
+    fn_dot32_u8_i8_x4;
     CD_IfDef "defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)"
       [ td_amx_tilecfg_t;
         fn_amx_enable_once;

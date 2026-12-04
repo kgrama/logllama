@@ -1199,6 +1199,83 @@ static inline int32_t ptlf_dot32_u8_i8_vec(const uint8_t * x_u8, const int8_t * 
 #endif
 #endif
 }
+static inline void ptlf_dot32_u8_i8_x2(int32_t * out2, const uint8_t * x_u8, const int8_t * w0, const int8_t * w1, int16_t wq0, int16_t wq1) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    __m256i xv = _mm256_loadu_si256(((const __m256i *)(x_u8)));
+    __m256i a0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, _mm256_loadu_si256(((const __m256i *)(w0))));
+    __m256i a1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, _mm256_loadu_si256(((const __m256i *)(w1))));
+    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+    __m128i h01 = _mm_hadd_epi32(s0, s1);
+    __m128i r01 = _mm_hadd_epi32(h01, h01);
+    out2[0] = (_mm_cvtsi128_si32(r01) - (((int32_t)(wq0)) << 7));
+    out2[1] = (_mm_extract_epi32(r01, 1) - (((int32_t)(wq1)) << 7));
+#else
+#if defined(__AVX2__)
+    __m256i x_i8 = _mm256_xor_si256(_mm256_loadu_si256(((const __m256i *)(x_u8))), _mm256_set1_epi8(((char)(128))));
+    __m256i ax = _mm256_abs_epi8(x_i8);
+    __m256i ones = _mm256_set1_epi16(1);
+    __m256i a0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(_mm256_loadu_si256(((const __m256i *)(w0))), x_i8)), ones);
+    __m256i a1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(_mm256_loadu_si256(((const __m256i *)(w1))), x_i8)), ones);
+    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+    __m128i h01 = _mm_hadd_epi32(s0, s1);
+    __m128i r01 = _mm_hadd_epi32(h01, h01);
+    ((void)(wq0));
+    ((void)(wq1));
+    out2[0] = _mm_cvtsi128_si32(r01);
+    out2[1] = _mm_extract_epi32(r01, 1);
+#else
+    out2[0] = ptlf_dot32_u8_i8_vec(x_u8, w0, wq0);
+    out2[1] = ptlf_dot32_u8_i8_vec(x_u8, w1, wq1);
+#endif
+#endif
+}
+static inline void ptlf_dot32_u8_i8_x4(int32_t * out4, const uint8_t * x_u8, const int8_t * w0, const int8_t * w1, const int8_t * w2, const int8_t * w3, int16_t wq0, int16_t wq1, int16_t wq2, int16_t wq3) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    __m256i xv = _mm256_loadu_si256(((const __m256i *)(x_u8)));
+    __m256i a0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, _mm256_loadu_si256(((const __m256i *)(w0))));
+    __m256i a1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, _mm256_loadu_si256(((const __m256i *)(w1))));
+    __m256i a2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, _mm256_loadu_si256(((const __m256i *)(w2))));
+    __m256i a3 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), xv, _mm256_loadu_si256(((const __m256i *)(w3))));
+    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+    __m128i s2 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+    __m128i s3 = _mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1));
+    __m128i h01 = _mm_hadd_epi32(s0, s1);
+    __m128i h23 = _mm_hadd_epi32(s2, s3);
+    __m128i r4 = _mm_hadd_epi32(h01, h23);
+    __m128i q4 = _mm_slli_epi32(_mm_set_epi32(((int32_t)(wq3)), ((int32_t)(wq2)), ((int32_t)(wq1)), ((int32_t)(wq0))), 7);
+    _mm_storeu_si128(((__m128i *)(out4)), _mm_sub_epi32(r4, q4));
+#else
+#if defined(__AVX2__)
+    __m256i x_i8 = _mm256_xor_si256(_mm256_loadu_si256(((const __m256i *)(x_u8))), _mm256_set1_epi8(((char)(128))));
+    __m256i ax = _mm256_abs_epi8(x_i8);
+    __m256i ones = _mm256_set1_epi16(1);
+    __m256i a0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(_mm256_loadu_si256(((const __m256i *)(w0))), x_i8)), ones);
+    __m256i a1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(_mm256_loadu_si256(((const __m256i *)(w1))), x_i8)), ones);
+    __m256i a2 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(_mm256_loadu_si256(((const __m256i *)(w2))), x_i8)), ones);
+    __m256i a3 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(_mm256_loadu_si256(((const __m256i *)(w3))), x_i8)), ones);
+    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1));
+    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1));
+    __m128i s2 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+    __m128i s3 = _mm_add_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1));
+    __m128i h01 = _mm_hadd_epi32(s0, s1);
+    __m128i h23 = _mm_hadd_epi32(s2, s3);
+    __m128i r4 = _mm_hadd_epi32(h01, h23);
+    ((void)(wq0));
+    ((void)(wq1));
+    ((void)(wq2));
+    ((void)(wq3));
+    _mm_storeu_si128(((__m128i *)(out4)), r4);
+#else
+    out4[0] = ptlf_dot32_u8_i8_vec(x_u8, w0, wq0);
+    out4[1] = ptlf_dot32_u8_i8_vec(x_u8, w1, wq1);
+    out4[2] = ptlf_dot32_u8_i8_vec(x_u8, w2, wq2);
+    out4[3] = ptlf_dot32_u8_i8_vec(x_u8, w3, wq3);
+#endif
+#endif
+}
 #if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
 typedef struct {
     uint8_t palette_id;

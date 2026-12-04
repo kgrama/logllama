@@ -237,4 +237,41 @@ static inline void ptlf_pack_tensor_from_ptlf16(
         const uint16_t * data, size_t n_rows, size_t n_cols,
         ptlf_quant_tensor_t * out) {
     ptlf_pack_tensor_from_ptlf16_gamma(B_user, rank, name, data, NULL, n_rows, n_cols, out);
+    out->left_rot = 0;
+}
+
+// Left-rotate output rows by block-diagonal H32 once at load time: H(Wx) = (HW)x (ptlf_hadamard.v: rot_lincomb).
+static inline void ptlf_pack_tensor_from_ptlf16_left_rot(
+        int B_user, int rank, const char * name,
+        const uint16_t * data, size_t n_rows, size_t n_cols,
+        ptlf_quant_tensor_t * out) {
+    if (n_rows == 0 || n_cols == 0 || (n_rows % 32) != 0) {
+        ptlf_pack_tensor_from_ptlf16(B_user, rank, name, data, n_rows, n_cols, out);
+        return;
+    }
+    uint16_t * rot_w = (uint16_t *) malloc(n_rows * n_cols * sizeof(uint16_t));
+    if (!rot_w) {
+        ptlf_pack_tensor_from_ptlf16(B_user, rank, name, data, n_rows, n_cols, out);
+        return;
+    }
+    const size_t n_rblk = n_rows / 32;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_rblk >= 4)
+#endif
+    for (size_t rb = 0; rb < n_rblk; ++rb) {
+        uint16_t col[32], rcol[32];
+        const size_t rbase = rb * 32;
+        for (size_t c = 0; c < n_cols; ++c) {
+            for (size_t i = 0; i < 32; ++i) {
+                col[i] = data[(rbase + i) * n_cols + c];
+            }
+            p16_pad_rot32(rcol, col, 32);
+            for (size_t i = 0; i < 32; ++i) {
+                rot_w[(rbase + i) * n_cols + c] = rcol[i];
+            }
+        }
+    }
+    ptlf_pack_tensor_from_ptlf16_gamma(B_user, rank, name, rot_w, NULL, n_rows, n_cols, out);
+    out->left_rot = 1;
+    free(rot_w);
 }

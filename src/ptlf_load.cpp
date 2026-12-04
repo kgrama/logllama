@@ -62,6 +62,11 @@ static inline void ptlf_pack_ggml_2d(int B_user, const char * name, const struct
     ptlf_pack_ggml_2d_gamma(B_user, name, t, nullptr, out);
 }
 
+static inline void ptlf_pack_ggml_2d_left_rot(int B_user, const char * name, const struct ggml_tensor * t, ptlf_quant_tensor_t * out) {
+    if (!t || !t->data) return;
+    ptlf_pack_tensor_from_ptlf16_left_rot(B_user, 2, name, (const uint16_t *) t->data, (size_t) t->ne[1], (size_t) t->ne[0], out);
+}
+
 static inline std::unordered_map<const void *, ptlf_packed_model_t *> & ptlf_model_registry() {
     static std::unordered_map<const void *, ptlf_packed_model_t *> reg;
     return reg;
@@ -277,7 +282,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", wv_t,     dst_l.attn_norm, &dst_l.wv);
                         }
-                        ptlf_pack_ggml_2d(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
+                        const bool can_left_rot_wo = (!has_ple_or_altup && !dst_l.attn_post_norm && !dst_l.laurel_l_raw.data && !dst_l.out_scale && (pm->n_embd % 32 == 0));
+                        if (can_left_rot_wo) {
+                            ptlf_pack_ggml_2d_left_rot(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
+                        } else {
+                            ptlf_pack_ggml_2d(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
+                        }
                     }
                     if (dst_l.n_expert > 0) {
                         const uint16_t * moe_norm = dst_l.ffn_pre_norm_2 ? dst_l.ffn_pre_norm_2 : dst_l.ffn_norm;
@@ -299,7 +309,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                     } else {
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
-                        ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                        const bool can_left_rot_down = (!has_ple_or_altup && !dst_l.ffn_post_norm && !dst_l.laurel_l_raw.data && !dst_l.out_scale && (pm->n_embd % 32 == 0));
+                        if (can_left_rot_down) {
+                            ptlf_pack_ggml_2d_left_rot(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                        } else {
+                            ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
+                        }
                     }
                 } else if (!dst_l.is_recr && dst_l.n_head_kv > 0) {
                     if (dst_l.kv_src_layer >= 0) {

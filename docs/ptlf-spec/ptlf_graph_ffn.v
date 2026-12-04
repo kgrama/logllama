@@ -290,3 +290,24 @@ Example ffn_swiglu_exec :
   let x  := m7_pack [ONE16; SIGN16 + ONE16] in
   m7_shape (ffn_swiglu (mk_ffn_params 1 I2 I2 I2) x) = [2%nat].
 Proof. vm_compute. reflexivity. Qed.
+
+(* Fused single-pass Gate + Up + GLU (SwiGLU / GeGLU) over shared x_m7. *)
+Definition ffn_glu_fused (f : Z -> Z -> Z) (s : Z)
+    (Wg Wu : ptlf_quant_tensor) (x : ptlf_quant_act) : list Z :=
+  map (fun '(rg, ru) =>
+         f (p16_mul s (ptlf_mulmat_row (qten_bpw Wg) (qten_scale Wg) rg x))
+           (p16_mul s (ptlf_mulmat_row (qten_bpw Wu) (qten_scale Wu) ru x)))
+      (combine (qten_rows Wg) (qten_rows Wu)).
+
+(* Bit-for-bit equivalence: fusing Gate, Up, and GLU into one pass over x_m7
+   eliminates two intermediate tensors and two barriers with zero change to outputs. *)
+Theorem ffn_glu_fused_eq : forall f s Wg Wu x,
+  p16_vzip f (p16_scaled_mulmat s Wg x) (p16_scaled_mulmat s Wu x) =
+  ffn_glu_fused f s Wg Wu x.
+Proof.
+  intros f s Wg Wu x.
+  unfold p16_scaled_mulmat, ptlf_mulmat, ffn_glu_fused.
+  generalize (qten_rows Wu). induction (qten_rows Wg) as [|rg rgs IH]; intros [|ru rus];
+    simpl; try reflexivity.
+  f_equal. apply IH.
+Qed.
