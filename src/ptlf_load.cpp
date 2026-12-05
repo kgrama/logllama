@@ -114,13 +114,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
         if (it == reg.end() || it->second->tok_embd == nullptr) {
             (void) p16_mant_table();
             (void) p16_inv_q_table();
-            (void) ptlf_m32_level_i8_table(7);
 #if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
             (void) ptlf_amx_enable_once();
 #endif
             pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
             const char * bpw_env = std::getenv("PTLF_BPW");
-            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 0;
+            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 8;
             pm->n_layer    = (int) model.hparams.n_layer();
             pm->n_embd     = (int) model.hparams.n_embd;
             pm->n_ff       = (int) model.hparams.n_ff();
@@ -176,8 +175,25 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             const bool tied_output = (!model.output || model.output == model.tok_embd || strcmp(model.output->name, "token_embd.weight") == 0);
             const ggml_tensor * out_t = tied_output ? model.tok_embd : model.output;
             pm->output_w_raw = ptlf_wrap_native_2d(out_t);
+            pm->tg_rollback_pos = -1;
             if (pm->bpw_user > 0) {
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
+                if (ptlf_ext_ptlf_tg_enable_m2_stage() && out_t && out_t->data) {
+                    const int draft_b = (int) ptlf_ext_ptlf_lmhead_draft_bpw();
+                    const int batch_n = (int) ptlf_ext_ptlf_tg_batch_size();
+                    ptlf_pack_tensor_from_ptlf16_gamma_explicit(
+                        draft_b, 0, (const uint16_t *) out_t->data, pm->output_norm,
+                        (size_t) out_t->ne[1], (size_t) out_t->ne[0], &pm->output_w_m2);
+                    pm->tg_h_buf      = (uint8_t  *) calloc((size_t) batch_n * ptlf_m7_packed_stride((size_t) pm->n_embd), 1);
+                    pm->tg_logits_m10 = (uint16_t *) calloc((size_t) batch_n * (size_t) pm->n_vocab, sizeof(uint16_t));
+                }
+                if (model.per_layer_model_proj) {
+                    ptlf_pack_ggml_2d(pm->bpw_user, "per_layer_model_proj.weight", model.per_layer_model_proj, &pm->per_layer_model_proj);
+                }
+                if (model.altup_proj && model.altup_unembd_proj) {
+                    ptlf_pack_ggml_3d_gamma(pm->bpw_user, "altup_proj.weight", model.altup_proj, nullptr, &pm->altup_proj);
+                    ptlf_pack_ggml_3d_gamma(pm->bpw_user, "altup_unembd_proj.weight", model.altup_unembd_proj, nullptr, &pm->altup_unembd_proj);
+                }
                 if (!tied_output) {
                     ptlf_release_tensor_rss(out_t, model.tok_embd);
                 }
@@ -348,6 +364,19 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                             ptlf_pack_ggml_2d(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
                         }
                     }
+                    if (src_l.laurel_l && src_l.laurel_r) {
+                        ptlf_pack_ggml_2d(pm->bpw_user, "laurel_l.weight", src_l.laurel_l, &dst_l.laurel_l);
+                        ptlf_pack_ggml_2d(pm->bpw_user, "laurel_r.weight", src_l.laurel_r, &dst_l.laurel_r);
+                    }
+                    if (src_l.per_layer_inp_gate && src_l.per_layer_proj) {
+                        ptlf_pack_ggml_2d(pm->bpw_user, "per_layer_inp_gate.weight", src_l.per_layer_inp_gate, &dst_l.per_layer_inp_gate);
+                        ptlf_pack_ggml_2d(pm->bpw_user, "per_layer_proj.weight",     src_l.per_layer_proj,     &dst_l.per_layer_proj);
+                    }
+                    if (src_l.altup_router) {
+                        ptlf_pack_ggml_2d(pm->bpw_user, "altup_router.weight",       src_l.altup_router,       &dst_l.altup_router);
+                        ptlf_pack_ggml_2d(pm->bpw_user, "altup_predict_coef.weight", src_l.altup_predict_coef, &dst_l.altup_predict_coef);
+                        ptlf_pack_ggml_2d(pm->bpw_user, "altup_correct_coef.weight", src_l.altup_correct_coef, &dst_l.altup_correct_coef);
+                    }
                     // Release 16-bit source weight pages from RSS once this layer is packed
                     if (dst_l.is_recr) {
                         ptlf_release_tensor_rss(src_l.wqkv_z,             model.tok_embd);
@@ -397,6 +426,31 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
     return pm;
 }
 
+class llm_graph_input_ptlf_seq : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_ptlf_seq(ptlf_packed_model_t * pm) : pm(pm) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        const size_t n = (size_t) ubatch->n_tokens;
+        seq_ids.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            seq_ids[i] = (ubatch->seq_id && ubatch->seq_id[i]) ? (int32_t) ubatch->seq_id[i][0] : 0;
+        }
+        for (int l = 0; l < pm->n_layer; ++l) {
+            pm->layers[l].cur_seq_ids = seq_ids.data();
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        (void) params;
+        return true;
+    }
+
+private:
+    ptlf_packed_model_t * pm;
+    std::vector<int32_t> seq_ids;
+};
+
 ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_params & params) {
     ptlf_packed_model_t * pm = (ptlf_packed_model_t *) ptlf_get_or_init_packed_model(model);
     if (!pm) {
@@ -409,6 +463,7 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
     ggml_set_input(t_tokens);
     inp_tok->tokens = t_tokens;
     llm->res->add_input(std::move(inp_tok));
+    llm->res->add_input(std::make_unique<llm_graph_input_ptlf_seq>(pm));
     ggml_tensor * t_pos = llm->build_inp_pos();
     ggml_tensor * t_out_ids = llm->build_inp_out_ids();
     llm->res->t_logits = (pm->bpw_user > 0)

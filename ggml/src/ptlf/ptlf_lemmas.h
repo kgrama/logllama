@@ -274,9 +274,13 @@ static inline uint16_t p16_sum_n(const uint16_t * v, size_t n) {
     if (n <= 256) return p16_sum_block256(v, n);
     uint16_t partials[256];
     size_t np = 0;
-    for (size_t off = 0; off < n && np < 256; off += 256) {
+    for (size_t off = 0; off < n; off += 256) {
         size_t chunk = (n - off > 256) ? 256 : (n - off);
         partials[np++] = p16_sum_block256(v + off, chunk);
+        if (np == 256) {
+            partials[0] = p16_sum_block256(partials, 256);
+            np = 1;
+        }
     }
     return p16_sum_block256(partials, np);
 }

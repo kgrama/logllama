@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_pure_log ptlf_simd_isa.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_lmhead_tg.
 
 Extraction Language OCaml.
 
@@ -16,7 +16,8 @@ Extraction Language OCaml.
 Extraction NoInline
   v16_set1 v16_and v16_or v16_xor v16_andnot
   v16_adds_u16 v16_subs_u16 v16_min_u16 v16_max_u16
-  v16_add v16_sub v16_mullo v16_slli v16_srli v16_cmpeq v16_cmpgt_s
+  v16_add v16_sub v16_mullo v16_mulhi_u16 v16_mulhrs_s16 v16_abs_s16 v16_sign_s16
+  v16_slli v16_srli v16_cmpeq v16_cmpgt_s
   v32_set1 v32_add v32_sub v32_mullo v32_srai v32_slli
   v32_and v32_or v32_min v32_max v32_abs v32_cmpeq v32_cmpgt v32_select.
 
@@ -52,6 +53,10 @@ Extraction "ptlf_extracted.ml"
   p16_mant_vals
   p16_inv_q_vals
   p16_k_lut_vals
+  trib_seq_vals
+  trib_sub_q2_vals
+  p16_log1p_part
+  p16_log1m_part
   code_r
   code_neg
   p16_q
@@ -88,6 +93,62 @@ Extraction "ptlf_extracted.ml"
   had_trib_exp
   had_trib_corr_z
   ptlf_select_bpw_z
+  m32_lin_level_i8
+  m_lin_levels
+  m_quant_lin_mag
+  m_quant_lin_rec
+  m_quant_lin_mag_rec
+  m_dot_norm_shift
+  m_dot_had5_scale
+  m_lin_i8_from_m8
+  m_lin_i8_fast
+  m_rel_scale_q12
+  m_mulhrs_s16
+  m_q8_chunk_len
+  m_q8_dot_shift
+  m_q8_chunk_shift
+  m_q8_had_r_off
+  m10_enc_lane
+  m10_dec_lane
+  m10_pack3_u32
+  m10_unpack0
+  m10_unpack1
+  m10_unpack2
+  m_attn_v_r_bias
+  m_corr_r_off
+  m_u4_to_lin_i8_vals
+  m_u4_to_lin_i8
+  m_msb32
+  m_q8_bexp_rungs
+  m_q8_encode_norm_r
+  m_q8_encode_hsum
+  (* Repacked loader layout primitives *)
+  M10_BPW
+  M10_WORDS_PER_BLK
+  repack_blk_idx
+  select_corr_k
+  (* Static SIMD instruction-cost model *)
+  simd_total_insns
+  cost_ggml_q8_0_block
+  cost_ptlf_dyn_renorm_block
+  cost_ptlf_m_q8_i8_block
+  cost_ptlf_m_q8_i16_block
+  cost_layer_chain_insns
+  (* Two-stage TG LM head (m2 GEMV + n=8 m12 GEMM) & Radix KV rollback *)
+  ptlf_tg_enable_m2_stage
+  ptlf_tg_batch_size
+  ptlf_lmhead_draft_bpw
+  ptlf_lmhead_verify_bpw
+  tg_lmhead_select_bpw
+  tg_lmhead_should_verify
+  tg_lmhead_next_count
+  tg_lmhead_rollback_pos
+  tg_radix_clamp_len
+  tg_effective_pos
+  tg_update_pos_delta
+  p16_gt_signed_z
+  cost_lmhead_8tok_direct_m10_bytes
+  cost_lmhead_8tok_staged_m2_m10_bytes
   (* Proved gather-free epilogue & accumulator primitives *)
   p16_mul_r_z
   mant_poly3
@@ -107,4 +168,16 @@ Extraction "ptlf_extracted.ml"
   isa_m32_mixed_rel_prod_v16
   isa_mant_poly3_v32
   isa_scale_down_binexp_v32
-  isa_rot32_quant_mag_v32.
+  isa_rot32_quant_mag_v32
+  isa_m_quant_lin_mag_v32
+  isa_m_quant_signed_v32
+  isa_m_rel_scale_v32
+  isa_rot_fx_v32
+  isa_m8_to_i8_v16
+  isa_m_comb_scale_v16
+  isa_m_q8_mac_lane_v32
+  isa_m10_u0_v32
+  isa_m10_u1_v32
+  isa_m10_u2_v32
+  isa_acc_norm1_sum_v32
+  isa_acc_norm1_q_v32.

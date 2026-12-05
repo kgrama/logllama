@@ -16,7 +16,7 @@ static const uint16_t ptlf_tv_pair_b[14] = {
 };
 
 static const uint16_t ptlf_tv_add[14] = {
-    0, 16384, 16822, 16310, 17005, 16749, 48822, 49590, 16500, 24575, 24576, 32767,
+    0, 16384, 16822, 16310, 17005, 16749, 48822, 49591, 16500, 24575, 24576, 32767,
     0, 57344,
 };
 
@@ -60,7 +60,7 @@ static const uint16_t ptlf_tv_gemv[2] = {
 };
 
 static const uint16_t ptlf_tv_gemm[4] = {
-    17078, 16990, 16674, 16311,
+    17078, 16989, 16674, 16310,
 };
 
 static const uint16_t ptlf_tv_vec_x[4] = {
@@ -104,6 +104,6 @@ static const uint16_t ptlf_tv_attn_rot[2] = {
 };
 
 static const uint16_t ptlf_tv_load_bpw[10] = {
-    7, 7, 7, 7, 7, 7, 7, 4, 2, 7,
+    10, 10, 10, 10, 10, 10, 10, 4, 2, 8,
 };
 

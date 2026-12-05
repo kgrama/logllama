@@ -307,6 +307,150 @@ int main(void) {
     ptlf_radix_free(rroot);
     free(rroot);
 
+    /* 11. q8-matching SIMD ISA, relative scales, dot, V-wsum, & cost model */
+    if (ptlf_ext_simd_total_insns(ptlf_ext_cost_ptlf_m_q8_i8_block()) != 6 ||
+        ptlf_ext_simd_total_insns(ptlf_ext_cost_ptlf_m_q8_i16_block()) != 7 ||
+        ptlf_ext_simd_total_insns(ptlf_ext_cost_ggml_q8_0_block()) != 10) {
+        fprintf(stderr, "FAIL SIMD block cost model mismatch\n");
+        g_failures++;
+    }
+    for (int base = -255; base <= 255; base += 32) {
+        int16_t in16[32];
+        int8_t out8[32];
+        for (int i = 0; i < 32; ++i) {
+            int v = base + i;
+            if (v > 255) v = 255;
+            in16[i] = (int16_t) v;
+        }
+        ptlf_m8_to_i8_block_simd(out8, in16);
+        for (int i = 0; i < 32; ++i) {
+            int v = in16[i];
+            int exp_m = (int) ptlf_ext_m_lin_i8_from_m8(v < 0 ? -v : v);
+            int exp_s = v < 0 ? -exp_m : exp_m;
+            if ((int) out8[i] != exp_s) {
+                fprintf(stderr, "FAIL ptlf_m8_to_i8_block_simd[%d]: got %d, expected %d\n", v, (int) out8[i], exp_s);
+                g_failures++;
+            }
+        }
+    }
+    {
+        const uint16_t sc_in[10] = { PTLF_ONE16, PTLF_ONE16 + 128, PTLF_ONE16 - 256, 0, PTLF_ONE16 + 300,
+                                     PTLF_ONE16 - 512, PTLF_ONE16 + 64, PTLF_ONE16 - 64, PTLF_ONE16, 1 };
+        int16_t rel_out[10];
+        int16_t tok_q = 0;
+        uint16_t tok_nz = 0;
+        ptlf_m8_compute_rel_scales_simd(rel_out, &tok_q, &tok_nz, sc_in, 10);
+        int32_t q_max_u = (int32_t) tok_q + (PTLF_BIAS16 / PTLF_RUNGS16);
+        for (size_t i = 0; i < 10; ++i) {
+            int16_t exp_r = (int16_t) ptlf_ext_m_rel_scale_q12(q_max_u, (int32_t) sc_in[i]);
+            if (rel_out[i] != exp_r) {
+                fprintf(stderr, "FAIL ptlf_m8_compute_rel_scales_simd[%zu]: got %d, expected %d\n", i, (int) rel_out[i], (int) exp_r);
+                g_failures++;
+            }
+        }
+        /* Attention V weighted sum exact 1.0 identity test (verifies no 2x scaling bug) */
+        int16_t v_blk[32];
+        for (int i = 0; i < 32; ++i) v_blk[i] = (i == 0) ? 255 : 0;
+        const int16_t * v_ptrs[1] = { v_blk };
+        const uint16_t pv_sc[1]   = { PTLF_ONE16 };
+        int16_t pv_rel[1];
+        int16_t q_pv = 0;
+        uint16_t nz_pv = 0;
+        ptlf_m8_compute_rel_scales_simd(pv_rel, &q_pv, &nz_pv, pv_sc, 1);
+        int32_t va_tot[32] = { 0 };
+        ptlf_m8_wsum_v_chunk_simd(va_tot, v_ptrs, pv_rel, 1, 0);
+        uint16_t v_enc = ptlf_m_q8_encode_hsum(va_tot[0], ptlf_ext_m_attn_v_r_bias((int32_t) q_pv), -3);
+        int32_t diff_v = (int32_t) v_enc - PTLF_ONE16;
+        if (diff_v < -2 || diff_v > 2) {
+            fprintf(stderr, "FAIL attn V wsum unit scale: got %u, expected ~%u\n", (unsigned) v_enc, (unsigned) PTLF_ONE16);
+            g_failures++;
+        }
+    }
+
+    /* 12. m10 3-in-uint32 pack/unpack, SIMD tile4x2_m10, & TG LM head state machine */
+    for (int32_t q = -511; q <= 511; ++q) {
+        int32_t q1 = (q * 7) % 511;
+        int32_t q2 = (-q * 13) % 511;
+        int32_t w  = ptlf_ext_m10_pack3_u32(q, q1, q2);
+        if (w < 0 || w >= 1073741824 ||
+            ptlf_ext_m10_unpack0(w) != q ||
+            ptlf_ext_m10_unpack1(w) != q1 ||
+            ptlf_ext_m10_unpack2(w) != q2) {
+            fprintf(stderr, "FAIL m10_pack3_u32 roundtrip at q=%d\n", (int) q);
+            g_failures++;
+        }
+    }
+    {
+        uint16_t src_p16[32];
+        for (int i = 0; i < 32; ++i) {
+            uint16_t r = (uint16_t) (PTLF_ONE16 + (i * 37) - 512);
+            src_p16[i] = (i & 3) ? r : (uint16_t) (r | PTLF_SIGN16);
+        }
+        uint32_t u32_blk[11];
+        int16_t  ref_i16[32], got_i16[32];
+        uint16_t sc_m10 = 0;
+        ptlf_rot32_to_m_simd(u32_blk, ref_i16, NULL, NULL, &sc_m10, NULL, src_p16, 32, 10);
+        ptlf_unpack_m10_i16_simd(got_i16, u32_blk);
+        for (int i = 0; i < 32; ++i) {
+            if (got_i16[i] != ref_i16[i] || ref_i16[i] < -511 || ref_i16[i] > 511) {
+                fprintf(stderr, "FAIL ptlf_unpack_m10_i16_simd[%d]: got %d, ref %d\n", i, (int) got_i16[i], (int) ref_i16[i]);
+                g_failures++;
+            }
+        }
+        uint32_t wu32_tile[4 * 4 * 11];
+        int16_t  wrel_tile[4 * 4];
+        int16_t  xi16_0[4 * 32], xi16_1[4 * 32];
+        int16_t  xrel_0[4], xrel_1[4];
+        for (int b = 0; b < 4; ++b) {
+            for (int ri = 0; ri < 4; ++ri) {
+                memcpy(wu32_tile + (b * 4 + ri) * 11, u32_blk, 11 * sizeof(uint32_t));
+                wrel_tile[b * 4 + ri] = (int16_t) (2048 + ri * 300 + b * 100);
+            }
+            for (int i = 0; i < 32; ++i) {
+                xi16_0[b * 32 + i] = (int16_t) (((i * 17 + b * 11) % 511) - 255);
+                xi16_1[b * 32 + i] = (int16_t) (255 - ((i * 23 + b * 7) % 511));
+            }
+            xrel_0[b] = (int16_t) (3000 - b * 200);
+            xrel_1[b] = (int16_t) (2500 + b * 150);
+        }
+        int32_t hsum_pair[2][4], hsum_4x1[4];
+        ptlf_q8_tile4x2_m10_simd(hsum_pair, wu32_tile, wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, 4, 2);
+        ptlf_q8_tile4x1_m10_simd(hsum_4x1, wu32_tile, wrel_tile, xi16_0, xrel_0, 4, 2);
+        for (int ri = 0; ri < 4; ++ri) {
+            int32_t h0 = ptlf_q8_row1_m10_simd(wu32_tile + ri * 11, wrel_tile + ri, 4, xi16_0, xrel_0, 4, 2);
+            int32_t h1 = ptlf_q8_row1_m10_simd(wu32_tile + ri * 11, wrel_tile + ri, 4, xi16_1, xrel_1, 4, 2);
+            if (hsum_pair[0][ri] != h0 || hsum_pair[1][ri] != h1 || hsum_4x1[ri] != h0) {
+                fprintf(stderr, "FAIL m10 tile/row1 mismatch row %d: (%d,%d,%d) vs (%d,%d)\n",
+                        ri, (int) hsum_pair[0][ri], (int) hsum_pair[1][ri], (int) hsum_4x1[ri], (int) h0, (int) h1);
+                g_failures++;
+            }
+        }
+    }
+    for (int32_t c = 0; c < 7; ++c) {
+        if (ptlf_ext_tg_lmhead_select_bpw(1, c) != 2 ||
+            ptlf_ext_tg_lmhead_should_verify(1, c) != 0 ||
+            ptlf_ext_tg_lmhead_next_count(1, c) != c + 1) {
+            fprintf(stderr, "FAIL tg_lmhead draft step %d\n", (int) c);
+            g_failures++;
+        }
+    }
+    if (ptlf_ext_tg_lmhead_select_bpw(1, 7) != 10 ||
+        ptlf_ext_tg_lmhead_should_verify(1, 7) != 1 ||
+        ptlf_ext_tg_lmhead_next_count(1, 7) != 0 ||
+        ptlf_ext_tg_lmhead_select_bpw(8, 3) != 10 ||
+        ptlf_ext_tg_lmhead_rollback_pos(10, 4) != 15 ||
+        ptlf_ext_tg_radix_clamp_len(15, 18) != 15) {
+        fprintf(stderr, "FAIL tg_lmhead verify / rollback invariants\n");
+        g_failures++;
+    }
+    {
+        int32_t d_after = ptlf_ext_tg_update_pos_delta(18, 15, 0);
+        if (ptlf_ext_tg_effective_pos(18, d_after) != 15) {
+            fprintf(stderr, "FAIL tg_effective_pos after rollback\n");
+            g_failures++;
+        }
+    }
+
     if (g_failures > 0) {
         fprintf(stderr, "FAILED %d checks\n", g_failures);
         return 1;

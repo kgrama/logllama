@@ -35,17 +35,22 @@ Definition v16_min_u16  (a b : Z) : Z := Z.min a b.
 Definition v16_max_u16  (a b : Z) : Z := Z.max a b.
 Definition v16_add      (a b : Z) : Z := Z.land (a + b) U16_MAX.
 Definition v16_sub      (a b : Z) : Z := Z.land (a - b) U16_MAX.
-Definition v16_mullo    (a b : Z) : Z := Z.land (a * b) U16_MAX.
-Definition v16_slli     (a n : Z) : Z := Z.land (Z.shiftl a n) U16_MAX.
+Definition v16_mullo      (a b : Z) : Z := Z.land (a * b) U16_MAX.
+Definition v16_mulhi_u16  (a b : Z) : Z := Z.shiftr (Z.land a U16_MAX * Z.land b U16_MAX) 16.
+Definition v16_mulhrs_s16 (a b : Z) : Z := Z.shiftr (a * b + 16384) 15.
+Definition v16_abs_s16    (a : Z) : Z :=
+  let u := Z.land a U16_MAX in
+  if 32768 <=? u then Z.land (65536 - u) U16_MAX else u.
+Definition v16_sign_s16   (a b : Z) : Z :=
+  let ub := Z.land b U16_MAX in
+  if ub =? 0 then 0
+  else if 32768 <=? ub then Z.land (- a) U16_MAX
+  else Z.land a U16_MAX.
+Definition v16_slli       (a n : Z) : Z := Z.land (Z.shiftl a n) U16_MAX.
 Definition v16_srli     (a n : Z) : Z := Z.shiftr (Z.land a U16_MAX) n.
 Definition v16_cmpeq    (a b : Z) : Z := if a =? b then U16_MAX else 0.
 Definition v16_cmpgt_s  (a b : Z) : Z := if b <? a then U16_MAX else 0.
 
-(* Legacy aliases kept for backwards compatibility *)
-Definition u16_adds := v16_adds_u16.
-Definition u16_subs := v16_subs_u16.
-Definition u16_min  := v16_min_u16.
-Definition u16_max  := v16_max_u16.
 Definition p16_clamp (x : Z) : Z := Z.min P16_CMAX (Z.max 1 x).
 
 (* --------------------------------------------------------------------- *)
@@ -60,6 +65,7 @@ Definition v32_srai   (a n : Z) : Z := Z.shiftr a n.
 Definition v32_slli   (a n : Z) : Z := Z.shiftl a n.
 Definition v32_and    (a b : Z) : Z := Z.land a b.
 Definition v32_or     (a b : Z) : Z := Z.lor a b.
+Definition v32_xor    (a b : Z) : Z := Z.lxor a b.
 Definition v32_min    (a b : Z) : Z := Z.min a b.
 Definition v32_max    (a b : Z) : Z := Z.max a b.
 Definition v32_abs    (a : Z) : Z   := Z.abs a.
@@ -169,6 +175,68 @@ Definition isa_rot32_quant_mag_v32 (abs_x rec : Z) : Z :=
   v32_min (v32_set1 127)
           (v32_srai (v32_add (v32_mullo abs_x rec) (v32_set1 16384)) 15).
 
+(* Branchless SIMD linear mN (m2..m12) Q18 reciprocal quantizer over v32 *)
+Definition isa_m_quant_lin_mag_v32 (lvls abs_x rec : Z) : Z :=
+  v32_min lvls
+          (v32_srai (v32_add (v32_mullo abs_x rec) (v32_set1 131072)) 18).
+
+(* Branchless SIMD acc_norm1 (sum and q halves) over v32 *)
+Definition isa_acc_norm1_sum_v32 (sum : Z) : Z :=
+  let m_hi := v32_cmpgt (v32_abs sum) (v32_set1 1048575) in
+  v32_select m_hi (v32_srai (v32_mullo (v32_srai sum 1) (v32_set1 1113)) 10) sum.
+
+Definition isa_acc_norm1_q_v32 (sum q : Z) : Z :=
+  let m_hi := v32_cmpgt (v32_abs sum) (v32_set1 1048575) in
+  v32_select m_hi (v32_add q (v32_set1 1)) q.
+
+(* q8-style combined block scale over v16 (1-instruction vpmulhrsw / vqrdmulhq_s16) *)
+Definition isa_m_comb_scale_v16 (w_rel x_rel : Z) : Z :=
+  v16_and (v16_mulhrs_s16 w_rel x_rel) (v16_set1 U16_MAX).
+
+(* Branchless 16-lane m8 [-255..255] -> exact m7 int8 [-127..127] over v16 *)
+Definition isa_m8_to_i8_v16 (x : Z) : Z :=
+  let ax := v16_abs_s16 x in
+  let m  := v16_mulhi_u16 (v16_add (v16_mullo ax (v16_set1 127)) (v16_set1 128)) (v16_set1 257) in
+  v16_sign_s16 m x.
+
+(* Branchless Q12 relative block scale [0..7534] over v32 *)
+Definition isa_m_rel_scale_v32 (q_max_u c : Z) : Z :=
+  let r  := v32_and c (v32_set1 P16_CMAX) in
+  let k  := v32_and r (v32_set1 255) in
+  let d  := v32_sub q_max_u (v32_srai r 8) in
+  let m  := isa_mant_poly3_v32 k in
+  let sc := v32_slli (isa_scale_down_binexp_v32 m d) 1 in
+  v32_select (v32_cmpgt r (v32_set1 0)) sc (v32_set1 0).
+
+(* Branchless rotated PTLF16 -> signed Q11 linear int32 relative to q_max_u over v32 *)
+Definition isa_rot_fx_v32 (q_max_u c : Z) : Z :=
+  let r   := v32_and c (v32_set1 P16_CMAX) in
+  let k   := v32_and r (v32_set1 255) in
+  let d   := v32_sub q_max_u (v32_srai r 8) in
+  let m   := isa_mant_poly3_v32 k in
+  let v   := v32_select (v32_cmpgt r (v32_set1 0)) (isa_scale_down_binexp_v32 m d) (v32_set1 0) in
+  let neg := v32_and c (v32_set1 P16_SIGN) in
+  v32_select neg (v32_sub (v32_set1 0) v) v.
+
+(* Branchless signed linear mN quantizer over v32 *)
+Definition isa_m_quant_signed_v32 (lvls x rec : Z) : Z :=
+  let mag := isa_m_quant_lin_mag_v32 lvls (v32_abs x) rec in
+  v32_select (v32_cmpgt (v32_set1 0) x) (v32_sub (v32_set1 0) mag) mag.
+
+(* q8-style inner-loop block MAC lane over v32 *)
+Definition isa_m_q8_mac_lane_v32 (acc dot4 sc : Z) : Z :=
+  v32_add acc (v32_mullo dot4 sc).
+
+(* Branchless 3-in-uint32 m10 lane unpackers over v32 *)
+Definition isa_m10_u0_v32 (w : Z) : Z :=
+  v32_sub (v32_xor (v32_and w (v32_set1 1023)) (v32_set1 512)) (v32_set1 512).
+
+Definition isa_m10_u1_v32 (w : Z) : Z :=
+  isa_m10_u0_v32 (v32_srai w 10).
+
+Definition isa_m10_u2_v32 (w : Z) : Z :=
+  isa_m10_u0_v32 (v32_srai w 20).
+
 (* --------------------------------------------------------------------- *)
 (* 4. Formal equivalence proofs (zero Admitted)                          *)
 (* --------------------------------------------------------------------- *)
@@ -262,12 +330,11 @@ Qed.
 Theorem isa_p16_mul_order : forall ra rb,
   1 <= ra <= P16_CMAX ->
   1 <= rb <= P16_CMAX ->
-  u16_min P16_CMAX (u16_max 1 (u16_subs (u16_adds ra rb) P16_BIAS)) =
+  v16_min_u16 P16_CMAX (v16_max_u16 1 (v16_subs_u16 (v16_adds_u16 ra rb) P16_BIAS)) =
   p16_clamp (ra + rb - P16_BIAS).
 Proof.
   intros ra rb Hra Hrb.
-  unfold u16_min, u16_max, u16_subs, u16_adds,
-         v16_min_u16, v16_max_u16, v16_subs_u16, v16_adds_u16,
+  unfold v16_min_u16, v16_max_u16, v16_subs_u16, v16_adds_u16,
          p16_clamp, U16_MAX, P16_BIAS, P16_CMAX in *.
   lia.
 Qed.
@@ -275,12 +342,11 @@ Qed.
 Theorem isa_p16_div_order : forall ra rb,
   1 <= ra <= P16_CMAX ->
   1 <= rb <= P16_CMAX ->
-  u16_min P16_CMAX (u16_max 1 (u16_subs (u16_adds ra P16_BIAS) rb)) =
+  v16_min_u16 P16_CMAX (v16_max_u16 1 (v16_subs_u16 (v16_adds_u16 ra P16_BIAS) rb)) =
   p16_clamp (ra - rb + P16_BIAS).
 Proof.
   intros ra rb Hra Hrb.
-  unfold u16_min, u16_max, u16_subs, u16_adds,
-         v16_min_u16, v16_max_u16, v16_subs_u16, v16_adds_u16,
+  unfold v16_min_u16, v16_max_u16, v16_subs_u16, v16_adds_u16,
          p16_clamp, U16_MAX, P16_BIAS, P16_CMAX in *.
   lia.
 Qed.
@@ -456,6 +522,16 @@ Proof.
   reflexivity.
 Qed.
 
+Theorem isa_acc_norm1_equiv : forall sum q,
+  (isa_acc_norm1_sum_v32 sum, isa_acc_norm1_q_v32 sum q) = acc_norm1 sum q.
+Proof.
+  intros sum q.
+  unfold isa_acc_norm1_sum_v32, isa_acc_norm1_q_v32, acc_norm1,
+         v32_set1, v32_abs, v32_cmpgt, v32_select, v32_srai, v32_mullo, v32_add.
+  destruct (Z.ltb_spec 1048575 (Z.abs sum)); destruct (Z.leb_spec 1048576 (Z.abs sum));
+    try lia; reflexivity.
+Qed.
+
 Theorem isa_m32_mixed_rel_prod_equiv : forall Bw Ba (neg_w neg_a : bool) jw ja,
   2 <= Bw <= 7 -> 2 <= Ba <= 7 ->
   0 <= jw <= m32_levels Bw -> 0 <= ja <= m32_levels Ba ->
@@ -548,4 +624,240 @@ Proof.
       replace (1 * 1 * (0 * Z.lor 32768 (16384 - (dw + da)) + (1 - 0) * (16384 - (dw + da))))
         with (16384 - (dw + da)) by lia.
       apply land_u16_id; unfold U16_MAX; lia.
+Qed.
+
+Theorem isa_m_quant_lin_mag_v32_equiv : forall lvls abs_x rec,
+  isa_m_quant_lin_mag_v32 lvls abs_x rec = m_quant_lin_mag_rec lvls abs_x rec.
+Proof.
+  intros lvls abs_x rec. reflexivity.
+Qed.
+
+Theorem isa_m_comb_scale_v16_equiv : forall w_rel x_rel,
+  0 <= w_rel <= 7534 -> 0 <= x_rel <= 7534 ->
+  isa_m_comb_scale_v16 w_rel x_rel = m_mulhrs_s16 w_rel x_rel.
+Proof.
+  intros w_rel x_rel Hw Hx.
+  pose proof (m_mulhrs_q12_bounds w_rel x_rel Hw Hx) as Hb.
+  unfold isa_m_comb_scale_v16, v16_and, v16_set1, v16_mulhrs_s16, m_mulhrs_s16, U16_MAX in *.
+  replace (Z.land 65535 65535) with U16_MAX by reflexivity.
+  apply land_u16_id. unfold U16_MAX. lia.
+Qed.
+
+Theorem isa_m_rel_scale_v32_equiv : forall q_max_u c,
+  0 <= c <= U16_MAX ->
+  isa_m_rel_scale_v32 q_max_u c = m_rel_scale_q12 q_max_u c.
+Proof.
+  intros q_max_u c Hc.
+  unfold isa_m_rel_scale_v32, m_rel_scale_q12, code_r, P16_CMAX, CODE_MAX16,
+         v32_and, v32_set1, v32_sub, v32_srai, v32_slli, v32_select, v32_cmpgt.
+  pose proof (land_cmax_bounds c Hc) as Hr. unfold P16_CMAX in Hr.
+  set (r := Z.land c 32767) in *.
+  assert (Hk : 0 <= Z.land r 255 < 256).
+  { replace 255 with (Z.ones 8) by reflexivity.
+    rewrite Z.land_ones by lia. apply Z.mod_pos_bound; lia. }
+  rewrite isa_mant_poly3_equiv by exact Hk.
+  rewrite isa_scale_down_binexp_equiv.
+  destruct (Z.eq_dec r 0) as [->|Hnz].
+  - reflexivity.
+  - replace (r =? 0) with false by (symmetry; apply Z.eqb_neq; exact Hnz).
+    replace (0 <? r) with true by (symmetry; apply Z.ltb_lt; lia).
+    reflexivity.
+Qed.
+
+Fixpoint check_isa_m8_to_i8 (n : nat) : bool :=
+  match n with
+  | O => true
+  | S n' =>
+      let m := Z.of_nat n' in
+      let pos_ok := (isa_m8_to_i8_v16 m =? m_lin_i8_from_m8 m) in
+      let neg_in := Z.land (- m) U16_MAX in
+      let neg_exp := Z.land (- m_lin_i8_from_m8 m) U16_MAX in
+      let neg_ok := (isa_m8_to_i8_v16 neg_in =? neg_exp) in
+      pos_ok && neg_ok && check_isa_m8_to_i8 n'
+  end.
+
+Lemma check_isa_m8_to_i8_ok : check_isa_m8_to_i8 256 = true.
+Proof. vm_compute. reflexivity. Qed.
+
+Lemma check_isa_m8_to_i8_sound : forall n m,
+  check_isa_m8_to_i8 n = true ->
+  0 <= m < Z.of_nat n ->
+  isa_m8_to_i8_v16 m = m_lin_i8_from_m8 m /\
+  isa_m8_to_i8_v16 (Z.land (- m) U16_MAX) = Z.land (- m_lin_i8_from_m8 m) U16_MAX.
+Proof.
+  induction n as [| n' IH]; intros m Hchk Hm; [lia|].
+  simpl in Hchk.
+  apply andb_prop in Hchk. destruct Hchk as [H1 Hrest].
+  apply andb_prop in H1. destruct H1 as [Hpos Hneg].
+  destruct (Z.eq_dec m (Z.of_nat n')) as [->|Hne].
+  - apply Z.eqb_eq in Hpos. apply Z.eqb_eq in Hneg. split; assumption.
+  - apply IH; [exact Hrest | lia].
+Qed.
+
+Theorem isa_m8_to_i8_v16_equiv : forall mag,
+  0 <= mag <= 255 ->
+  isa_m8_to_i8_v16 mag = m_lin_i8_from_m8 mag /\
+  isa_m8_to_i8_v16 (Z.land (- mag) U16_MAX) = Z.land (- m_lin_i8_from_m8 mag) U16_MAX.
+Proof.
+  intros mag Hmag.
+  apply (check_isa_m8_to_i8_sound 256 mag check_isa_m8_to_i8_ok). lia.
+Qed.
+
+Theorem isa_m_quant_signed_v32_equiv : forall lvls x rec,
+  let mag := m_quant_lin_mag_rec lvls (Z.abs x) rec in
+  isa_m_quant_signed_v32 lvls x rec = (if x <? 0 then - mag else mag).
+Proof.
+  intros lvls x rec mag.
+  unfold isa_m_quant_signed_v32, mag, v32_abs, v32_select, v32_cmpgt, v32_sub, v32_set1.
+  rewrite isa_m_quant_lin_mag_v32_equiv.
+  destruct (x <? 0); simpl; lia.
+Qed.
+
+(* No int16 saturation in vpmaddubsw for m7..m2 (127 x 127): 2 * 127 * 127 = 32258 <= 32767 *)
+Theorem isa_m_q8_vpmaddubsw_no_sat : forall a0 a1 b0 b1,
+  0 <= a0 <= 127 -> 0 <= a1 <= 127 ->
+  -127 <= b0 <= 127 -> -127 <= b1 <= 127 ->
+  -32768 <= a0 * b0 + a1 * b1 <= 32767.
+Proof.
+  intros a0 a1 b0 b1 Ha0 Ha1 Hb0 Hb1. nia.
+Qed.
+
+(* No int32 overflow across 16 blocks of m7..m2 (512 columns) without inner-loop shifts *)
+Theorem isa_m_q8_chunk16_no_overflow_i8 : forall k acc quad_sum sc,
+  0 <= k < 16 ->
+  Z.abs acc <= k * 111741712 ->
+  Z.abs quad_sum <= 4 * 127 * 127 ->
+  0 <= sc <= 1732 ->
+  Z.abs (isa_m_q8_mac_lane_v32 acc quad_sum sc) <= (k + 1) * 111741712 /\
+  (k + 1) * 111741712 <= 2147483647.
+Proof.
+  intros k acc quad_sum sc Hk Hacc Hq Hsc.
+  unfold isa_m_q8_mac_lane_v32, v32_add, v32_mullo.
+  assert (Hp : Z.abs (quad_sum * sc) <= 111741712) by nia.
+  split; lia.
+Qed.
+
+(* No int32 overflow across 4 blocks of m8 (128 columns) without inner-loop shifts *)
+Theorem isa_m_q8_chunk4_no_overflow_m8 : forall k acc quad_sum sc,
+  0 <= k < 4 ->
+  Z.abs acc <= k * 450493200 ->
+  Z.abs quad_sum <= 4 * 255 * 255 ->
+  0 <= sc <= 1732 ->
+  Z.abs (isa_m_q8_mac_lane_v32 acc quad_sum sc) <= (k + 1) * 450493200 /\
+  (k + 1) * 450493200 <= 2147483647.
+Proof.
+  intros k acc quad_sum sc Hk Hacc Hq Hsc.
+  unfold isa_m_q8_mac_lane_v32, v32_add, v32_mullo.
+  assert (Hp : Z.abs (quad_sum * sc) <= 450493200) by nia.
+  split; lia.
+Qed.
+
+(* Exact equivalence of SIMD 3-in-uint32 m10 lane unpackers with scalar spec *)
+Theorem isa_m10_unpack_v32_equiv : forall w,
+  isa_m10_u0_v32 w = m10_unpack0 w /\
+  isa_m10_u1_v32 w = m10_unpack1 w /\
+  isa_m10_u2_v32 w = m10_unpack2 w.
+Proof.
+  intro w. repeat split; reflexivity.
+Qed.
+
+(* No int32 overflow across 2 blocks of m10 sensitive weights without inner-loop shifts *)
+Theorem isa_m_q8_chunk2_no_overflow_m10 : forall k acc quad_sum sc,
+  0 <= k < 2 ->
+  Z.abs acc <= k * 902753040 ->
+  Z.abs quad_sum <= 4 * 511 * 255 ->
+  0 <= sc <= 1732 ->
+  Z.abs (isa_m_q8_mac_lane_v32 acc quad_sum sc) <= (k + 1) * 902753040 /\
+  (k + 1) * 902753040 <= 2147483647.
+Proof.
+  intros k acc quad_sum sc Hk Hacc Hq Hsc.
+  unfold isa_m_q8_mac_lane_v32, v32_add, v32_mullo.
+  assert (Hp : Z.abs (quad_sum * sc) <= 902753040) by nia.
+  split; lia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 5. Static SIMD Instruction-Cost Model (Kernel & Chain Verification)   *)
+(* --------------------------------------------------------------------- *)
+
+Record simd_block_cost := mk_simd_cost {
+  sc_loads    : Z;
+  sc_alu_madd : Z;
+  sc_hsums    : Z;
+  sc_branches : Z;
+  sc_spills   : Z
+}.
+
+Definition simd_total_insns (c : simd_block_cost) : Z :=
+  sc_loads c + sc_alu_madd c + sc_hsums c + sc_branches c + sc_spills c.
+
+(* Reference ggml_vec_dot_q8_0_q8_0 per 32-elem block per row (quants.c:1413-1421):
+   2 loads (qx, qy) + 8 ALU/FMA (abs, sign, maddubs, madd, cvt, 2x scale, fmadd) *)
+Definition cost_ggml_q8_0_block : simd_block_cost :=
+  mk_simd_cost 2 8 0 0 0.
+
+(* Previous PTLF dynamic-renorm per 32-elem block per row (4-row amortized):
+   3 loads + 19 ALU/poly/2x-binexp + 5 hsum + 1 branch + 2 stack load/stores = 30 ops/row *)
+Definition cost_ptlf_dyn_renorm_block : simd_block_cost :=
+  mk_simd_cost 3 19 5 1 2.
+
+(* New PTLF 4-row-repacked m7..m2 block MAC (vpmaddubsw + vpmaddwd(p16, vsc)):
+   1 load (w_i8, x hoisted across 4 rows) + 5 ALU (sign, maddubs, maddwd-scale, add, bcast) *)
+Definition cost_ptlf_m_q8_i8_block : simd_block_cost :=
+  mk_simd_cost 1 5 0 0 0.
+
+(* New PTLF 4-row-repacked m8/m12 block MAC (2x vpmaddwd + vpmulld + add):
+   2 loads (w_lo, w_hi) + 5 ALU (2x maddwd, add, mullo, add) *)
+Definition cost_ptlf_m_q8_i16_block : simd_block_cost :=
+  mk_simd_cost 2 5 0 0 0.
+
+Theorem ptlf_m_q8_matches_ggml_q8_0 :
+  simd_total_insns cost_ptlf_m_q8_i8_block <= simd_total_insns cost_ggml_q8_0_block /\
+  simd_total_insns cost_ptlf_m_q8_i16_block <= simd_total_insns cost_ggml_q8_0_block /\
+  sc_branches cost_ptlf_m_q8_i8_block = 0 /\
+  sc_spills   cost_ptlf_m_q8_i8_block = 0 /\
+  sc_hsums    cost_ptlf_m_q8_i8_block = 0 /\
+  sc_branches cost_ptlf_m_q8_i16_block = 0 /\
+  sc_spills   cost_ptlf_m_q8_i16_block = 0 /\
+  sc_hsums    cost_ptlf_m_q8_i16_block = 0.
+Proof.
+  unfold simd_total_insns, cost_ptlf_m_q8_i8_block, cost_ptlf_m_q8_i16_block, cost_ggml_q8_0_block.
+  simpl. lia.
+Qed.
+
+Theorem ptlf_m_q8_strictly_beats_dyn_renorm :
+  4 * simd_total_insns cost_ptlf_m_q8_i8_block < simd_total_insns cost_ptlf_dyn_renorm_block /\
+  4 * simd_total_insns cost_ptlf_m_q8_i16_block < simd_total_insns cost_ptlf_dyn_renorm_block.
+Proof.
+  unfold simd_total_insns, cost_ptlf_m_q8_i8_block, cost_ptlf_m_q8_i16_block, cost_ptlf_dyn_renorm_block.
+  simpl. lia.
+Qed.
+
+(* Full transformer layer SIMD op count per token over (nb_embd, nb_kv, nb_ff):
+   QKV + Wo + Gate + Up + Down + 2x RMSNorm + 2x ResAdd *)
+Definition cost_layer_chain_insns (blk_cost : simd_block_cost) (nb_embd nb_kv nb_ff : Z) : Z :=
+  let c_blk := simd_total_insns blk_cost in
+  let n_qkv_rows  := 32 * nb_embd + 64 * nb_kv in
+  let n_wo_rows   := 32 * nb_embd in
+  let n_ffn_rows  := 64 * nb_ff in
+  let n_down_rows := 32 * nb_embd in
+  (n_qkv_rows * nb_embd + n_wo_rows * nb_embd + n_ffn_rows * nb_embd + n_down_rows * nb_ff) * c_blk
+  + 24 * (2 * nb_embd + nb_ff).
+
+Theorem ptlf_layer_chain_matches_q8_0 : forall nb_embd nb_kv nb_ff,
+  0 < nb_embd -> 0 <= nb_kv -> 0 < nb_ff ->
+  cost_layer_chain_insns cost_ptlf_m_q8_i8_block nb_embd nb_kv nb_ff <=
+  cost_layer_chain_insns cost_ggml_q8_0_block nb_embd nb_kv nb_ff /\
+  cost_layer_chain_insns cost_ptlf_m_q8_i16_block nb_embd nb_kv nb_ff <=
+  cost_layer_chain_insns cost_ggml_q8_0_block nb_embd nb_kv nb_ff.
+Proof.
+  intros nb_embd nb_kv nb_ff He Hkv Hff.
+  unfold cost_layer_chain_insns.
+  replace (simd_total_insns cost_ptlf_m_q8_i8_block) with 6 by reflexivity.
+  replace (simd_total_insns cost_ptlf_m_q8_i16_block) with 7 by reflexivity.
+  replace (simd_total_insns cost_ggml_q8_0_block) with 10 by reflexivity.
+  cbv zeta.
+  set (M := (32 * nb_embd + 64 * nb_kv) * nb_embd + 32 * nb_embd * nb_embd + 64 * nb_ff * nb_embd + 32 * nb_embd * nb_ff).
+  assert (HM : 0 <= M) by (unfold M; nia).
+  lia.
 Qed.
