@@ -12,14 +12,23 @@ From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_ke
 
 Extraction Language OCaml.
 
-(* Keep SIMD ISA instructions intact in extracted OCaml for direct SIMD lowering *)
+(* Keep u32 modular ops and SIMD ISA instructions intact in extracted OCaml *)
 Extraction NoInline
+  u32_mask u32_add u32_sub u32_mul u32_shr u32_div u32_mod
   v16_set1 v16_and v16_or v16_xor v16_andnot
   v16_adds_u16 v16_subs_u16 v16_min_u16 v16_max_u16
   v16_add v16_sub v16_mullo v16_mulhi_u16 v16_mulhrs_s16 v16_abs_s16 v16_sign_s16
   v16_slli v16_srli v16_cmpeq v16_cmpgt_s
-  v32_set1 v32_add v32_sub v32_mullo v32_srai v32_slli
-  v32_and v32_or v32_min v32_max v32_abs v32_cmpeq v32_cmpgt v32_select.
+  v32_set1 v32_add v32_uadd v32_sub v32_mullo v32_srai v32_srli v32_slli
+  v32_and v32_or v32_xor v32_min v32_max v32_abs v32_cmpeq v32_cmpgt v32_select
+  b8_set1 b8_add b8_uadd b8_sub b8_mullo b8_and b8_or b8_xor b8_min b8_max b8_abs
+  b8_srai b8_srli b8_slli b8_sra_var b8_cmpgt b8_select
+  b8_lut_trib b8_lut_mant b8_bfly4 b8_bfly2 b8_bfly1
+  b8_m9_tail b8_set7_from0 b8_set7_from1 b8_set7_from2 b8_set7_from3
+  b8_hsum b8_hmax
+  b16_pack_s32 b8_lo_s16 b8_hi_s16 b16_m9_to_i8
+  b32_pack_s16 b32_pack2_m3
+  b8_mac_i8 b8_mac_m9 b8_dot_i16_i8 b8_dot_i16.
 
 Extract Inlined Constant Z.shiftr => "(asr)".
 Extract Inlined Constant Z.shiftl => "(lsl)".
@@ -92,39 +101,57 @@ Extraction "ptlf_extracted.ml"
   m32_mixed_rel_prod
   had_trib_exp
   had_trib_corr_z
+  clamp_odd_bpw
   ptlf_select_bpw_z
   m32_lin_level_i8
   m_lin_levels
   m_quant_lin_mag
   m_quant_lin_rec
   m_quant_lin_mag_rec
+  m_rot_fx_exact
+  m_mul_32_div_49
+  m_quant_lin_exact
+  m_recon_lin_exact
   m_dot_norm_shift
   m_dot_had5_scale
-  m_lin_i8_from_m8
+  m_lin_i8_from_m9
   m_lin_i8_fast
   m_rel_scale_q12
+  m_rel_scale_q12_exact
   m_mulhrs_s16
   m_q8_chunk_len
   m_q8_dot_shift
   m_q8_chunk_shift
   m_q8_had_r_off
-  m10_enc_lane
-  m10_dec_lane
-  m10_pack3_u32
-  m10_unpack0
-  m10_unpack1
-  m10_unpack2
+  m_poly_width
+  m_poly_radix
+  m_poly_arity
+  m_poly_words_per_blk
+  m_poly_enc_coeff
+  m_poly_dec_coeff
+  m_poly_horner_step
+  m_poly_pack3
+  m_poly_pack4
+  m_poly_pack5
+  m_poly_pack8
+  m_poly_peel_q
+  m_poly_peel_c
+  m_poly_coeff_at
+  m_mdiv_d2
+  m_mdiv_d3
+  m_mdiv_d4
+  m_mdiv_d6
+  m_mdiv_d8
+  m_mrem_s
   m_attn_v_r_bias
   m_corr_r_off
-  m_u4_to_lin_i8_vals
-  m_u4_to_lin_i8
   m_msb32
   m_q8_bexp_rungs
   m_q8_encode_norm_r
   m_q8_encode_hsum
   (* Repacked loader layout primitives *)
-  M10_BPW
-  M10_WORDS_PER_BLK
+  M9_BPW
+  M9_WORDS_PER_BLK
   repack_blk_idx
   select_corr_k
   (* Static SIMD instruction-cost model *)
@@ -134,8 +161,8 @@ Extraction "ptlf_extracted.ml"
   cost_ptlf_m_q8_i8_block
   cost_ptlf_m_q8_i16_block
   cost_layer_chain_insns
-  (* Two-stage TG LM head (m2 GEMV + n=8 m12 GEMM) & Radix KV rollback *)
-  ptlf_tg_enable_m2_stage
+  (* Two-stage TG LM head (m3 GEMV + n=8 m9 GEMM) & Radix KV rollback *)
+  ptlf_tg_enable_m3_stage
   ptlf_tg_batch_size
   ptlf_lmhead_draft_bpw
   ptlf_lmhead_verify_bpw
@@ -147,8 +174,8 @@ Extraction "ptlf_extracted.ml"
   tg_effective_pos
   tg_update_pos_delta
   p16_gt_signed_z
-  cost_lmhead_8tok_direct_m10_bytes
-  cost_lmhead_8tok_staged_m2_m10_bytes
+  cost_lmhead_8tok_direct_m9_bytes
+  cost_lmhead_8tok_staged_m3_m9_bytes
   (* Proved gather-free epilogue & accumulator primitives *)
   p16_mul_r_z
   mant_poly3
@@ -163,6 +190,7 @@ Extraction "ptlf_extracted.ml"
   (* Proved portable SIMD ISA lane kernels (lowered to AVX-512 / AVX2 / NEON / scalar) *)
   isa_p16_neg_v16
   isa_p16_relu_v16
+  isa_p16_code_r_v16
   isa_p16_mul_v16
   isa_p16_div_v16
   isa_m32_mixed_rel_prod_v16
@@ -173,11 +201,76 @@ Extraction "ptlf_extracted.ml"
   isa_m_quant_signed_v32
   isa_m_rel_scale_v32
   isa_rot_fx_v32
-  isa_m8_to_i8_v16
+  isa_m9_to_i8_v16
   isa_m_comb_scale_v16
   isa_m_q8_mac_lane_v32
-  isa_m10_u0_v32
-  isa_m10_u1_v32
-  isa_m10_u2_v32
+  isa_mdiv1023_d2_v32
+  isa_mdiv1023_d3_v32
+  isa_mrem1023_s_v32
+  isa_mdiv255_d2_v32
+  isa_mdiv255_d3_v32
+  isa_mdiv255_d4_v32
+  isa_mrem255_s_v32
+  isa_mdiv63_d2_v32
+  isa_mdiv63_d3_v32
+  isa_mdiv63_d4_v32
+  isa_mdiv63_d6_v32
+  isa_mrem63_s_v32
+  isa_mdiv15_d2_v32
+  isa_mdiv15_d3_v32
+  isa_mdiv15_d4_v32
+  isa_mdiv15_d6_v32
+  isa_mdiv15_d8_v32
+  isa_mrem15_s_v32
   isa_acc_norm1_sum_v32
-  isa_acc_norm1_q_v32.
+  isa_acc_norm1_q_v32
+  (* Proved 32-element block-SIMD ISA kernels *)
+  isa_b8_mdiv1023_d2
+  isa_b8_mdiv1023_d3
+  isa_b8_mrem1023_s
+  isa_b8_mdiv255_d2
+  isa_b8_mdiv255_d3
+  isa_b8_mdiv255_d4
+  isa_b8_mrem255_s
+  isa_b8_mdiv63_d2
+  isa_b8_mdiv63_d3
+  isa_b8_mdiv63_d4
+  isa_b8_mdiv63_d6
+  isa_b8_mrem63_s
+  isa_b8_mdiv15_d2
+  isa_b8_mdiv15_d3
+  isa_b8_mdiv15_d4
+  isa_b8_mdiv15_d6
+  isa_b8_mdiv15_d8
+  isa_b8_mrem15_s
+  isa_unpack_m9_i32_b32
+  isa_unpack_m9_b32
+  isa_unpack_m7_b32
+  isa_unpack_m5_b32
+  isa_unpack2_m3_b32
+  isa_unpack_m3_b32
+  isa_fwht32_b32
+  isa_rot_fx_exact_b8
+  isa_horner_step_b8
+  isa_quant_exact_finish_b8
+  isa_quant_exact_b3_b8
+  isa_quant_exact_b5_b8
+  isa_quant_exact_b7_b8
+  isa_quant_exact_b9_b8
+  isa_quant_signed_b8
+  isa_quant32_signed_b32
+  isa_pack_i32_to_i16_b32
+  isa_m9_to_i8_b32
+  isa_m9_add_scaled_b32
+  isa_scale_i16_b32
+  isa_add_i32_b32
+  isa_sub_i32_b32
+  isa_max_abs_b32
+  isa_wsum_v_m9_mac_b32
+  isa_sra_add_b32
+  isa_mac_i8_b8
+  isa_mac_m9_b8
+  isa_chunk_acc_b8
+  isa_hsum8_shr3_b8
+  isa_dot32_i16_i8_b32
+  isa_dot32_i16_b32.

@@ -86,19 +86,58 @@ static inline int32_t ptlf_ext_nth(int32_t idx, const int32_t * tbl, int32_t len
   return (idx >= 0 && idx < len) ? tbl[idx] : def;
 }
 
-static inline int32_t ptlf_ext_pTLF_BIAS16_Z(void) {
+/* UB-free 32-bit unsigned modular lane primitives matching u32_* in ptlf_pure_log.v */
+static inline int32_t ptlf_ext_u32_add(int32_t a, int32_t b) {
+  return (int32_t)((uint32_t)a + (uint32_t)b);
+}
+
+static inline int32_t ptlf_ext_u32_sub(int32_t a, int32_t b) {
+  return (int32_t)((uint32_t)a - (uint32_t)b);
+}
+
+static inline int32_t ptlf_ext_u32_mul(int32_t a, int32_t b) {
+  return (int32_t)((uint32_t)a * (uint32_t)b);
+}
+
+static inline int32_t ptlf_ext_u32_shr(int32_t a, int32_t n) {
+  if (n <= 0) return a;
+  if (n >= 32) return 0;
+  return (int32_t)((uint32_t)a >> (uint32_t)n);
+}
+
+static inline int32_t ptlf_ext_u32_div(int32_t a, int32_t b) {
+  if (b <= 0) return 0;
+  return (int32_t)((uint32_t)a / (uint32_t)b);
+}
+
+static inline int32_t ptlf_ext_u32_mod(int32_t a, int32_t b) {
+  if (b <= 0) return 0;
+  return (int32_t)((uint32_t)a % (uint32_t)b);
+}
+
+#ifndef PTLF_FINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define PTLF_FINLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define PTLF_FINLINE static __forceinline
+#else
+#define PTLF_FINLINE static inline
+#endif
+#endif
+
+PTLF_FINLINE int32_t ptlf_ext_pTLF_BIAS16_Z(void) {
   return INT32_C(16384);
 }
 
-static inline int32_t ptlf_ext_pTLF_CMAX16_Z(void) {
+PTLF_FINLINE int32_t ptlf_ext_pTLF_CMAX16_Z(void) {
   return INT32_C(32767);
 }
 
-static inline int32_t ptlf_ext_pTLF_CUTOFF_Z(void) {
+PTLF_FINLINE int32_t ptlf_ext_pTLF_CUTOFF_Z(void) {
   return INT32_C(14);
 }
 
-static inline int32_t ptlf_ext_p16_mul_r_z(int32_t r1, int32_t r2) {
+PTLF_FINLINE int32_t ptlf_ext_p16_mul_r_z(int32_t r1, int32_t r2) {
   if ((r1 == INT32_C(0)) || (r2 == INT32_C(0))) {
     return INT32_C(0);
   } else {
@@ -106,13 +145,13 @@ static inline int32_t ptlf_ext_p16_mul_r_z(int32_t r1, int32_t r2) {
   }
 }
 
-static inline int32_t ptlf_ext_mant_poly3(int32_t k) {
+PTLF_FINLINE int32_t ptlf_ext_mant_poly3(int32_t k) {
   const int32_t t1 = (ptlf_ext_zdiv((INT32_C(87) * k), INT32_C(256)) + INT32_C(388));
   const int32_t t2 = (ptlf_ext_zdiv((t1 * k), INT32_C(256)) + INT32_C(1244));
   return (INT32_C(2048) + ptlf_ext_zdiv(((t2 * k) + INT32_C(128)), INT32_C(256)));
 }
 
-static inline int32_t ptlf_ext_scale_down_binexp(int32_t s, int32_t d) {
+PTLF_FINLINE int32_t ptlf_ext_scale_down_binexp(int32_t s, int32_t d) {
   if (d < INT32_C(0)) {
     return s;
   } else {
@@ -131,11 +170,11 @@ static inline int32_t ptlf_ext_scale_down_binexp(int32_t s, int32_t d) {
   }
 }
 
-static inline int32_t ptlf_ext_inv_q_binexp(int32_t d) {
+PTLF_FINLINE int32_t ptlf_ext_inv_q_binexp(int32_t d) {
   return ptlf_ext_scale_down_binexp(INT32_C(2048), d);
 }
 
-static inline ptlf_ext_pair2_t ptlf_ext_acc_norm1(int32_t sum, int32_t q) {
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_acc_norm1(int32_t sum, int32_t q) {
   if (INT32_C(1048576) <= ptlf_ext_abs(sum)) {
     ptlf_ext_pair2_t _t0 = { ptlf_ext_asr((ptlf_ext_asr(sum, INT32_C(1)) * INT32_C(1113)), INT32_C(10)), (q + INT32_C(1)) };
     return _t0;
@@ -145,7 +184,7 @@ static inline ptlf_ext_pair2_t ptlf_ext_acc_norm1(int32_t sum, int32_t q) {
   }
 }
 
-static inline ptlf_ext_pair2_t ptlf_ext_acc_merge_vec_step(int32_t acc_sum, int32_t acc_q, int32_t cs, int32_t cq) {
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_acc_merge_vec_step(int32_t acc_sum, int32_t acc_q, int32_t cs, int32_t cq) {
   if (cs == INT32_C(0)) {
     ptlf_ext_pair2_t _t0 = { acc_sum, acc_q };
     return _t0;
@@ -165,7 +204,7 @@ static inline ptlf_ext_pair2_t ptlf_ext_acc_merge_vec_step(int32_t acc_sum, int3
   }
 }
 
-static inline ptlf_ext_pair4_t ptlf_ext_transpose4x4_hsum(int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t b0, int32_t b1, int32_t b2, int32_t b3, int32_t c0, int32_t c1, int32_t c2, int32_t c3, int32_t d0, int32_t d1, int32_t d2, int32_t d3) {
+PTLF_FINLINE ptlf_ext_pair4_t ptlf_ext_transpose4x4_hsum(int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t b0, int32_t b1, int32_t b2, int32_t b3, int32_t c0, int32_t c1, int32_t c2, int32_t c3, int32_t d0, int32_t d1, int32_t d2, int32_t d3) {
   ptlf_ext_pair2_t _t0 = { a0, b0 };
   ptlf_ext_pair3_t _t1 = { _t0, c0 };
   ptlf_ext_pair4_t _t2 = { _t1, d0 };
@@ -212,59 +251,63 @@ static inline ptlf_ext_pair4_t ptlf_ext_transpose4x4_hsum(int32_t a0, int32_t a1
   return _t14;
 }
 
-static inline int32_t ptlf_ext_rot32_quant_rec(int32_t max_abs) {
+PTLF_FINLINE int32_t ptlf_ext_rot32_quant_rec(int32_t max_abs) {
   return ptlf_ext_zdiv(((INT32_C(127) * INT32_C(32768)) + ptlf_ext_asr(max_abs, INT32_C(1))), max_abs);
 }
 
-static inline int32_t ptlf_ext_rot32_quant_mag(int32_t abs_x, int32_t rec0) {
+PTLF_FINLINE int32_t ptlf_ext_rot32_quant_mag(int32_t abs_x, int32_t rec0) {
   return ptlf_ext_min(INT32_C(127), ptlf_ext_asr(((abs_x * rec0) + INT32_C(16384)), INT32_C(15)));
 }
 
-static inline int32_t ptlf_ext_hmodes_corr_k(int32_t b) {
+PTLF_FINLINE int32_t ptlf_ext_hmodes_corr_k(int32_t b) {
   if (b <= INT32_C(3)) {
     return INT32_C(4);
   } else {
-    return INT32_C(0);
+    if (b <= INT32_C(5)) {
+      return INT32_C(2);
+    } else {
+      return INT32_C(0);
+    }
   }
 }
 
-static inline int32_t ptlf_ext_rUNGS16(void) {
+PTLF_FINLINE int32_t ptlf_ext_rUNGS16(void) {
   return INT32_C(256);
 }
 
-static inline int32_t ptlf_ext_bIAS16(void) {
+PTLF_FINLINE int32_t ptlf_ext_bIAS16(void) {
   return INT32_C(16384);
 }
 
-static inline int32_t ptlf_ext_sIGN16(void) {
+PTLF_FINLINE int32_t ptlf_ext_sIGN16(void) {
   return INT32_C(32768);
 }
 
-static inline int32_t ptlf_ext_cODE_MAX16(void) {
+PTLF_FINLINE int32_t ptlf_ext_cODE_MAX16(void) {
   return INT32_C(32767);
 }
 
-static inline int32_t ptlf_ext_p16_q(int32_t e) {
+PTLF_FINLINE int32_t ptlf_ext_p16_q(int32_t e) {
   return (ptlf_ext_zdiv((e + ptlf_ext_bIAS16()), ptlf_ext_rUNGS16()) - ptlf_ext_zdiv(ptlf_ext_bIAS16(), ptlf_ext_rUNGS16()));
 }
 
-static inline int32_t ptlf_ext_p16_k(int32_t e) {
+PTLF_FINLINE int32_t ptlf_ext_p16_k(int32_t e) {
   return (e - (ptlf_ext_p16_q(e) * ptlf_ext_rUNGS16()));
 }
 
-static inline int32_t ptlf_ext_code_r(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_code_r(int32_t c) {
   return (c & ptlf_ext_cODE_MAX16());
 }
 
-static inline int ptlf_ext_code_neg(int32_t c) {
+PTLF_FINLINE int ptlf_ext_code_neg(int32_t c) {
   return (!(((c & ptlf_ext_sIGN16()) == INT32_C(0))));
 }
 
-static inline int32_t ptlf_ext_div_rnd(int32_t num, int32_t den) {
+PTLF_FINLINE int32_t ptlf_ext_div_rnd(int32_t num, int32_t den) {
   return ptlf_ext_zdiv(((INT32_C(2) * num) + den), (INT32_C(2) * den));
 }
 
-static inline int32_t ptlf_ext_p16_neg(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_neg(int32_t c) {
   if (ptlf_ext_code_r(c) == INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -272,7 +315,7 @@ static inline int32_t ptlf_ext_p16_neg(int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_shift_rung(int32_t dq, int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_shift_rung(int32_t dq, int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if (r == INT32_C(0)) {
     return INT32_C(0);
@@ -287,7 +330,7 @@ static inline int32_t ptlf_ext_p16_shift_rung(int32_t dq, int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_had_trib_exp(int32_t k) {
+PTLF_FINLINE int32_t ptlf_ext_had_trib_exp(int32_t k) {
   if (k == INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -315,25 +358,25 @@ static inline int32_t ptlf_ext_had_trib_exp(int32_t k) {
   }
 }
 
-static inline int32_t ptlf_ext_m32_T2_STEP(void) {
+PTLF_FINLINE int32_t ptlf_ext_m32_T2_STEP(void) {
   return INT32_C(16);
 }
 
-static inline int32_t ptlf_ext_m32_levels(int32_t b) {
+PTLF_FINLINE int32_t ptlf_ext_m32_levels(int32_t b) {
   return (ptlf_ext_zpow(INT32_C(2), b) - INT32_C(1));
 }
 
-static inline int32_t ptlf_ext_m32_stride(int32_t b) {
+PTLF_FINLINE int32_t ptlf_ext_m32_stride(int32_t b) {
   return (ptlf_ext_m32_T2_STEP() * ptlf_ext_zpow(INT32_C(2), (INT32_C(7) - b)));
 }
 
-static inline int32_t ptlf_ext_m32_t2_pow(int32_t b, int32_t j) {
+PTLF_FINLINE int32_t ptlf_ext_m32_t2_pow(int32_t b, int32_t j) {
   return ((ptlf_ext_m32_levels(b) - j) * ptlf_ext_zpow(INT32_C(2), (INT32_C(7) - b)));
 }
 
 typedef struct { int m32_neg; int32_t m32_mag; } ptlf_ext_m32_elem_t;
 
-static inline ptlf_ext_m32_elem_t ptlf_ext_m32_quant_elem(int32_t b, int32_t s_B, int32_t c) {
+PTLF_FINLINE ptlf_ext_m32_elem_t ptlf_ext_m32_quant_elem(int32_t b, int32_t s_B, int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if ((s_B <= INT32_C(0)) || (r == INT32_C(0))) {
     ptlf_ext_m32_elem_t _t0 = { 0, INT32_C(0) };
@@ -352,7 +395,7 @@ static inline ptlf_ext_m32_elem_t ptlf_ext_m32_quant_elem(int32_t b, int32_t s_B
   }
 }
 
-static inline int32_t ptlf_ext_m32_dequant_elem(int32_t b, int32_t s_B, ptlf_ext_m32_elem_t q) {
+PTLF_FINLINE int32_t ptlf_ext_m32_dequant_elem(int32_t b, int32_t s_B, ptlf_ext_m32_elem_t q) {
   if ((s_B <= INT32_C(0)) || (q.m32_mag <= INT32_C(0))) {
     return INT32_C(0);
   } else {
@@ -368,11 +411,11 @@ static inline int32_t ptlf_ext_m32_dequant_elem(int32_t b, int32_t s_B, ptlf_ext
   }
 }
 
-static inline int32_t ptlf_ext_oNE16(void) {
+PTLF_FINLINE int32_t ptlf_ext_oNE16(void) {
   return ptlf_ext_bIAS16();
 }
 
-static inline int32_t ptlf_ext_p16_relu(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_relu(int32_t c) {
   if (ptlf_ext_code_neg(c)) {
     return INT32_C(0);
   } else {
@@ -380,7 +423,7 @@ static inline int32_t ptlf_ext_p16_relu(int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_sqrt(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_sqrt(int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if ((r == INT32_C(0)) || ptlf_ext_code_neg(c)) {
     return INT32_C(0);
@@ -399,7 +442,7 @@ static inline int32_t ptlf_ext_p16_sqrt(int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_rsqrt(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_rsqrt(int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if ((r == INT32_C(0)) || ptlf_ext_code_neg(c)) {
     return INT32_C(0);
@@ -418,11 +461,11 @@ static inline int32_t ptlf_ext_p16_rsqrt(int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_iNV_LN_T16(void) {
+PTLF_FINLINE int32_t ptlf_ext_iNV_LN_T16(void) {
   return INT32_C(16592);
 }
 
-static inline int ptlf_ext_p16_le_signed(int32_t a, int32_t b) {
+PTLF_FINLINE int ptlf_ext_p16_le_signed(int32_t a, int32_t b) {
   const int32_t ra = ptlf_ext_code_r(a);
   const int32_t rb = ptlf_ext_code_r(b);
   if (ra == INT32_C(0)) {
@@ -448,7 +491,7 @@ static inline int ptlf_ext_p16_le_signed(int32_t a, int32_t b) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_max_signed(int32_t a, int32_t b) {
+PTLF_FINLINE int32_t ptlf_ext_p16_max_signed(int32_t a, int32_t b) {
   if (ptlf_ext_p16_le_signed(a, b)) {
     return b;
   } else {
@@ -456,15 +499,15 @@ static inline int32_t ptlf_ext_p16_max_signed(int32_t a, int32_t b) {
   }
 }
 
-static inline int32_t ptlf_ext_mask_pos(int32_t x) {
+PTLF_FINLINE int32_t ptlf_ext_mask_pos(int32_t x) {
   return (((INT32_C(0) < x)) ? INT32_C(1) : INT32_C(0));
 }
 
-static inline int32_t ptlf_ext_bselect(int32_t m, int32_t a, int32_t b) {
+PTLF_FINLINE int32_t ptlf_ext_bselect(int32_t m, int32_t a, int32_t b) {
   return ((m * a) + ((INT32_C(1) - m) * b));
 }
 
-static inline int32_t ptlf_ext_m32_mixed_rel_prod(int32_t b_w, int32_t b_a, ptlf_ext_m32_elem_t qw, ptlf_ext_m32_elem_t qa) {
+PTLF_FINLINE int32_t ptlf_ext_m32_mixed_rel_prod(int32_t b_w, int32_t b_a, ptlf_ext_m32_elem_t qw, ptlf_ext_m32_elem_t qa) {
   const int32_t jw = qw.m32_mag;
   const int32_t ja = qa.m32_mag;
   const int32_t nz = (ptlf_ext_mask_pos(jw) * ptlf_ext_mask_pos(ja));
@@ -476,15 +519,15 @@ static inline int32_t ptlf_ext_m32_mixed_rel_prod(int32_t b_w, int32_t b_a, ptlf
   return (nz * signed_v);
 }
 
-static inline int32_t ptlf_ext_m10_BPW(void) {
-  return INT32_C(10);
+PTLF_FINLINE int32_t ptlf_ext_m9_BPW(void) {
+  return INT32_C(9);
 }
 
-static inline int32_t ptlf_ext_m10_WORDS_PER_BLK(void) {
+PTLF_FINLINE int32_t ptlf_ext_m9_WORDS_PER_BLK(void) {
   return INT32_C(11);
 }
 
-static inline int32_t ptlf_ext_repack_blk_idx(int32_t n_rows4, int32_t nb, int32_t r, int32_t b) {
+PTLF_FINLINE int32_t ptlf_ext_repack_blk_idx(int32_t n_rows4, int32_t nb, int32_t r, int32_t b) {
   if (r < n_rows4) {
     return ((((ptlf_ext_asr(r, INT32_C(2)) * nb) + b) * INT32_C(4)) + (r & INT32_C(3)));
   } else {
@@ -492,11 +535,19 @@ static inline int32_t ptlf_ext_repack_blk_idx(int32_t n_rows4, int32_t nb, int32
   }
 }
 
-static inline int32_t ptlf_ext_select_corr_k(int enable_corr, int32_t b) {
-  if (enable_corr && (b <= INT32_C(3))) {
-    return INT32_C(4);
-  } else {
+PTLF_FINLINE int32_t ptlf_ext_select_corr_k(int enable_corr, int32_t b) {
+  if (!(enable_corr)) {
     return INT32_C(0);
+  } else {
+    if (b <= INT32_C(3)) {
+      return INT32_C(4);
+    } else {
+      if (b <= INT32_C(5)) {
+        return INT32_C(2);
+      } else {
+        return INT32_C(0);
+      }
+    }
   }
 }
 
@@ -519,7 +570,7 @@ static const int32_t ptlf_ext_tbl_p16_mant_vals[256] = {
   INT32_C(3626), INT32_C(3635), INT32_C(3643), INT32_C(3652), INT32_C(3661), INT32_C(3670), INT32_C(3678), INT32_C(3687), INT32_C(3696), INT32_C(3705), INT32_C(3713), INT32_C(3722), INT32_C(3731), INT32_C(3740), INT32_C(3749), INT32_C(3758)
 };
 
-static inline const int32_t * ptlf_ext_p16_mant_vals(void) {
+PTLF_FINLINE const int32_t * ptlf_ext_p16_mant_vals(void) {
   return ptlf_ext_tbl_p16_mant_vals;
 }
 
@@ -527,7 +578,7 @@ static const int32_t ptlf_ext_tbl_p16_inv_q_vals[14] = {
   INT32_C(2048), INT32_C(1113), INT32_C(605), INT32_C(329), INT32_C(179), INT32_C(97), INT32_C(53), INT32_C(29), INT32_C(16), INT32_C(9), INT32_C(5), INT32_C(3), INT32_C(1), INT32_C(1)
 };
 
-static inline const int32_t * ptlf_ext_p16_inv_q_vals(void) {
+PTLF_FINLINE const int32_t * ptlf_ext_p16_inv_q_vals(void) {
   return ptlf_ext_tbl_p16_inv_q_vals;
 }
 
@@ -561,19 +612,19 @@ static const int32_t ptlf_ext_tbl_p16_k_lut_vals[430] = {
   INT32_C(250), INT32_C(251), INT32_C(251), INT32_C(251), INT32_C(252), INT32_C(252), INT32_C(253), INT32_C(253), INT32_C(254), INT32_C(254), INT32_C(255), INT32_C(255), INT32_C(255), INT32_C(255)
 };
 
-static inline const int32_t * ptlf_ext_p16_k_lut_vals(void) {
+PTLF_FINLINE const int32_t * ptlf_ext_p16_k_lut_vals(void) {
   return ptlf_ext_tbl_p16_k_lut_vals;
 }
 
-static inline int32_t ptlf_ext_mant_at(int32_t k) {
+PTLF_FINLINE int32_t ptlf_ext_mant_at(int32_t k) {
   return ptlf_ext_nth(ptlf_ext_z_to_nat(k), ptlf_ext_tbl_p16_mant_vals, INT32_C(256), INT32_C(2048));
 }
 
-static inline int32_t ptlf_ext_inv_q_at(int32_t d) {
+PTLF_FINLINE int32_t ptlf_ext_inv_q_at(int32_t d) {
   return ptlf_ext_nth(ptlf_ext_z_to_nat(d), ptlf_ext_tbl_p16_inv_q_vals, INT32_C(14), INT32_C(0));
 }
 
-static inline int32_t ptlf_ext_k_lut_at(int32_t i) {
+PTLF_FINLINE int32_t ptlf_ext_k_lut_at(int32_t i) {
   return ptlf_ext_nth(ptlf_ext_z_to_nat(i), ptlf_ext_tbl_p16_k_lut_vals, INT32_C(430), INT32_C(0));
 }
 
@@ -582,7 +633,7 @@ static const int32_t ptlf_ext_tbl_trib_seq_vals[20] = {
   INT32_C(3136), INT32_C(5768), INT32_C(10609), INT32_C(19513)
 };
 
-static inline const int32_t * ptlf_ext_trib_seq_vals(void) {
+PTLF_FINLINE const int32_t * ptlf_ext_trib_seq_vals(void) {
   return ptlf_ext_tbl_trib_seq_vals;
 }
 
@@ -592,27 +643,27 @@ static const int32_t ptlf_ext_tbl_trib_sub_q2_vals[33] = {
   INT32_C(78052)
 };
 
-static inline const int32_t * ptlf_ext_trib_sub_q2_vals(void) {
+PTLF_FINLINE const int32_t * ptlf_ext_trib_sub_q2_vals(void) {
   return ptlf_ext_tbl_trib_sub_q2_vals;
 }
 
-static inline int32_t ptlf_ext_tRIB_M18(void) {
+PTLF_FINLINE int32_t ptlf_ext_tRIB_M18(void) {
   return INT32_C(10609);
 }
 
-static inline int32_t ptlf_ext_tRIB_M19(void) {
+PTLF_FINLINE int32_t ptlf_ext_tRIB_M19(void) {
   return INT32_C(19513);
 }
 
-static inline int32_t ptlf_ext_tRIB_ONE_N(void) {
+PTLF_FINLINE int32_t ptlf_ext_tRIB_ONE_N(void) {
   return INT32_C(450203524);
 }
 
-static inline int32_t ptlf_ext_tRIB_HI_N(void) {
+PTLF_FINLINE int32_t ptlf_ext_tRIB_HI_N(void) {
   return INT32_C(828053668);
 }
 
-static inline int32_t ptlf_ext_trib_at(int32_t idx) {
+PTLF_FINLINE int32_t ptlf_ext_trib_at(int32_t idx) {
   if (idx < INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -620,7 +671,7 @@ static inline int32_t ptlf_ext_trib_at(int32_t idx) {
   }
 }
 
-static inline int32_t ptlf_ext_trib_mant_q2(int32_t k) {
+PTLF_FINLINE int32_t ptlf_ext_trib_mant_q2(int32_t k) {
   const int32_t idx = ptlf_ext_asr(k, INT32_C(3));
   const int32_t rem = (k & INT32_C(7));
   const int32_t y0 = ptlf_ext_nth(ptlf_ext_z_to_nat(idx), ptlf_ext_tbl_trib_sub_q2_vals, INT32_C(33), INT32_C(42436));
@@ -628,7 +679,7 @@ static inline int32_t ptlf_ext_trib_mant_q2(int32_t k) {
   return (y0 + ptlf_ext_asr((((y1 - y0) * rem) + INT32_C(4)), INT32_C(3)));
 }
 
-static inline ptlf_ext_pair2_t ptlf_ext_trib_norm_down_loop(int32_t fuel, int32_t num, int32_t q) {
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_trib_norm_down_loop(int32_t fuel, int32_t num, int32_t q) {
   if (fuel == INT32_C(0)) {
     ptlf_ext_pair2_t _t0 = { num, q };
     return _t0;
@@ -644,7 +695,7 @@ static inline ptlf_ext_pair2_t ptlf_ext_trib_norm_down_loop(int32_t fuel, int32_
   }
 }
 
-static inline int32_t ptlf_ext_trib_find_sub_idx(int32_t s) {
+PTLF_FINLINE int32_t ptlf_ext_trib_find_sub_idx(int32_t s) {
   const int32_t i0 = (((ptlf_ext_nth(INT32_C(16), ptlf_ext_tbl_trib_sub_q2_vals, INT32_C(33), INT32_C(0)) <= s)) ? (INT32_C(16)) : (INT32_C(0)));
   const int32_t i1 = (((ptlf_ext_nth(ptlf_ext_z_to_nat((i0 + INT32_C(8))), ptlf_ext_tbl_trib_sub_q2_vals, INT32_C(33), INT32_C(0)) <= s)) ? ((i0 + INT32_C(8))) : (i0));
   const int32_t i2 = (((ptlf_ext_nth(ptlf_ext_z_to_nat((i1 + INT32_C(4))), ptlf_ext_tbl_trib_sub_q2_vals, INT32_C(33), INT32_C(0)) <= s)) ? ((i1 + INT32_C(4))) : (i1));
@@ -656,7 +707,7 @@ static inline int32_t ptlf_ext_trib_find_sub_idx(int32_t s) {
   }
 }
 
-static inline int32_t ptlf_ext_trib_encode_q2(int32_t num, int32_t q_base) {
+PTLF_FINLINE int32_t ptlf_ext_trib_encode_q2(int32_t num, int32_t q_base) {
   if (ptlf_ext_tRIB_HI_N() <= num) {
     const int32_t s_raw = ptlf_ext_zdiv((num + ptlf_ext_asr(ptlf_ext_tRIB_M19(), INT32_C(1))), ptlf_ext_tRIB_M19());
     const int32_t q = (q_base + INT32_C(1));
@@ -682,7 +733,7 @@ static inline int32_t ptlf_ext_trib_encode_q2(int32_t num, int32_t q_base) {
   }
 }
 
-static inline int32_t ptlf_ext_trib_diff_num2(int32_t diff) {
+PTLF_FINLINE int32_t ptlf_ext_trib_diff_num2(int32_t diff) {
   if (diff <= INT32_C(0)) {
     return ptlf_ext_tRIB_ONE_N();
   } else {
@@ -692,7 +743,7 @@ static inline int32_t ptlf_ext_trib_diff_num2(int32_t diff) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_log1p_part(int32_t diff) {
+PTLF_FINLINE int32_t ptlf_ext_p16_log1p_part(int32_t diff) {
   if (INT32_C(2848) <= diff) {
     return INT32_C(0);
   } else {
@@ -705,7 +756,7 @@ static inline int32_t ptlf_ext_p16_log1p_part(int32_t diff) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_log1m_part(int32_t diff) {
+PTLF_FINLINE int32_t ptlf_ext_p16_log1m_part(int32_t diff) {
   if (diff <= INT32_C(0)) {
     return ptlf_ext_cODE_MAX16();
   } else {
@@ -727,7 +778,7 @@ static inline int32_t ptlf_ext_p16_log1m_part(int32_t diff) {
   }
 }
 
-static inline ptlf_ext_pair2_t ptlf_ext_enc_hi_loop(int32_t fuel, int32_t q_out, int32_t s) {
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_enc_hi_loop(int32_t fuel, int32_t q_out, int32_t s) {
   if (fuel == INT32_C(0)) {
     ptlf_ext_pair2_t _t0 = { q_out, s };
     return _t0;
@@ -743,7 +794,7 @@ static inline ptlf_ext_pair2_t ptlf_ext_enc_hi_loop(int32_t fuel, int32_t q_out,
   }
 }
 
-static inline ptlf_ext_pair2_t ptlf_ext_enc_lo_loop(int32_t fuel, int32_t q_out, int32_t s) {
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_enc_lo_loop(int32_t fuel, int32_t q_out, int32_t s) {
   if (fuel == INT32_C(0)) {
     ptlf_ext_pair2_t _t0 = { q_out, s };
     return _t0;
@@ -764,7 +815,7 @@ static inline ptlf_ext_pair2_t ptlf_ext_enc_lo_loop(int32_t fuel, int32_t q_out,
   }
 }
 
-static inline int32_t ptlf_ext_p16_encode_mant_z(int neg, int32_t q_out, int32_t s) {
+PTLF_FINLINE int32_t ptlf_ext_p16_encode_mant_z(int neg, int32_t q_out, int32_t s) {
   if (s <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -791,7 +842,7 @@ static inline int32_t ptlf_ext_p16_encode_mant_z(int neg, int32_t q_out, int32_t
   }
 }
 
-static inline int32_t ptlf_ext_p16_combine_ge_z(int neg1, int32_t r1, int same, int32_t r2) {
+PTLF_FINLINE int32_t ptlf_ext_p16_combine_ge_z(int neg1, int32_t r1, int same, int32_t r2) {
   const int32_t diff = (r1 - r2);
   if ((!(same)) && (diff == INT32_C(0))) {
     return INT32_C(0);
@@ -828,7 +879,7 @@ static inline int32_t ptlf_ext_p16_combine_ge_z(int neg1, int32_t r1, int same, 
   }
 }
 
-static inline int32_t ptlf_ext_p16_add_z(int32_t c1, int32_t c2) {
+PTLF_FINLINE int32_t ptlf_ext_p16_add_z(int32_t c1, int32_t c2) {
   const int32_t r1 = ptlf_ext_code_r(c1);
   const int32_t r2 = ptlf_ext_code_r(c2);
   if (r1 == INT32_C(0)) {
@@ -853,11 +904,11 @@ static inline int32_t ptlf_ext_p16_add_z(int32_t c1, int32_t c2) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_sub_z(int32_t c1, int32_t c2) {
+PTLF_FINLINE int32_t ptlf_ext_p16_sub_z(int32_t c1, int32_t c2) {
   return ptlf_ext_p16_add_z(c1, ptlf_ext_p16_neg(c2));
 }
 
-static inline int32_t ptlf_ext_p16_mul_z(int32_t c1, int32_t c2) {
+PTLF_FINLINE int32_t ptlf_ext_p16_mul_z(int32_t c1, int32_t c2) {
   const int32_t r1 = ptlf_ext_code_r(c1);
   const int32_t r2 = ptlf_ext_code_r(c2);
   if ((r1 == INT32_C(0)) || (r2 == INT32_C(0))) {
@@ -874,7 +925,7 @@ static inline int32_t ptlf_ext_p16_mul_z(int32_t c1, int32_t c2) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_div_z(int32_t c1, int32_t c2) {
+PTLF_FINLINE int32_t ptlf_ext_p16_div_z(int32_t c1, int32_t c2) {
   const int32_t r1 = ptlf_ext_code_r(c1);
   const int32_t r2 = ptlf_ext_code_r(c2);
   if ((r1 == INT32_C(0)) || (r2 == INT32_C(0))) {
@@ -891,7 +942,7 @@ static inline int32_t ptlf_ext_p16_div_z(int32_t c1, int32_t c2) {
   }
 }
 
-static inline int32_t ptlf_ext_exp_mul_loop(int32_t n0, int32_t mval) {
+PTLF_FINLINE int32_t ptlf_ext_exp_mul_loop(int32_t n0, int32_t mval) {
   if (n0 == INT32_C(0)) {
     return mval;
   } else {
@@ -900,7 +951,7 @@ static inline int32_t ptlf_ext_exp_mul_loop(int32_t n0, int32_t mval) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_exp_z(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_exp_z(int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if (r == INT32_C(0)) {
     return ptlf_ext_oNE16();
@@ -943,19 +994,19 @@ static inline int32_t ptlf_ext_p16_exp_z(int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_sig_z(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_sig_z(int32_t c) {
   return ptlf_ext_p16_div_z(ptlf_ext_oNE16(), ptlf_ext_p16_add_z(ptlf_ext_oNE16(), ptlf_ext_p16_exp_z(ptlf_ext_p16_neg(c))));
 }
 
-static inline int32_t ptlf_ext_p16_silu_z(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_silu_z(int32_t c) {
   return ptlf_ext_p16_mul_z(c, ptlf_ext_p16_sig_z(c));
 }
 
-static inline int32_t ptlf_ext_p16_swiglu_z(int32_t g, int32_t u) {
+PTLF_FINLINE int32_t ptlf_ext_p16_swiglu_z(int32_t g, int32_t u) {
   return ptlf_ext_p16_mul_z(ptlf_ext_p16_silu_z(g), u);
 }
 
-static inline ptlf_ext_pair2_t ptlf_ext_of_pos_s_loop(int32_t fuel, int32_t q, int32_t s) {
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_of_pos_s_loop(int32_t fuel, int32_t q, int32_t s) {
   if (fuel == INT32_C(0)) {
     ptlf_ext_pair2_t _t0 = { q, s };
     return _t0;
@@ -970,7 +1021,7 @@ static inline ptlf_ext_pair2_t ptlf_ext_of_pos_s_loop(int32_t fuel, int32_t q, i
   }
 }
 
-static inline int32_t ptlf_ext_p16_of_pos_int_z(int32_t n0) {
+PTLF_FINLINE int32_t ptlf_ext_p16_of_pos_int_z(int32_t n0) {
   if (n0 <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -985,7 +1036,7 @@ static inline int32_t ptlf_ext_p16_of_pos_int_z(int32_t n0) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_ln_z(int32_t c) {
+PTLF_FINLINE int32_t ptlf_ext_p16_ln_z(int32_t c) {
   const int32_t r = ptlf_ext_code_r(c);
   if (r == INT32_C(0)) {
     return (ptlf_ext_sIGN16() | ptlf_ext_cODE_MAX16());
@@ -1005,7 +1056,7 @@ static inline int32_t ptlf_ext_p16_ln_z(int32_t c) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_softplus_z(int32_t x) {
+PTLF_FINLINE int32_t ptlf_ext_p16_softplus_z(int32_t x) {
   if (ptlf_ext_code_r(x) == INT32_C(0)) {
     return ptlf_ext_p16_ln_z(ptlf_ext_p16_of_pos_int_z(INT32_C(2)));
   } else {
@@ -1017,11 +1068,11 @@ static inline int32_t ptlf_ext_p16_softplus_z(int32_t x) {
   }
 }
 
-static inline int32_t ptlf_ext_p16_inv_sqrt_dim_z(int32_t d) {
+PTLF_FINLINE int32_t ptlf_ext_p16_inv_sqrt_dim_z(int32_t d) {
   return ptlf_ext_p16_rsqrt(ptlf_ext_p16_of_pos_int_z(d));
 }
 
-static inline int32_t ptlf_ext_had_trib_corr_z(int32_t k) {
+PTLF_FINLINE int32_t ptlf_ext_had_trib_corr_z(int32_t k) {
   if (k == INT32_C(0)) {
     return INT32_C(16384);
   } else {
@@ -1045,31 +1096,35 @@ static inline int32_t ptlf_ext_had_trib_corr_z(int32_t k) {
   }
 }
 
-static inline int32_t ptlf_ext_ptlf_select_bpw_z(int32_t b_user, int32_t rank, int32_t role) {
-  if ((!((rank == INT32_C(2)))) || (!((role == INT32_C(7))))) {
-    return INT32_C(10);
+PTLF_FINLINE int32_t ptlf_ext_clamp_odd_bpw(int32_t b) {
+  if (b <= INT32_C(4)) {
+    return INT32_C(3);
   } else {
-    if (b_user < INT32_C(2)) {
-      return INT32_C(2);
+    if (b <= INT32_C(6)) {
+      return INT32_C(5);
     } else {
-      if (INT32_C(8) < b_user) {
-        return INT32_C(8);
+      if (b <= INT32_C(8)) {
+        return INT32_C(7);
       } else {
-        return b_user;
+        return INT32_C(9);
       }
     }
   }
 }
 
-static inline int32_t ptlf_ext_m_lin_levels(int32_t b) {
-  if (INT32_C(10) <= b) {
-    return INT32_C(511);
+PTLF_FINLINE int32_t ptlf_ext_ptlf_select_bpw_z(int32_t b_user, int32_t rank, int32_t role) {
+  if ((!((rank == INT32_C(2)))) || (!((role == INT32_C(7))))) {
+    return INT32_C(9);
   } else {
-    return (ptlf_ext_lsl(INT32_C(1), b) - INT32_C(1));
+    return ptlf_ext_clamp_odd_bpw(b_user);
   }
 }
 
-static inline int32_t ptlf_ext_m_quant_lin_mag(int32_t b, int32_t max_abs, int32_t abs_x) {
+PTLF_FINLINE int32_t ptlf_ext_m_lin_levels(int32_t b) {
+  return (ptlf_ext_lsl(INT32_C(1), b) - INT32_C(1));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_quant_lin_mag(int32_t b, int32_t max_abs, int32_t abs_x) {
   if (max_abs <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -1079,7 +1134,7 @@ static inline int32_t ptlf_ext_m_quant_lin_mag(int32_t b, int32_t max_abs, int32
   }
 }
 
-static inline int32_t ptlf_ext_m_quant_lin_rec(int32_t b, int32_t max_abs) {
+PTLF_FINLINE int32_t ptlf_ext_m_quant_lin_rec(int32_t b, int32_t max_abs) {
   if (max_abs <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -1087,51 +1142,116 @@ static inline int32_t ptlf_ext_m_quant_lin_rec(int32_t b, int32_t max_abs) {
   }
 }
 
-static inline int32_t ptlf_ext_m_quant_lin_mag_rec(int32_t lvls, int32_t abs_x, int32_t rec0) {
+PTLF_FINLINE int32_t ptlf_ext_m_quant_lin_mag_rec(int32_t lvls, int32_t abs_x, int32_t rec0) {
   return ptlf_ext_min(lvls, ptlf_ext_asr(((abs_x * rec0) + INT32_C(131072)), INT32_C(18)));
 }
 
-static inline int32_t ptlf_ext_m_dot_norm_shift(int32_t b, int32_t dot) {
-  if (b < INT32_C(6)) {
-    return ptlf_ext_lsl(dot, (INT32_C(6) - b));
+PTLF_FINLINE int32_t ptlf_ext_m_rot_fx_exact(int32_t q_max_u, int32_t c) {
+  const int32_t r = ptlf_ext_code_r(c);
+  if (r == INT32_C(0)) {
+    return INT32_C(0);
   } else {
-    if (b == INT32_C(6)) {
-      return dot;
+    const int32_t d = (q_max_u - ptlf_ext_asr(r, INT32_C(8)));
+    if (d < INT32_C(0)) {
+      return INT32_C(0);
     } else {
-      return ptlf_ext_asr((dot + ptlf_ext_lsl(INT32_C(1), (b - INT32_C(7)))), (b - INT32_C(6)));
-    }
-  }
-}
-
-static inline int32_t ptlf_ext_m_dot_had5_scale(int32_t b) {
-  if (b == INT32_C(2)) {
-    return INT32_C(16587);
-  } else {
-    if (b == INT32_C(3)) {
-      return INT32_C(16522);
-    } else {
-      if (b == INT32_C(4)) {
-        return INT32_C(16493);
+      if (INT32_C(15) <= d) {
+        return INT32_C(0);
       } else {
-        if (b == INT32_C(5)) {
-          return INT32_C(16479);
+        const int32_t mag = (ptlf_ext_trib_at((INT32_C(16) - d)) * ptlf_ext_mant_at((r & INT32_C(255))));
+        if (ptlf_ext_code_neg(c)) {
+          return (-(mag));
         } else {
-          if (b == INT32_C(6)) {
-            return INT32_C(16472);
-          } else {
-            if (b == INT32_C(7)) {
-              return INT32_C(16469);
-            } else {
-              return INT32_C(16467);
-            }
-          }
+          return mag;
         }
       }
     }
   }
 }
 
-static inline int32_t ptlf_ext_m32_lin_level_i8(int32_t b, int32_t mag) {
+PTLF_FINLINE int32_t ptlf_ext_m_mul_32_div_49(int32_t x) {
+  return ((ptlf_ext_zdiv(x, INT32_C(49)) * INT32_C(32)) + ptlf_ext_div_rnd((ptlf_ext_zmod(x, INT32_C(49)) * INT32_C(32)), INT32_C(49)));
+}
+
+PTLF_FINLINE ptlf_ext_pair2_t ptlf_ext_horner_ones_divmod(int32_t n0, int32_t a, int32_t m, int32_t q, int32_t r) {
+  if (n0 == INT32_C(0)) {
+    ptlf_ext_pair2_t _t0 = { q, r };
+    return _t0;
+  } else {
+    const int32_t n_p = (n0 - INT32_C(1));
+    const int32_t s = ((INT32_C(2) * r) + a);
+    if ((INT32_C(2) * m) <= s) {
+      return ptlf_ext_horner_ones_divmod(n_p, a, m, ((INT32_C(2) * q) + INT32_C(2)), (s - (INT32_C(2) * m)));
+    } else {
+      if (m <= s) {
+        return ptlf_ext_horner_ones_divmod(n_p, a, m, ((INT32_C(2) * q) + INT32_C(1)), (s - m));
+      } else {
+        return ptlf_ext_horner_ones_divmod(n_p, a, m, (INT32_C(2) * q), s);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_quant_lin_exact(int32_t b, int32_t abs_x, int32_t max_abs) {
+  if (max_abs <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    const int32_t lvls = ptlf_ext_m_lin_levels(b);
+    if (max_abs <= abs_x) {
+      return lvls;
+    } else {
+      const ptlf_ext_pair2_t _t0 = ptlf_ext_horner_ones_divmod(ptlf_ext_z_to_nat(b), abs_x, max_abs, INT32_C(0), INT32_C(0));
+      const int32_t q = _t0.fst;
+      const int32_t r = _t0.snd;
+      const int32_t q_rnd = (((max_abs <= (INT32_C(2) * r))) ? ((q + INT32_C(1))) : (q));
+      return ptlf_ext_min(lvls, q_rnd);
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_recon_lin_exact(int32_t lvls, int32_t qv, int32_t max_abs) {
+  if (lvls <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    const int32_t aq = ptlf_ext_abs(qv);
+    const int32_t mag = ((ptlf_ext_zdiv(max_abs, lvls) * aq) + ptlf_ext_div_rnd((ptlf_ext_zmod(max_abs, lvls) * aq), lvls));
+    if (qv < INT32_C(0)) {
+      return (-(mag));
+    } else {
+      return mag;
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_dot_norm_shift(int32_t b, int32_t dot) {
+  if (b < INT32_C(5)) {
+    return ptlf_ext_lsl(dot, (INT32_C(5) - b));
+  } else {
+    if (b == INT32_C(5)) {
+      return dot;
+    } else {
+      return ptlf_ext_asr((dot + ptlf_ext_lsl(INT32_C(1), (b - INT32_C(6)))), (b - INT32_C(5)));
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_dot_had5_scale(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return INT32_C(16522);
+  } else {
+    if (b <= INT32_C(5)) {
+      return INT32_C(16479);
+    } else {
+      if (b <= INT32_C(7)) {
+        return INT32_C(16469);
+      } else {
+        return INT32_C(16467);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m32_lin_level_i8(int32_t b, int32_t mag) {
   const int32_t lvls = ptlf_ext_m32_levels(b);
   if (mag <= INT32_C(0)) {
     return INT32_C(0);
@@ -1144,15 +1264,16 @@ static inline int32_t ptlf_ext_m32_lin_level_i8(int32_t b, int32_t mag) {
   }
 }
 
-static inline int32_t ptlf_ext_m_lin_i8_from_m8(int32_t mag) {
-  return ptlf_ext_div_rnd((mag * INT32_C(127)), INT32_C(255));
+PTLF_FINLINE int32_t ptlf_ext_m_lin_i8_from_m9(int32_t mag) {
+  return ptlf_ext_div_rnd((mag * INT32_C(127)), INT32_C(511));
 }
 
-static inline int32_t ptlf_ext_m_lin_i8_fast(int32_t mag) {
-  return ptlf_ext_asr(((((mag * INT32_C(127)) + INT32_C(127)) * INT32_C(257)) + INT32_C(257)), INT32_C(16));
+PTLF_FINLINE int32_t ptlf_ext_m_lin_i8_fast(int32_t mag) {
+  const int32_t w = ((mag * INT32_C(127)) + INT32_C(255));
+  return ptlf_ext_asr(((w + ptlf_ext_asr(w, INT32_C(9))) + INT32_C(1)), INT32_C(9));
 }
 
-static inline int32_t ptlf_ext_m_rel_scale_q12(int32_t q_max_u, int32_t sc) {
+PTLF_FINLINE int32_t ptlf_ext_m_rel_scale_q12(int32_t q_max_u, int32_t sc) {
   const int32_t r = ptlf_ext_code_r(sc);
   if (r == INT32_C(0)) {
     return INT32_C(0);
@@ -1161,31 +1282,45 @@ static inline int32_t ptlf_ext_m_rel_scale_q12(int32_t q_max_u, int32_t sc) {
   }
 }
 
-static inline int32_t ptlf_ext_m_mulhrs_s16(int32_t a, int32_t b) {
-  return ptlf_ext_asr(((a * b) + INT32_C(16384)), INT32_C(15));
-}
-
-static inline int32_t ptlf_ext_m_q8_chunk_len(int32_t b) {
-  if (b <= INT32_C(7)) {
-    return INT32_C(16);
+PTLF_FINLINE int32_t ptlf_ext_m_rel_scale_q12_exact(int32_t q_max_u, int32_t sc) {
+  const int32_t r = ptlf_ext_code_r(sc);
+  if (r == INT32_C(0)) {
+    return INT32_C(0);
   } else {
-    if (b <= INT32_C(8)) {
-      return INT32_C(4);
+    const int32_t d = (q_max_u - ptlf_ext_asr(r, INT32_C(8)));
+    if (d < INT32_C(0)) {
+      return INT32_C(0);
     } else {
-      return INT32_C(2);
+      if (INT32_C(15) <= d) {
+        return INT32_C(0);
+      } else {
+        return ptlf_ext_div_rnd((INT32_C(2) * (ptlf_ext_trib_at((INT32_C(16) - d)) * ptlf_ext_mant_at((r & INT32_C(255))))), INT32_C(3136));
+      }
     }
   }
 }
 
-static inline int32_t ptlf_ext_m_q8_dot_shift(int32_t b) {
-  if (b <= INT32_C(10)) {
-    return INT32_C(0);
+PTLF_FINLINE int32_t ptlf_ext_m_mulhrs_s16(int32_t a, int32_t b) {
+  return ptlf_ext_asr(((a * b) + INT32_C(16384)), INT32_C(15));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_q8_chunk_len(int32_t b) {
+  if (b <= INT32_C(7)) {
+    return INT32_C(16);
   } else {
-    return (b - INT32_C(8));
+    return INT32_C(2);
   }
 }
 
-static inline int32_t ptlf_ext_m_q8_chunk_shift(int32_t b, int32_t nb) {
+PTLF_FINLINE int32_t ptlf_ext_m_q8_dot_shift(int32_t b) {
+  if (b <= INT32_C(7)) {
+    return INT32_C(0);
+  } else {
+    return INT32_C(1);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_q8_chunk_shift(int32_t b, int32_t nb) {
   const int32_t clen = ptlf_ext_m_q8_chunk_len(b);
   const int32_t n_chunks = ptlf_ext_zdiv(((nb + clen) - INT32_C(1)), clen);
   if (n_chunks <= INT32_C(1)) {
@@ -1207,83 +1342,176 @@ static inline int32_t ptlf_ext_m_q8_chunk_shift(int32_t b, int32_t nb) {
   }
 }
 
-static inline int32_t ptlf_ext_m_q8_had_r_off(int32_t b) {
-  if (b == INT32_C(2)) {
-    return INT32_C(-2417);
+PTLF_FINLINE int32_t ptlf_ext_m_q8_had_r_off(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return INT32_C(-2772);
   } else {
-    if (b == INT32_C(3)) {
-      return INT32_C(-2772);
+    if (b <= INT32_C(5)) {
+      return INT32_C(-3398);
     } else {
-      if (b == INT32_C(4)) {
-        return INT32_C(-3093);
+      if (b <= INT32_C(7)) {
+        return INT32_C(-3990);
       } else {
-        if (b == INT32_C(5)) {
-          return INT32_C(-3398);
-        } else {
-          if (b == INT32_C(6)) {
-            return INT32_C(-3696);
-          } else {
-            if (b == INT32_C(7)) {
-              return INT32_C(-3990);
-            } else {
-              if (b == INT32_C(8)) {
-                return INT32_C(-4576);
-              } else {
-                return INT32_C(-4868);
-              }
-            }
-          }
-        }
+        return INT32_C(-4869);
       }
     }
   }
 }
 
-static inline int32_t ptlf_ext_m10_enc_lane(int32_t q) {
-  return (q & INT32_C(1023));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_width(int32_t b) {
+  return (b + INT32_C(1));
 }
 
-static inline int32_t ptlf_ext_m10_dec_lane(int32_t u) {
-  return (((u & INT32_C(1023)) ^ INT32_C(512)) - INT32_C(512));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_radix(int32_t b) {
+  return ((INT32_C(2) * ptlf_ext_m_lin_levels(b)) + INT32_C(1));
 }
 
-static inline int32_t ptlf_ext_m10_pack3_u32(int32_t q0, int32_t q1, int32_t q2) {
-  return ((ptlf_ext_m10_enc_lane(q0) + ptlf_ext_lsl(ptlf_ext_m10_enc_lane(q1), INT32_C(10))) + ptlf_ext_lsl(ptlf_ext_m10_enc_lane(q2), INT32_C(20)));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_arity(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return INT32_C(8);
+  } else {
+    if (b <= INT32_C(5)) {
+      return INT32_C(5);
+    } else {
+      if (b <= INT32_C(7)) {
+        return INT32_C(4);
+      } else {
+        return INT32_C(3);
+      }
+    }
+  }
 }
 
-static inline int32_t ptlf_ext_m10_unpack0(int32_t w) {
-  return (((w & INT32_C(1023)) ^ INT32_C(512)) - INT32_C(512));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_words_per_blk(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return INT32_C(4);
+  } else {
+    if (b <= INT32_C(5)) {
+      return INT32_C(7);
+    } else {
+      if (b <= INT32_C(7)) {
+        return INT32_C(8);
+      } else {
+        return INT32_C(11);
+      }
+    }
+  }
 }
 
-static inline int32_t ptlf_ext_m10_unpack1(int32_t w) {
-  return ptlf_ext_m10_dec_lane(ptlf_ext_asr(w, INT32_C(10)));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_enc_coeff(int32_t lvls, int32_t q) {
+  return (q + lvls);
 }
 
-static inline int32_t ptlf_ext_m10_unpack2(int32_t w) {
-  return ptlf_ext_m10_dec_lane(ptlf_ext_asr(w, INT32_C(20)));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_dec_coeff(int32_t lvls, int32_t c) {
+  return (c - lvls);
 }
 
-static inline int32_t ptlf_ext_m_attn_v_r_bias(int32_t q_pv) {
-  return ((q_pv * INT32_C(256)) - INT32_C(2328));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_horner_step(int32_t r, int32_t acc, int32_t c) {
+  return ptlf_ext_u32_add(ptlf_ext_u32_mul(acc, r), c);
 }
 
-static inline int32_t ptlf_ext_m_corr_r_off(void) {
-  return INT32_C(-1661);
+PTLF_FINLINE int32_t ptlf_ext_m_poly_pack3(int32_t b, int32_t q0, int32_t q1, int32_t q2) {
+  const int32_t lv = ptlf_ext_m_lin_levels(b);
+  const int32_t r = ((INT32_C(2) * lv) + INT32_C(1));
+  const int32_t a1 = ptlf_ext_m_poly_horner_step(r, (q2 + lv), (q1 + lv));
+  return ptlf_ext_m_poly_horner_step(r, a1, (q0 + lv));
 }
 
-static const int32_t ptlf_ext_tbl_m_u4_to_lin_i8_vals[16] = {
-  INT32_C(0), INT32_C(1), INT32_C(2), INT32_C(3), INT32_C(4), INT32_C(5), INT32_C(6), INT32_C(7), INT32_C(0), INT32_C(-1), INT32_C(-2), INT32_C(-3), INT32_C(-4), INT32_C(-5), INT32_C(-6), INT32_C(-7)
-};
-
-static inline const int32_t * ptlf_ext_m_u4_to_lin_i8_vals(void) {
-  return ptlf_ext_tbl_m_u4_to_lin_i8_vals;
+PTLF_FINLINE int32_t ptlf_ext_m_poly_pack4(int32_t b, int32_t q0, int32_t q1, int32_t q2, int32_t q3) {
+  const int32_t lv = ptlf_ext_m_lin_levels(b);
+  const int32_t r = ((INT32_C(2) * lv) + INT32_C(1));
+  const int32_t a2 = ptlf_ext_m_poly_horner_step(r, (q3 + lv), (q2 + lv));
+  const int32_t a1 = ptlf_ext_m_poly_horner_step(r, a2, (q1 + lv));
+  return ptlf_ext_m_poly_horner_step(r, a1, (q0 + lv));
 }
 
-static inline int32_t ptlf_ext_m_u4_to_lin_i8(int32_t nib) {
-  return ptlf_ext_nth(ptlf_ext_z_to_nat((nib & INT32_C(15))), ptlf_ext_tbl_m_u4_to_lin_i8_vals, INT32_C(16), INT32_C(0));
+PTLF_FINLINE int32_t ptlf_ext_m_poly_pack5(int32_t b, int32_t q0, int32_t q1, int32_t q2, int32_t q3, int32_t q4) {
+  const int32_t lv = ptlf_ext_m_lin_levels(b);
+  const int32_t r = ((INT32_C(2) * lv) + INT32_C(1));
+  const int32_t a3 = ptlf_ext_m_poly_horner_step(r, (q4 + lv), (q3 + lv));
+  const int32_t a2 = ptlf_ext_m_poly_horner_step(r, a3, (q2 + lv));
+  const int32_t a1 = ptlf_ext_m_poly_horner_step(r, a2, (q1 + lv));
+  return ptlf_ext_m_poly_horner_step(r, a1, (q0 + lv));
 }
 
-static inline int32_t ptlf_ext_m_msb32(int32_t x) {
+PTLF_FINLINE int32_t ptlf_ext_m_poly_pack8(int32_t b, int32_t q0, int32_t q1, int32_t q2, int32_t q3, int32_t q4, int32_t q5, int32_t q6, int32_t q7) {
+  const int32_t lv = ptlf_ext_m_lin_levels(b);
+  const int32_t r = ((INT32_C(2) * lv) + INT32_C(1));
+  const int32_t a6 = ptlf_ext_m_poly_horner_step(r, (q7 + lv), (q6 + lv));
+  const int32_t a5 = ptlf_ext_m_poly_horner_step(r, a6, (q5 + lv));
+  const int32_t a4 = ptlf_ext_m_poly_horner_step(r, a5, (q4 + lv));
+  const int32_t a3 = ptlf_ext_m_poly_horner_step(r, a4, (q3 + lv));
+  const int32_t a2 = ptlf_ext_m_poly_horner_step(r, a3, (q2 + lv));
+  const int32_t a1 = ptlf_ext_m_poly_horner_step(r, a2, (q1 + lv));
+  return ptlf_ext_m_poly_horner_step(r, a1, (q0 + lv));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_poly_peel_q(int32_t b, int32_t w) {
+  return ptlf_ext_u32_div(w, ptlf_ext_m_poly_radix(b));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_poly_peel_c(int32_t b, int32_t w) {
+  return (ptlf_ext_u32_mod(w, ptlf_ext_m_poly_radix(b)) - ptlf_ext_m_lin_levels(b));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_poly_shr_n(int32_t r, int32_t n0, int32_t w) {
+  if (n0 == INT32_C(0)) {
+    return w;
+  } else {
+    const int32_t n_p = (n0 - INT32_C(1));
+    return ptlf_ext_m_poly_shr_n(r, n_p, ptlf_ext_u32_div(w, r));
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_poly_coeff_at(int32_t b, int32_t j, int32_t w) {
+  const int32_t lv = ptlf_ext_m_lin_levels(b);
+  const int32_t r = ((INT32_C(2) * lv) + INT32_C(1));
+  return (ptlf_ext_u32_mod(ptlf_ext_m_poly_shr_n(r, ptlf_ext_z_to_nat(j), w), r) - lv);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_mdiv_d2(int32_t w, int32_t w0) {
+  return ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, ptlf_ext_u32_shr(w0, w)), INT32_C(1)), w);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_mdiv_d3(int32_t w, int32_t w0) {
+  const int32_t q1 = ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, ptlf_ext_u32_shr(w0, w)), INT32_C(1)), w);
+  return ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, q1), INT32_C(1)), w);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_mdiv_d4(int32_t w, int32_t w0) {
+  const int32_t s = ptlf_ext_u32_add(ptlf_ext_u32_shr(w0, w), ptlf_ext_u32_shr(w0, (INT32_C(2) * w)));
+  const int32_t q1 = ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, s), INT32_C(1)), w);
+  return ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, q1), INT32_C(1)), w);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_mdiv_d6(int32_t w, int32_t w0) {
+  const int32_t s0 = ptlf_ext_u32_add(ptlf_ext_u32_shr(w0, w), ptlf_ext_u32_shr(w0, (INT32_C(2) * w)));
+  const int32_t s = ptlf_ext_u32_add(s0, ptlf_ext_u32_shr(s0, (INT32_C(2) * w)));
+  const int32_t q1 = ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, s), INT32_C(1)), w);
+  return ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, q1), INT32_C(1)), w);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_mdiv_d8(int32_t w, int32_t w0) {
+  const int32_t s0 = ptlf_ext_u32_add(ptlf_ext_u32_shr(w0, w), ptlf_ext_u32_shr(w0, (INT32_C(2) * w)));
+  const int32_t s1 = ptlf_ext_u32_add(s0, ptlf_ext_u32_shr(s0, (INT32_C(2) * w)));
+  const int32_t s = ptlf_ext_u32_add(s1, ptlf_ext_u32_shr(s1, (INT32_C(4) * w)));
+  const int32_t q1 = ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, s), INT32_C(1)), w);
+  return ptlf_ext_u32_shr(ptlf_ext_u32_add(ptlf_ext_u32_add(w0, q1), INT32_C(1)), w);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_mrem_s(int32_t lvls, int32_t r, int32_t w, int32_t q) {
+  return ((ptlf_ext_u32_add(w, q) & r) - lvls);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_attn_v_r_bias(int32_t q_pv) {
+  return ((q_pv * INT32_C(256)) - INT32_C(2620));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_corr_r_off(void) {
+  return INT32_C(-1953);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m_msb32(int32_t x) {
   if (INT32_C(65536) <= x) {
     const int32_t n1 = INT32_C(16);
     const int32_t x1 = ptlf_ext_asr(x, INT32_C(16));
@@ -1442,11 +1670,11 @@ static inline int32_t ptlf_ext_m_msb32(int32_t x) {
   }
 }
 
-static inline int32_t ptlf_ext_m_q8_bexp_rungs(int32_t bexp) {
+PTLF_FINLINE int32_t ptlf_ext_m_q8_bexp_rungs(int32_t bexp) {
   return ptlf_ext_div_rnd((bexp * INT32_C(298180)), INT32_C(1024));
 }
 
-static inline int32_t ptlf_ext_m_q8_encode_norm_r(int neg, int32_t r_bias, int32_t bexp, int32_t s_norm) {
+PTLF_FINLINE int32_t ptlf_ext_m_q8_encode_norm_r(int neg, int32_t r_bias, int32_t bexp, int32_t s_norm) {
   if (s_norm <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -1479,7 +1707,7 @@ static inline int32_t ptlf_ext_m_q8_encode_norm_r(int neg, int32_t r_bias, int32
   }
 }
 
-static inline int32_t ptlf_ext_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int32_t sh_tot) {
+PTLF_FINLINE int32_t ptlf_ext_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int32_t sh_tot) {
   if ((hsum == INT32_C(0)) || (r_bias <= INT32_C(-1000000000))) {
     return INT32_C(0);
   } else {
@@ -1495,49 +1723,49 @@ static inline int32_t ptlf_ext_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, in
   }
 }
 
-static inline int32_t ptlf_ext_u16_MAX(void) {
+PTLF_FINLINE int32_t ptlf_ext_u16_MAX(void) {
   return INT32_C(65535);
 }
 
-static inline int32_t ptlf_ext_p16_BIAS(void) {
+PTLF_FINLINE int32_t ptlf_ext_p16_BIAS(void) {
   return INT32_C(16384);
 }
 
-static inline int32_t ptlf_ext_p16_CMAX(void) {
+PTLF_FINLINE int32_t ptlf_ext_p16_CMAX(void) {
   return INT32_C(32767);
 }
 
-static inline int32_t ptlf_ext_p16_SIGN(void) {
+PTLF_FINLINE int32_t ptlf_ext_p16_SIGN(void) {
   return INT32_C(32768);
 }
 
 typedef struct { int32_t sc_loads; int32_t sc_alu_madd; int32_t sc_hsums; int32_t sc_branches; int32_t sc_spills; } ptlf_ext_simd_block_cost_t;
 
-static inline int32_t ptlf_ext_simd_total_insns(ptlf_ext_simd_block_cost_t c) {
+PTLF_FINLINE int32_t ptlf_ext_simd_total_insns(ptlf_ext_simd_block_cost_t c) {
   return ((((c.sc_loads + c.sc_alu_madd) + c.sc_hsums) + c.sc_branches) + c.sc_spills);
 }
 
-static inline ptlf_ext_simd_block_cost_t ptlf_ext_cost_ggml_q8_0_block(void) {
+PTLF_FINLINE ptlf_ext_simd_block_cost_t ptlf_ext_cost_ggml_q8_0_block(void) {
   ptlf_ext_simd_block_cost_t _t0 = { INT32_C(2), INT32_C(8), INT32_C(0), INT32_C(0), INT32_C(0) };
   return _t0;
 }
 
-static inline ptlf_ext_simd_block_cost_t ptlf_ext_cost_ptlf_dyn_renorm_block(void) {
+PTLF_FINLINE ptlf_ext_simd_block_cost_t ptlf_ext_cost_ptlf_dyn_renorm_block(void) {
   ptlf_ext_simd_block_cost_t _t0 = { INT32_C(3), INT32_C(19), INT32_C(5), INT32_C(1), INT32_C(2) };
   return _t0;
 }
 
-static inline ptlf_ext_simd_block_cost_t ptlf_ext_cost_ptlf_m_q8_i8_block(void) {
+PTLF_FINLINE ptlf_ext_simd_block_cost_t ptlf_ext_cost_ptlf_m_q8_i8_block(void) {
   ptlf_ext_simd_block_cost_t _t0 = { INT32_C(1), INT32_C(5), INT32_C(0), INT32_C(0), INT32_C(0) };
   return _t0;
 }
 
-static inline ptlf_ext_simd_block_cost_t ptlf_ext_cost_ptlf_m_q8_i16_block(void) {
+PTLF_FINLINE ptlf_ext_simd_block_cost_t ptlf_ext_cost_ptlf_m_q8_i16_block(void) {
   ptlf_ext_simd_block_cost_t _t0 = { INT32_C(2), INT32_C(5), INT32_C(0), INT32_C(0), INT32_C(0) };
   return _t0;
 }
 
-static inline int32_t ptlf_ext_cost_layer_chain_insns(ptlf_ext_simd_block_cost_t blk_cost, int32_t nb_embd, int32_t nb_kv, int32_t nb_ff) {
+PTLF_FINLINE int32_t ptlf_ext_cost_layer_chain_insns(ptlf_ext_simd_block_cost_t blk_cost, int32_t nb_embd, int32_t nb_kv, int32_t nb_ff) {
   const int32_t c_blk = ptlf_ext_simd_total_insns(blk_cost);
   const int32_t n_qkv_rows = ((INT32_C(32) * nb_embd) + (INT32_C(64) * nb_kv));
   const int32_t n_wo_rows = (INT32_C(32) * nb_embd);
@@ -1546,23 +1774,23 @@ static inline int32_t ptlf_ext_cost_layer_chain_insns(ptlf_ext_simd_block_cost_t
   return ((((((n_qkv_rows * nb_embd) + (n_wo_rows * nb_embd)) + (n_ffn_rows * nb_embd)) + (n_down_rows * nb_ff)) * c_blk) + (INT32_C(24) * ((INT32_C(2) * nb_embd) + nb_ff)));
 }
 
-static inline int ptlf_ext_ptlf_tg_enable_m2_stage(void) {
+PTLF_FINLINE int ptlf_ext_ptlf_tg_enable_m3_stage(void) {
   return 0;
 }
 
-static inline int32_t ptlf_ext_ptlf_tg_batch_size(void) {
+PTLF_FINLINE int32_t ptlf_ext_ptlf_tg_batch_size(void) {
   return INT32_C(8);
 }
 
-static inline int32_t ptlf_ext_ptlf_lmhead_draft_bpw(void) {
-  return INT32_C(2);
+PTLF_FINLINE int32_t ptlf_ext_ptlf_lmhead_draft_bpw(void) {
+  return INT32_C(3);
 }
 
-static inline int32_t ptlf_ext_ptlf_lmhead_verify_bpw(void) {
-  return INT32_C(10);
+PTLF_FINLINE int32_t ptlf_ext_ptlf_lmhead_verify_bpw(void) {
+  return INT32_C(9);
 }
 
-static inline int32_t ptlf_ext_tg_lmhead_select_bpw(int32_t n_out, int32_t buf_count) {
+PTLF_FINLINE int32_t ptlf_ext_tg_lmhead_select_bpw(int32_t n_out, int32_t buf_count) {
   if (INT32_C(8) <= n_out) {
     return ptlf_ext_ptlf_lmhead_verify_bpw();
   } else {
@@ -1574,11 +1802,11 @@ static inline int32_t ptlf_ext_tg_lmhead_select_bpw(int32_t n_out, int32_t buf_c
   }
 }
 
-static inline int ptlf_ext_tg_lmhead_should_verify(int32_t n_out, int32_t buf_count) {
+PTLF_FINLINE int ptlf_ext_tg_lmhead_should_verify(int32_t n_out, int32_t buf_count) {
   return ((n_out < ptlf_ext_ptlf_tg_batch_size()) && (ptlf_ext_ptlf_tg_batch_size() <= (buf_count + n_out)));
 }
 
-static inline int32_t ptlf_ext_tg_lmhead_next_count(int32_t n_out, int32_t buf_count) {
+PTLF_FINLINE int32_t ptlf_ext_tg_lmhead_next_count(int32_t n_out, int32_t buf_count) {
   if (ptlf_ext_ptlf_tg_batch_size() <= n_out) {
     return INT32_C(0);
   } else {
@@ -1590,11 +1818,11 @@ static inline int32_t ptlf_ext_tg_lmhead_next_count(int32_t n_out, int32_t buf_c
   }
 }
 
-static inline int32_t ptlf_ext_tg_lmhead_rollback_pos(int32_t base_pos, int32_t n_accepted) {
+PTLF_FINLINE int32_t ptlf_ext_tg_lmhead_rollback_pos(int32_t base_pos, int32_t n_accepted) {
   return ((base_pos + n_accepted) + INT32_C(1));
 }
 
-static inline int32_t ptlf_ext_tg_radix_clamp_len(int32_t pos, int32_t cur_len) {
+PTLF_FINLINE int32_t ptlf_ext_tg_radix_clamp_len(int32_t pos, int32_t cur_len) {
   if ((INT32_C(0) <= pos) && (pos <= cur_len)) {
     return pos;
   } else {
@@ -1602,7 +1830,7 @@ static inline int32_t ptlf_ext_tg_radix_clamp_len(int32_t pos, int32_t cur_len) 
   }
 }
 
-static inline int32_t ptlf_ext_tg_effective_pos(int32_t raw_pos, int32_t pos_delta) {
+PTLF_FINLINE int32_t ptlf_ext_tg_effective_pos(int32_t raw_pos, int32_t pos_delta) {
   if (raw_pos <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -1610,7 +1838,7 @@ static inline int32_t ptlf_ext_tg_effective_pos(int32_t raw_pos, int32_t pos_del
   }
 }
 
-static inline int32_t ptlf_ext_tg_update_pos_delta(int32_t raw_pos, int32_t expected_rb_pos, int32_t cur_delta) {
+PTLF_FINLINE int32_t ptlf_ext_tg_update_pos_delta(int32_t raw_pos, int32_t expected_rb_pos, int32_t cur_delta) {
   if (raw_pos <= INT32_C(0)) {
     return INT32_C(0);
   } else {
@@ -1622,15 +1850,15 @@ static inline int32_t ptlf_ext_tg_update_pos_delta(int32_t raw_pos, int32_t expe
   }
 }
 
-static inline int ptlf_ext_p16_gt_signed_z(int32_t a, int32_t b) {
+PTLF_FINLINE int ptlf_ext_p16_gt_signed_z(int32_t a, int32_t b) {
   return (!(ptlf_ext_p16_le_signed(a, b)));
 }
 
-static inline int32_t ptlf_ext_cost_lmhead_8tok_direct_m10_bytes(int32_t n_vocab, int32_t nb_embd) {
+PTLF_FINLINE int32_t ptlf_ext_cost_lmhead_8tok_direct_m9_bytes(int32_t n_vocab, int32_t nb_embd) {
   return (((INT32_C(8) * n_vocab) * nb_embd) * INT32_C(44));
 }
 
-static inline int32_t ptlf_ext_cost_lmhead_8tok_staged_m2_m10_bytes(int32_t n_vocab, int32_t nb_embd) {
+PTLF_FINLINE int32_t ptlf_ext_cost_lmhead_8tok_staged_m3_m9_bytes(int32_t n_vocab, int32_t nb_embd) {
   return ((((INT32_C(7) * n_vocab) * nb_embd) * INT32_C(16)) + ((n_vocab * nb_embd) * INT32_C(44)));
 }
 

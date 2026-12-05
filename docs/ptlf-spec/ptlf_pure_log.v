@@ -313,15 +313,21 @@ Definition had_trib_corr_z (k : Z) : Z :=
   if k =? 0 then 16384 else if k =? 1 then 16605 else if k =? 2 then 16314
   else if k =? 3 then 16534 else if k =? 4 then 16243 else 16464.
 
-Definition ptlf_select_bpw_z (b_user rank role : Z) : Z :=
-  if orb (negb (rank =? 2)) (negb (role =? 7)) then 10
-  else if b_user <? 2 then 2 else if 8 <? b_user then 8 else b_user.
+Definition clamp_odd_bpw (B : Z) : Z :=
+  if B <=? 4 then 3
+  else if B <=? 6 then 5
+  else if B <=? 8 then 7
+  else 9.
 
-(* Unified m-format system:
-   - m10 (10-bit signed [-511..511], packed 3 per uint32_t) for sensitive tensors
-   - m8..m2 (0..255 .. 0..3) for 2D linear weights; working activations use m8 *)
+Definition ptlf_select_bpw_z (b_user rank role : Z) : Z :=
+  if orb (negb (rank =? 2)) (negb (role =? 7)) then 9
+  else clamp_odd_bpw b_user.
+
+(* Unified odd-m format system (m = mantissa bits without sign):
+   - m9 ([-511..511], R=1023, 3 per uint32_t) for sensitive tensors & i16 activations
+   - m7/m5/m3 ([-127..127], [-31..31], [-7..7]) for 2D linear weights; m7 for i8 activations *)
 Definition m_lin_levels (B : Z) : Z :=
-  if 10 <=? B then 511 else Z.shiftl 1 B - 1.
+  Z.shiftl 1 B - 1.
 
 Definition m_quant_lin_mag (B max_abs abs_x : Z) : Z :=
   if max_abs <=? 0 then 0
@@ -330,7 +336,7 @@ Definition m_quant_lin_mag (B max_abs abs_x : Z) : Z :=
     let q := div_rnd (abs_x * lvls) max_abs in
     Z.min lvls q.
 
-(* Q18 reciprocal quantizer for mN (B <= 10, max_abs <= 120256 -> prod < 2^30) *)
+(* Fast Q18 reciprocal quantizer for runtime m9 activations (max_abs <= 120256) *)
 Definition m_quant_lin_rec (B max_abs : Z) : Z :=
   if max_abs <=? 0 then 0
   else div_rnd (Z.shiftl (m_lin_levels B) 18) max_abs.
@@ -338,44 +344,136 @@ Definition m_quant_lin_rec (B max_abs : Z) : Z :=
 Definition m_quant_lin_mag_rec (lvls abs_x rec : Z) : Z :=
   Z.min lvls (Z.shiftr (abs_x * rec + 131072) 18).
 
-(* Normalize 32-lane (mB x m8) signed dot product for >> 13 accumulator merge *)
-Definition m_dot_norm_shift (B dot : Z) : Z :=
-  if B <? 6 then Z.shiftl dot (6 - B)
-  else if B =? 6 then dot
-  else Z.shiftr (dot + Z.shiftl 1 (B - 7)) (B - 6).
+(* Exact algebraic Z[T] decode (unit = t_16 * 2048 = 6422528) and exact 32-bit
+   Euclidean rounded linear quantizer for weights (zero polynomial/shift/Q18 approx) *)
+Definition m_rot_fx_exact (q_max_u c : Z) : Z :=
+  let r := code_r c in
+  if r =? 0 then 0
+  else
+    let d := q_max_u - Z.shiftr r 8 in
+    if d <? 0 then 0
+    else if 15 <=? d then 0
+    else
+      let mag := trib_at (16 - d) * mant_at (Z.land r 255) in
+      if code_neg c then - mag else mag.
 
-Definition m_dot_had5_scale (B : Z) : Z :=
-  if B =? 2 then 16587
-  else if B =? 3 then 16522
-  else if B =? 4 then 16493
-  else if B =? 5 then 16479
-  else if B =? 6 then 16472
-  else if B =? 7 then 16469
-  else 16467.
+Definition m_mul_32_div_49 (x : Z) : Z :=
+  (x / 49) * 32 + div_rnd ((x mod 49) * 32) 49.
 
-Theorem m_dot_norm_bounds_m10 : forall dot,
-  Z.abs dot <= 32 * 511 * 255 ->
-  Z.abs (m_dot_norm_shift 10 dot) <= 260611.
+Theorem m_mul_32_div_49_exact : forall x,
+  0 <= x -> m_mul_32_div_49 x = div_rnd (x * 32) 49.
 Proof.
-  intros dot Hdot. unfold m_dot_norm_shift. simpl.
-  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 4) with 16.
-  assert (Hlo : -4169760 <= dot) by lia.
-  assert (Hhi : dot <= 4169760) by lia.
-  assert (Hd1 : -260611 <= (dot + 8) / 16) by (apply Z.div_le_lower_bound; lia).
-  assert (Hd2 : (dot + 8) / 16 <= 260611) by (apply Z.div_le_upper_bound; lia).
+  intros x Hx.
+  unfold m_mul_32_div_49, div_rnd.
+  pose proof (Z.div_mod x 49 ltac:(lia)) as Hdm.
+  pose proof (Z.mod_pos_bound x 49 ltac:(lia)) as Hrm.
+  set (q := x / 49) in *; set (r := x mod 49) in *.
+  replace (2 * (x * 32) + 49) with ((2 * (r * 32) + 49) + (q * 32) * (2 * 49)) by nia.
+  rewrite Z.div_add by lia.
   lia.
 Qed.
 
-Theorem m_dot_norm_bounds_m8 : forall dot,
-  Z.abs dot <= 32 * 255 * 255 ->
-  Z.abs (m_dot_norm_shift 8 dot) <= 520201.
+Fixpoint horner_ones_divmod (n : nat) (a m q r : Z) : Z * Z :=
+  match n with
+  | O => (q, r)
+  | S n' =>
+      let s := 2 * r + a in
+      if 2 * m <=? s then horner_ones_divmod n' a m (2 * q + 2) (s - 2 * m)
+      else if m <=? s then horner_ones_divmod n' a m (2 * q + 1) (s - m)
+      else horner_ones_divmod n' a m (2 * q) s
+  end.
+
+Definition m_quant_lin_exact (B abs_x max_abs : Z) : Z :=
+  if max_abs <=? 0 then 0
+  else
+    let lvls := m_lin_levels B in
+    if max_abs <=? abs_x then lvls
+    else
+      let '(q, r) := horner_ones_divmod (Z.to_nat B) abs_x max_abs 0 0 in
+      let q_rnd := if max_abs <=? 2 * r then q + 1 else q in
+      Z.min lvls q_rnd.
+
+Definition m_recon_lin_exact (lvls qv max_abs : Z) : Z :=
+  if lvls <=? 0 then 0
+  else
+    let aq := Z.abs qv in
+    let mag := (max_abs / lvls) * aq + div_rnd ((max_abs mod lvls) * aq) lvls in
+    if qv <? 0 then - mag else mag.
+
+Lemma horner_ones_divmod_spec : forall n a m q r k,
+  0 < m ->
+  0 <= a < m ->
+  0 <= r < m ->
+  a * k = q * m + r ->
+  let '(q', r') := horner_ones_divmod n a m q r in
+  a * (k * 2 ^ Z.of_nat n + (2 ^ Z.of_nat n - 1)) = q' * m + r' /\ 0 <= r' < m.
+Proof.
+  induction n as [| n' IH]; intros a m q r k Hm Ha Hr Hinv.
+  - simpl. replace (k * 1 + 0) with k by lia. split; lia.
+  - cbn [horner_ones_divmod]; cbv zeta.
+    rewrite Nat2Z.inj_succ, Z.pow_succ_r by lia.
+    set (P := 2 ^ Z.of_nat n').
+    replace (P * 2) with (2 * P) by ring.
+    replace (k * (2 * P) + (2 * P - 1)) with ((2 * k + 1) * P + (P - 1)) by ring.
+    destruct (Z.leb_spec (2 * m) (2 * r + a));
+    [ apply (IH a m (2 * q + 2) (2 * r + a - 2 * m) (2 * k + 1)); nia |];
+    destruct (Z.leb_spec m (2 * r + a));
+    [ apply (IH a m (2 * q + 1) (2 * r + a - m) (2 * k + 1)); nia
+    | apply (IH a m (2 * q) (2 * r + a) (2 * k + 1)); nia ].
+Qed.
+
+Theorem m_quant_lin_exact_eq : forall B max_abs abs_x,
+  1 <= B ->
+  0 <= abs_x ->
+  m_quant_lin_exact B abs_x max_abs = m_quant_lin_mag B max_abs abs_x.
+Proof.
+  intros B m a HB Ha.
+  unfold m_quant_lin_exact, m_quant_lin_mag.
+  destruct (Z.leb_spec m 0); [reflexivity|].
+  set (lv := m_lin_levels B).
+  assert (Hlv : lv = 2 ^ B - 1) by (unfold lv, m_lin_levels; rewrite Z.shiftl_mul_pow2 by lia; lia).
+  assert (Hlv_pos : 1 <= lv) by (rewrite Hlv; assert (2 ^ 1 <= 2 ^ B) by (apply Z.pow_le_mono_r; lia); simpl in *; lia).
+  destruct (Z.leb_spec m a) as [Hge | Hlt].
+  - unfold div_rnd.
+    assert (Hlo : lv <= (2 * (a * lv) + m) / (2 * m)) by (apply Z.div_le_lower_bound; nia).
+    lia.
+  - pose proof (horner_ones_divmod_spec (Z.to_nat B) a m 0 0 0 ltac:(lia) ltac:(lia) ltac:(lia) ltac:(lia)) as Hsp.
+    rewrite Z2Nat.id in Hsp by lia.
+    destruct (horner_ones_divmod (Z.to_nat B) a m 0 0) as [q r].
+    destruct Hsp as [Heq Hr].
+    replace (0 * 2 ^ B + (2 ^ B - 1)) with lv in Heq by lia.
+    unfold div_rnd.
+    replace (2 * (a * lv) + m) with ((2 * r + m) + q * (2 * m)) by nia.
+    rewrite Z.div_add by lia.
+    destruct (Z.leb_spec m (2 * r)).
+    + replace ((2 * r + m) / (2 * m)) with 1 by (apply Z.div_unique with (2 * r - m); lia).
+      lia.
+    + replace ((2 * r + m) / (2 * m)) with 0 by (apply Z.div_unique with (2 * r + m); lia).
+      lia.
+Qed.
+
+(* Normalize 32-lane (mB x m9/m7) signed dot product *)
+Definition m_dot_norm_shift (B dot : Z) : Z :=
+  if B <? 5 then Z.shiftl dot (5 - B)
+  else if B =? 5 then dot
+  else Z.shiftr (dot + Z.shiftl 1 (B - 6)) (B - 5).
+
+Definition m_dot_had5_scale (B : Z) : Z :=
+  if B <=? 3 then 16522
+  else if B <=? 5 then 16479
+  else if B <=? 7 then 16469
+  else 16467.
+
+Theorem m_dot_norm_bounds_m9 : forall dot,
+  Z.abs dot <= 32 * 511 * 511 ->
+  Z.abs (m_dot_norm_shift 9 dot) <= 522242.
 Proof.
   intros dot Hdot. unfold m_dot_norm_shift. simpl.
-  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 2) with 4.
-  assert (Hlo : -2080800 <= dot) by lia.
-  assert (Hhi : dot <= 2080800) by lia.
-  assert (Hd1 : -520201 <= (dot + 2) / 4) by (apply Z.div_le_lower_bound; lia).
-  assert (Hd2 : (dot + 2) / 4 <= 520201) by (apply Z.div_le_upper_bound; lia).
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 4) with 16.
+  assert (Hlo : -8355872 <= dot) by lia.
+  assert (Hhi : dot <= 8355872) by lia.
+  assert (Hd1 : -522242 <= (dot + 8) / 16) by (apply Z.div_le_lower_bound; lia).
+  assert (Hd2 : (dot + 8) / 16 <= 522242) by (apply Z.lt_succ_r, Z.div_lt_upper_bound; lia).
   lia.
 Qed.
 
@@ -470,30 +568,31 @@ Qed.
 
 (* Two-level pre-aligned scale and q8-style integer accumulator primitives *)
 
-Definition m_lin_i8_from_m8 (mag : Z) : Z :=
-  div_rnd (mag * 127) 255.
+Definition m_lin_i8_from_m9 (mag : Z) : Z :=
+  div_rnd (mag * 127) 511.
 
 Definition m_lin_i8_fast (mag : Z) : Z :=
-  Z.shiftr ((mag * 127 + 127) * 257 + 257) 16.
+  let w := mag * 127 + 255 in
+  Z.shiftr (w + Z.shiftr w 9 + 1) 9.
 
 Fixpoint check_m_lin_i8_fast (n : nat) : bool :=
   match n with
   | O => true
   | S n' =>
       let m := Z.of_nat n' in
-      (m_lin_i8_fast m =? m_lin_i8_from_m8 m) &&
+      (m_lin_i8_fast m =? m_lin_i8_from_m9 m) &&
       (0 <=? m_lin_i8_fast m) &&
       (m_lin_i8_fast m <=? 127) &&
       check_m_lin_i8_fast n'
   end.
 
-Lemma check_m_lin_i8_fast_ok : check_m_lin_i8_fast 256 = true.
+Lemma check_m_lin_i8_fast_ok : check_m_lin_i8_fast 512 = true.
 Proof. vm_compute. reflexivity. Qed.
 
 Lemma check_m_lin_i8_fast_sound : forall n m,
   check_m_lin_i8_fast n = true ->
   0 <= m < Z.of_nat n ->
-  m_lin_i8_fast m = m_lin_i8_from_m8 m /\ 0 <= m_lin_i8_fast m <= 127.
+  m_lin_i8_fast m = m_lin_i8_from_m9 m /\ 0 <= m_lin_i8_fast m <= 127.
 Proof.
   induction n as [| n' IH]; intros m Hchk Hm.
   - lia.
@@ -507,11 +606,11 @@ Proof.
 Qed.
 
 Theorem m_lin_i8_fast_equiv : forall mag,
-  0 <= mag <= 255 ->
-  m_lin_i8_fast mag = m_lin_i8_from_m8 mag /\ 0 <= m_lin_i8_fast mag <= 127.
+  0 <= mag <= 511 ->
+  m_lin_i8_fast mag = m_lin_i8_from_m9 mag /\ 0 <= m_lin_i8_fast mag <= 127.
 Proof.
   intros mag Hmag.
-  apply (check_m_lin_i8_fast_sound 256 mag check_m_lin_i8_fast_ok). lia.
+  apply (check_m_lin_i8_fast_sound 512 mag check_m_lin_i8_fast_ok). lia.
 Qed.
 
 Definition m_rel_scale_q12 (q_max_u sc : Z) : Z :=
@@ -519,16 +618,23 @@ Definition m_rel_scale_q12 (q_max_u sc : Z) : Z :=
   if r =? 0 then 0
   else Z.shiftl (scale_down_binexp (mant_poly3 (Z.land r 255)) (q_max_u - Z.shiftr r 8)) 1.
 
+Definition m_rel_scale_q12_exact (q_max_u sc : Z) : Z :=
+  let r := code_r sc in
+  if r =? 0 then 0
+  else
+    let d := q_max_u - Z.shiftr r 8 in
+    if d <? 0 then 0
+    else if 15 <=? d then 0
+    else div_rnd (2 * (trib_at (16 - d) * mant_at (Z.land r 255))) 3136.
+
 Definition m_mulhrs_s16 (a b : Z) : Z :=
   Z.shiftr (a * b + 16384) 15.
 
 Definition m_q8_chunk_len (B : Z) : Z :=
-  if B <=? 7 then 16
-  else if B <=? 8 then 4
-  else 2.
+  if B <=? 7 then 16 else 2.
 
 Definition m_q8_dot_shift (B : Z) : Z :=
-  if B <=? 10 then 0 else B - 8.
+  if B <=? 7 then 0 else 1.
 
 Definition m_q8_chunk_shift (B nb : Z) : Z :=
   let clen := m_q8_chunk_len B in
@@ -540,142 +646,468 @@ Definition m_q8_chunk_shift (B nb : Z) : Z :=
   else 8.
 
 Definition m_q8_had_r_off (B : Z) : Z :=
-  if B =? 2 then -2417
-  else if B =? 3 then -2772
-  else if B =? 4 then -3093
-  else if B =? 5 then -3398
-  else if B =? 6 then -3696
-  else if B =? 7 then -3990
-  else if B =? 8 then -4576
-  else -4868.
+  if B <=? 3 then -2772
+  else if B <=? 5 then -3398
+  else if B <=? 7 then -3990
+  else -4869.
 
-(* Pack/unpack 3 signed 10-bit m10 lanes [-511..511] in one 32-bit word [0 .. 2^30 - 1] *)
-Definition m10_enc_lane (q : Z) : Z :=
-  Z.land q 1023.
+(* Exact 32-bit unsigned modular lane primitives for polynomial packing in uint32_t *)
+Definition u32_mask : Z := Z.ones 32.
+Definition u32_add  (a b : Z) : Z := Z.land (a + b) u32_mask.
+Definition u32_sub  (a b : Z) : Z := Z.land (a - b) u32_mask.
+Definition u32_mul  (a b : Z) : Z := Z.land (a * b) u32_mask.
+Definition u32_shr  (a n : Z) : Z := Z.shiftr (Z.land a u32_mask) n.
+Definition u32_div  (a b : Z) : Z := if b <=? 0 then 0 else (Z.land a u32_mask) / (Z.land b u32_mask).
+Definition u32_mod  (a b : Z) : Z := if b <=? 0 then 0 else (Z.land a u32_mask) mod (Z.land b u32_mask).
 
-Definition m10_dec_lane (u : Z) : Z :=
-  Z.lxor (Z.land u 1023) 512 - 512.
+Lemma u32_land_small : forall x, 0 <= x < 2 ^ 32 -> Z.land x u32_mask = x.
+Proof.
+  intros x Hx. unfold u32_mask. rewrite Z.land_ones by lia. apply Z.mod_small; lia.
+Qed.
 
-Definition m10_pack3_u32 (q0 q1 q2 : Z) : Z :=
-  m10_enc_lane q0 + Z.shiftl (m10_enc_lane q1) 10 + Z.shiftl (m10_enc_lane q2) 20.
+Lemma u32_add_small : forall a b, 0 <= a -> 0 <= b -> a + b < 2 ^ 32 -> u32_add a b = a + b.
+Proof.
+  intros a b Ha Hb Hab. unfold u32_add. apply u32_land_small; lia.
+Qed.
 
-Definition m10_unpack0 (w : Z) : Z := Z.lxor (Z.land w 1023) 512 - 512.
-Definition m10_unpack1 (w : Z) : Z := m10_dec_lane (Z.shiftr w 10).
-Definition m10_unpack2 (w : Z) : Z := m10_dec_lane (Z.shiftr w 20).
+Lemma u32_mul_small : forall a b, 0 <= a -> 0 <= b -> a * b < 2 ^ 32 -> u32_mul a b = a * b.
+Proof.
+  intros a b Ha Hb Hab. unfold u32_mul. apply u32_land_small; nia.
+Qed.
 
-Fixpoint check_m10_enc_dec (n : nat) : bool :=
+Lemma u32_shr_small : forall a n, 0 <= a < 2 ^ 32 -> 0 <= n -> u32_shr a n = a / 2 ^ n.
+Proof.
+  intros a n Ha Hn. unfold u32_shr. rewrite u32_land_small by lia. apply Z.shiftr_div_pow2; lia.
+Qed.
+
+Lemma u32_div_small : forall a b, 0 <= a < 2 ^ 32 -> 0 < b < 2 ^ 32 -> u32_div a b = a / b.
+Proof.
+  intros a b Ha Hb. unfold u32_div.
+  destruct (Z.leb_spec b 0); [lia|].
+  rewrite !u32_land_small by lia. reflexivity.
+Qed.
+
+Lemma u32_mod_small : forall a b, 0 <= a < 2 ^ 32 -> 0 < b < 2 ^ 32 -> u32_mod a b = a mod b.
+Proof.
+  intros a b Ha Hb. unfold u32_mod.
+  destruct (Z.leb_spec b 0); [lia|].
+  rewrite !u32_land_small by lia. reflexivity.
+Qed.
+
+(* Unified Horner radix polynomial parameters for odd-m formats {m9, m7, m5, m3} in uint32_t:
+   R_B = 2 * lvls_B + 1 = 2^(B+1) - 1 in {1023, 255, 63, 15} *)
+Definition m_poly_width (B : Z) : Z :=
+  B + 1.
+
+Definition m_poly_radix (B : Z) : Z :=
+  2 * m_lin_levels B + 1.
+
+Definition m_poly_arity (B : Z) : Z :=
+  if B <=? 3 then 8
+  else if B <=? 5 then 5
+  else if B <=? 7 then 4
+  else 3.
+
+Definition m_poly_words_per_blk (B : Z) : Z :=
+  if B <=? 3 then 4
+  else if B <=? 5 then 7
+  else if B <=? 7 then 8
+  else 11.
+
+Definition m_poly_enc_coeff (lvls q : Z) : Z := q + lvls.
+Definition m_poly_dec_coeff (lvls c : Z) : Z := c - lvls.
+
+Definition m_poly_horner_step (R acc c : Z) : Z :=
+  u32_add (u32_mul acc R) c.
+
+Definition m_poly_pack3 (B q0 q1 q2 : Z) : Z :=
+  let lv := m_lin_levels B in
+  let R  := 2 * lv + 1 in
+  let a1 := m_poly_horner_step R (q2 + lv) (q1 + lv) in
+  m_poly_horner_step R a1 (q0 + lv).
+
+Definition m_poly_pack4 (B q0 q1 q2 q3 : Z) : Z :=
+  let lv := m_lin_levels B in
+  let R  := 2 * lv + 1 in
+  let a2 := m_poly_horner_step R (q3 + lv) (q2 + lv) in
+  let a1 := m_poly_horner_step R a2 (q1 + lv) in
+  m_poly_horner_step R a1 (q0 + lv).
+
+Definition m_poly_pack5 (B q0 q1 q2 q3 q4 : Z) : Z :=
+  let lv := m_lin_levels B in
+  let R  := 2 * lv + 1 in
+  let a3 := m_poly_horner_step R (q4 + lv) (q3 + lv) in
+  let a2 := m_poly_horner_step R a3 (q2 + lv) in
+  let a1 := m_poly_horner_step R a2 (q1 + lv) in
+  m_poly_horner_step R a1 (q0 + lv).
+
+Definition m_poly_pack8 (B q0 q1 q2 q3 q4 q5 q6 q7 : Z) : Z :=
+  let lv := m_lin_levels B in
+  let R  := 2 * lv + 1 in
+  let a6 := m_poly_horner_step R (q7 + lv) (q6 + lv) in
+  let a5 := m_poly_horner_step R a6 (q5 + lv) in
+  let a4 := m_poly_horner_step R a5 (q4 + lv) in
+  let a3 := m_poly_horner_step R a4 (q3 + lv) in
+  let a2 := m_poly_horner_step R a3 (q2 + lv) in
+  let a1 := m_poly_horner_step R a2 (q1 + lv) in
+  m_poly_horner_step R a1 (q0 + lv).
+
+Definition m_poly_peel_q (B w : Z) : Z :=
+  u32_div w (m_poly_radix B).
+
+Definition m_poly_peel_c (B w : Z) : Z :=
+  u32_mod w (m_poly_radix B) - m_lin_levels B.
+
+Fixpoint m_poly_shr_n (R : Z) (n : nat) (w : Z) : Z :=
   match n with
-  | O => true
-  | S n' =>
-      let q := Z.of_nat n' - 511 in
-      (m10_dec_lane (m10_enc_lane q) =? q) && check_m10_enc_dec n'
+  | O => w
+  | S n' => m_poly_shr_n R n' (u32_div w R)
   end.
 
-Lemma check_m10_enc_dec_ok : check_m10_enc_dec 1023 = true.
-Proof. vm_compute. reflexivity. Qed.
+Definition m_poly_coeff_at (B j w : Z) : Z :=
+  let lv := m_lin_levels B in
+  let R  := 2 * lv + 1 in
+  u32_mod (m_poly_shr_n R (Z.to_nat j) w) R - lv.
 
-Lemma check_m10_enc_dec_sound : forall n q,
-  check_m10_enc_dec n = true ->
-  -511 <= q < Z.of_nat n - 511 ->
-  m10_dec_lane (m10_enc_lane q) = q.
+(* Exact multiply-free Mersenne quotient & remainder on uint32_t for R = 2^W - 1, W in {4, 6, 8, 10} *)
+Definition m_mdiv_d2 (W w : Z) : Z :=
+  u32_shr (u32_add (u32_add w (u32_shr w W)) 1) W.
+
+Definition m_mdiv_d3 (W w : Z) : Z :=
+  let q1 := u32_shr (u32_add (u32_add w (u32_shr w W)) 1) W in
+  u32_shr (u32_add (u32_add w q1) 1) W.
+
+Definition m_mdiv_d4 (W w : Z) : Z :=
+  let s  := u32_add (u32_shr w W) (u32_shr w (2 * W)) in
+  let q1 := u32_shr (u32_add (u32_add w s) 1) W in
+  u32_shr (u32_add (u32_add w q1) 1) W.
+
+Definition m_mdiv_d6 (W w : Z) : Z :=
+  let s0 := u32_add (u32_shr w W) (u32_shr w (2 * W)) in
+  let s  := u32_add s0 (u32_shr s0 (2 * W)) in
+  let q1 := u32_shr (u32_add (u32_add w s) 1) W in
+  u32_shr (u32_add (u32_add w q1) 1) W.
+
+Definition m_mdiv_d8 (W w : Z) : Z :=
+  let s0 := u32_add (u32_shr w W) (u32_shr w (2 * W)) in
+  let s1 := u32_add s0 (u32_shr s0 (2 * W)) in
+  let s  := u32_add s1 (u32_shr s1 (4 * W)) in
+  let q1 := u32_shr (u32_add (u32_add w s) 1) W in
+  u32_shr (u32_add (u32_add w q1) 1) W.
+
+Definition m_mrem_s (lvls R w q : Z) : Z :=
+  Z.land (u32_add w q) R - lvls.
+
+Theorem m_poly_table_spec : forall B,
+  (B = 3 \/ B = 5 \/ B = 7 \/ B = 9) ->
+  m_poly_radix B = Z.shiftl 1 (m_poly_width B) - 1 /\
+  32 <= m_poly_arity B * m_poly_words_per_blk B /\
+  (m_poly_radix B) ^ (m_poly_arity B) < 2 ^ 32.
 Proof.
-  induction n as [| n' IH]; intros q Hchk Hq.
-  - lia.
-  - simpl in Hchk. apply andb_prop in Hchk. destruct Hchk as [Heq Hrest].
-    destruct (Z.eq_dec q (Z.of_nat n' - 511)) as [-> | Hneq].
-    + apply Z.eqb_eq in Heq. exact Heq.
-    + apply IH; [exact Hrest | lia].
+  intros B [->|[->|[->| ->]]];
+    repeat split;
+    try reflexivity;
+    (apply Z.leb_le; vm_compute; reflexivity) || (apply Z.ltb_lt; vm_compute; reflexivity).
 Qed.
 
-Theorem m10_enc_dec_roundtrip : forall q,
-  -511 <= q <= 511 -> m10_dec_lane (m10_enc_lane q) = q.
+Lemma mersenne_polish2 : forall W w q1,
+  1 <= W <= 30 ->
+  0 <= w ->
+  0 <= q1 ->
+  let P := 2 ^ W in
+  let R := P - 1 in
+  let q := w / R in
+  w + q + 1 < 2 ^ 32 ->
+  q - 1 <= q1 <= q ->
+  u32_shr (u32_add (u32_add w q1) 1) W = q.
 Proof.
-  intros q Hq.
-  apply (check_m10_enc_dec_sound 1023 q check_m10_enc_dec_ok). lia.
+  intros W w q1 HW Hw Hq1 P R q Hovf Hq.
+  assert (HP : 2 <= P) by (unfold P; assert (2 ^ 1 <= 2 ^ W) by (apply Z.pow_le_mono_r; lia); simpl in *; lia).
+  assert (HR : 1 <= R) by (unfold R; lia).
+  pose proof (Z.div_mod w R ltac:(lia)) as Hdm; fold q in Hdm.
+  pose proof (Z.mod_pos_bound w R ltac:(lia)) as Hrm.
+  set (r := w mod R) in *.
+  assert (Hq0 : 0 <= q) by (unfold q; apply Z.div_pos; lia).
+  rewrite (u32_add_small w q1) by lia.
+  rewrite (u32_add_small (w + q1) 1) by lia.
+  rewrite u32_shr_small by lia. fold P.
+  assert (Heq : w + q * (P - R) = q * P + r) by (unfold R in *; nia).
+  assert (PR : P - R = 1) by (unfold R; lia).
+  assert (Hlo : q * P <= w + q1 + 1) by nia.
+  assert (Hhi : w + q1 + 1 < (q + 1) * P) by (unfold R in *; nia).
+  assert (Hd1 : q <= (w + q1 + 1) / P) by (apply Z.div_le_lower_bound; lia).
+  assert (Hd2 : (w + q1 + 1) / P < q + 1) by (apply Z.div_lt_upper_bound; lia).
+  lia.
 Qed.
 
-Lemma m10_enc_lane_bounds : forall q,
-  0 <= m10_enc_lane q < 1024.
+Lemma mersenne_polish1 : forall W w s,
+  1 <= W <= 30 ->
+  0 <= w ->
+  0 <= s ->
+  let P := 2 ^ W in
+  let R := P - 1 in
+  let q := w / R in
+  w + q + 1 < 2 ^ 32 ->
+  q - R <= s <= q ->
+  let q1 := u32_shr (u32_add (u32_add w s) 1) W in
+  0 <= q1 /\ q - 1 <= q1 <= q.
 Proof.
-  intro q. unfold m10_enc_lane.
-  replace 1023 with (Z.ones 10) by reflexivity.
-  rewrite Z.land_ones by lia. apply Z.mod_pos_bound. lia.
+  intros W w s HW Hw Hs P R q Hovf Hsb q1.
+  assert (HP : 2 <= P) by (unfold P; assert (2 ^ 1 <= 2 ^ W) by (apply Z.pow_le_mono_r; lia); simpl in *; lia).
+  assert (HR : 1 <= R) by (unfold R; lia).
+  pose proof (Z.div_mod w R ltac:(lia)) as Hdm; fold q in Hdm.
+  pose proof (Z.mod_pos_bound w R ltac:(lia)) as Hrm.
+  set (r := w mod R) in *.
+  unfold q1.
+  rewrite (u32_add_small w s) by lia.
+  rewrite (u32_add_small (w + s) 1) by lia.
+  rewrite u32_shr_small by lia. fold P.
+  split; [apply Z.div_pos; lia|].
+  assert (Hlo : (q - 1) * P <= w + s + 1) by (unfold R in *; nia).
+  assert (Hhi : w + s + 1 < (q + 1) * P) by (unfold R in *; nia).
+  split; [apply Z.div_le_lower_bound; lia | apply Z.lt_succ_r, Z.div_lt_upper_bound; lia].
 Qed.
 
-Theorem m10_pack3_bounds : forall q0 q1 q2,
-  0 <= m10_pack3_u32 q0 q1 q2 < 1073741824.
+Theorem m_mrem_s_exact : forall W w,
+  1 <= W <= 30 ->
+  0 <= w ->
+  let P := 2 ^ W in
+  let R := P - 1 in
+  let lvls := P / 2 - 1 in
+  w + w / R < 2 ^ 32 ->
+  m_mrem_s lvls R w (w / R) = w mod R - lvls.
 Proof.
-  intros q0 q1 q2. unfold m10_pack3_u32.
-  pose proof (m10_enc_lane_bounds q0).
-  pose proof (m10_enc_lane_bounds q1).
-  pose proof (m10_enc_lane_bounds q2).
-  rewrite !Z.shiftl_mul_pow2 by lia.
-  change (2 ^ 10) with 1024. change (2 ^ 20) with 1048576. lia.
+  intros W w HW Hw P R lvls Hovf.
+  assert (HP : 2 <= P) by (unfold P; assert (2 ^ 1 <= 2 ^ W) by (apply Z.pow_le_mono_r; lia); simpl in *; lia).
+  assert (HR : 1 <= R) by (unfold R; lia).
+  set (q := w / R) in *. set (r := w mod R).
+  pose proof (Z.div_mod w R ltac:(lia)) as Hdm; fold q r in Hdm.
+  pose proof (Z.mod_pos_bound w R ltac:(lia)) as Hrm; fold r in Hrm.
+  assert (Hq0 : 0 <= q) by (unfold q; apply Z.div_pos; lia).
+  unfold m_mrem_s.
+  rewrite u32_add_small by lia.
+  replace R with (Z.ones W) by (unfold R, P; rewrite Z.ones_equiv; lia).
+  rewrite Z.land_ones by lia. fold P.
+  replace (w + q) with (r + q * P) by (clearbody q r; unfold R in Hdm; nia).
+  rewrite Z.mod_add by lia.
+  rewrite Z.mod_small by (clearbody r; unfold R in *; lia).
+  reflexivity.
 Qed.
 
-Lemma m10_dec_lane_land : forall x,
-  m10_dec_lane x = m10_dec_lane (Z.land x 1023).
+Ltac norm_pow2 :=
+  change (2 ^ 32) with 4294967296 in *;
+  repeat match goal with
+  | |- context [2 ^ ?k] =>
+      let v := eval vm_compute in (2 ^ k) in change (2 ^ k) with v
+  | H : context [2 ^ ?k] |- _ =>
+      let v := eval vm_compute in (2 ^ k) in change (2 ^ k) with v in H
+  | |- context [?a ^ ?k] =>
+      let v := eval vm_compute in (a ^ k) in change (a ^ k) with v
+  | H : context [?a ^ ?k] |- _ =>
+      let v := eval vm_compute in (a ^ k) in change (a ^ k) with v in H
+  | |- context [(?p - 1) ^ ?k] =>
+      let v := eval vm_compute in ((p - 1) ^ k) in change ((p - 1) ^ k) with v
+  | H : context [(?p - 1) ^ ?k] |- _ =>
+      let v := eval vm_compute in ((p - 1) ^ k) in change ((p - 1) ^ k) with v in H
+  end.
+
+Ltac pose_divs :=
+  repeat match goal with
+  | |- context [?a / ?b] =>
+      lazymatch goal with
+      | _ : a = b * (a / b) + a mod b |- _ => fail
+      | _ => pose proof (Z.div_mod a b ltac:(lia)); pose proof (Z.mod_pos_bound a b ltac:(lia))
+      end
+  end.
+
+Ltac no_u32 x :=
+  lazymatch x with
+  | context [u32_add] => fail
+  | context [u32_shr] => fail
+  | _ => idtac
+  end.
+
+Ltac step_u32 :=
+  cbv zeta;
+  match goal with
+  | |- context [u32_shr ?a ?n] =>
+      no_u32 a; rewrite (u32_shr_small a n) by (norm_pow2; pose_divs; lia); norm_pow2; pose_divs
+  | |- context [u32_add ?a ?b] =>
+      no_u32 a; no_u32 b; rewrite (u32_add_small a b) by (norm_pow2; pose_divs; lia)
+  end.
+
+Theorem m_mdiv_d2_exact : forall W w,
+  (W = 4 \/ W = 6 \/ W = 8 \/ W = 10) ->
+  let P := 2 ^ W in
+  let R := P - 1 in
+  0 <= w < R ^ 2 ->
+  m_mdiv_d2 W w = w / R.
 Proof.
-  intro x. unfold m10_dec_lane. rewrite <- Z.land_assoc, Z.land_diag. reflexivity.
+  intros W w HW P R Hw. unfold R, P, m_mdiv_d2 in *. clear R P.
+  destruct HW as [->|[->|[->| ->]]]; norm_pow2; repeat step_u32; pose_divs; lia.
 Qed.
 
-Theorem m10_pack3_roundtrip : forall q0 q1 q2,
-  -511 <= q0 <= 511 ->
-  -511 <= q1 <= 511 ->
-  -511 <= q2 <= 511 ->
-  m10_unpack0 (m10_pack3_u32 q0 q1 q2) = q0 /\
-  m10_unpack1 (m10_pack3_u32 q0 q1 q2) = q1 /\
-  m10_unpack2 (m10_pack3_u32 q0 q1 q2) = q2.
+Theorem m_mdiv_d3_exact : forall W w,
+  (W = 4 \/ W = 6 \/ W = 8 \/ W = 10) ->
+  let P := 2 ^ W in
+  let R := P - 1 in
+  0 <= w < R ^ 3 ->
+  m_mdiv_d3 W w = w / R.
 Proof.
-  intros q0 q1 q2 H0 H1 H2.
-  unfold m10_unpack0, m10_unpack1, m10_unpack2, m10_pack3_u32.
-  set (u0 := m10_enc_lane q0). set (u1 := m10_enc_lane q1). set (u2 := m10_enc_lane q2).
-  pose proof (m10_enc_lane_bounds q0) as B0; fold u0 in B0.
-  pose proof (m10_enc_lane_bounds q1) as B1; fold u1 in B1.
-  pose proof (m10_enc_lane_bounds q2) as B2; fold u2 in B2.
-  rewrite !Z.shiftl_mul_pow2 by lia.
-  change (2 ^ 10) with 1024. change (2 ^ 20) with 1048576.
-  set (w := u0 + u1 * 1024 + u2 * 1048576).
-  assert (EL0 : Z.land w 1023 = u0).
-  { replace 1023 with (Z.ones 10) by reflexivity. rewrite Z.land_ones by lia.
-    change (2 ^ 10) with 1024. unfold w.
-    replace (u0 + u1 * 1024 + u2 * 1048576) with (1024 * (u1 + u2 * 1024) + u0) by ring.
-    symmetry. apply Z.mod_unique with (u1 + u2 * 1024); lia. }
-  assert (ES1 : Z.shiftr w 10 = u1 + u2 * 1024).
-  { rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 10) with 1024. unfold w.
-    replace (u0 + u1 * 1024 + u2 * 1048576) with (1024 * (u1 + u2 * 1024) + u0) by ring.
-    symmetry. apply Z.div_unique with u0; lia. }
-  assert (EL1 : Z.land (Z.shiftr w 10) 1023 = u1).
-  { rewrite ES1. replace 1023 with (Z.ones 10) by reflexivity. rewrite Z.land_ones by lia.
-    change (2 ^ 10) with 1024.
-    replace (u1 + u2 * 1024) with (1024 * u2 + u1) by ring.
-    symmetry. apply Z.mod_unique with u2; lia. }
-  assert (ES2 : Z.shiftr w 20 = u2).
-  { rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 20) with 1048576. unfold w.
-    replace (u0 + u1 * 1024 + u2 * 1048576) with (1048576 * u2 + (u0 + u1 * 1024)) by ring.
-    symmetry. apply Z.div_unique with (u0 + u1 * 1024); lia. }
-  assert (EL2 : Z.land (Z.shiftr w 20) 1023 = u2).
-  { rewrite ES2. replace 1023 with (Z.ones 10) by reflexivity. rewrite Z.land_ones by lia.
-    apply Z.mod_small. change (2 ^ 10) with 1024. lia. }
-  fold (m10_dec_lane w).
-  rewrite (m10_dec_lane_land w), EL0.
-  rewrite (m10_dec_lane_land (Z.shiftr w 10)), EL1.
-  rewrite (m10_dec_lane_land (Z.shiftr w 20)), EL2.
-  unfold u0, u1, u2.
-  rewrite (m10_enc_dec_roundtrip q0 H0), (m10_enc_dec_roundtrip q1 H1), (m10_enc_dec_roundtrip q2 H2).
-  repeat split; reflexivity.
+  intros W w HW P R Hw. unfold R, P, m_mdiv_d3 in *. clear R P.
+  destruct HW as [->|[->|[->| ->]]]; norm_pow2; repeat step_u32; pose_divs; lia.
+Qed.
+
+Theorem m_mdiv_d4_exact : forall W w,
+  (W = 4 \/ W = 6 \/ W = 8) ->
+  let P := 2 ^ W in
+  let R := P - 1 in
+  0 <= w < R ^ 4 ->
+  m_mdiv_d4 W w = w / R.
+Proof.
+  intros W w HW P R Hw. unfold R, P, m_mdiv_d4 in *. clear R P.
+  destruct HW as [->|[->| ->]]; norm_pow2; repeat step_u32; pose_divs; lia.
+Qed.
+
+Theorem m_mdiv_d6_exact : forall W w,
+  let P := 2 ^ W in
+  let R := P - 1 in
+  ((W = 4 /\ 0 <= w < R ^ 6) \/ (W = 6 /\ 0 <= w < R ^ 5)) ->
+  m_mdiv_d6 W w = w / R.
+Proof.
+  intros W w P R Hw. unfold R, P, m_mdiv_d6 in *. clear R P.
+  destruct Hw as [[-> Hw] | [-> Hw]]; norm_pow2; repeat step_u32; pose_divs; lia.
+Qed.
+
+Theorem m_mdiv_d8_exact : forall w,
+  0 <= w < 15 ^ 8 ->
+  m_mdiv_d8 4 w = w / 15.
+Proof.
+  intros w Hw. unfold m_mdiv_d8. norm_pow2. repeat step_u32. pose_divs. lia.
+Qed.
+
+Lemma horner_step_peel : forall lv acc q,
+  0 < lv <= 511 ->
+  let R := 2 * lv + 1 in
+  0 <= acc ->
+  -lv <= q <= lv ->
+  acc * R + (q + lv) < 2 ^ 32 ->
+  let w := m_poly_horner_step R acc (q + lv) in
+  w = acc * R + (q + lv) /\
+  u32_div w R = acc /\
+  u32_mod w R - lv = q.
+Proof.
+  intros lv acc q Hlv R Hacc Hq Hovf w.
+  assert (HR32 : 0 < R < 2 ^ 32) by (unfold R; change (2 ^ 32) with 4294967296; lia).
+  unfold w, m_poly_horner_step.
+  rewrite u32_mul_small by nia.
+  rewrite u32_add_small by nia.
+  split; [reflexivity|].
+  rewrite u32_div_small by nia.
+  rewrite u32_mod_small by nia.
+  replace (acc * R + (q + lv)) with ((q + lv) + acc * R) by ring.
+  rewrite Z.div_add by lia.
+  rewrite Z.div_small by (unfold R; lia).
+  rewrite Z.mod_add by lia.
+  rewrite Z.mod_small by (unfold R; lia).
+  split; lia.
+Qed.
+
+Local Ltac solve_pack_rt B_c lv_c R_c pow_c :=
+  unfold m_poly_pack3, m_poly_pack4, m_poly_pack5, m_poly_pack8, m_poly_coeff_at, m_poly_radix in *;
+  cbv zeta in *;
+  change (m_lin_levels B_c) with lv_c in *;
+  change (2 * lv_c + 1) with R_c in *;
+  change (R_c ^ _) with pow_c;
+  try change (Z.to_nat 0) with 0%nat;
+  try change (Z.to_nat 1) with 1%nat;
+  try change (Z.to_nat 2) with 2%nat;
+  try change (Z.to_nat 3) with 3%nat;
+  try change (Z.to_nat 4) with 4%nat;
+  try change (Z.to_nat 5) with 5%nat;
+  try change (Z.to_nat 6) with 6%nat;
+  try change (Z.to_nat 7) with 7%nat;
+  simpl m_poly_shr_n;
+  repeat match goal with
+  | |- context [m_poly_horner_step R_c ?acc (?q + lv_c)] =>
+    lazymatch acc with
+    | context [m_poly_horner_step] => fail
+    | _ =>
+      let H := fresh "Hp" in
+      let Hv := fresh "Hv" in
+      let Hd := fresh "Hd" in
+      let Hm := fresh "Hm" in
+      let a := fresh "a" in
+      let Ea := fresh "Ea" in
+      assert (H := horner_step_peel lv_c acc q ltac:(lia) ltac:(lia) ltac:(lia)
+                     ltac:(change (2 ^ 32) with 4294967296; lia));
+      cbv zeta in H;
+      change (2 * lv_c + 1) with R_c in H;
+      remember (m_poly_horner_step R_c acc (q + lv_c)) as a eqn:Ea in *;
+      clear Ea;
+      destruct H as [Hv [Hd Hm]]
+    end
+  end;
+  repeat match goal with
+  | H : u32_div _ _ = _ |- _ => rewrite H; clear H
+  | H : u32_mod _ _ - _ = _ |- _ => rewrite H; clear H
+  end;
+  rewrite u32_mod_small by (change (2 ^ 32) with 4294967296; lia);
+  rewrite Z.mod_small by lia;
+  repeat split; lia.
+
+Theorem m_poly_pack3_roundtrip : forall q0 q1 q2,
+  -511 <= q0 <= 511 -> -511 <= q1 <= 511 -> -511 <= q2 <= 511 ->
+  let w := m_poly_pack3 9 q0 q1 q2 in
+  0 <= w < 1023 ^ 3 /\
+  m_poly_coeff_at 9 0 w = q0 /\
+  m_poly_coeff_at 9 1 w = q1 /\
+  m_poly_coeff_at 9 2 w = q2.
+Proof.
+  intros q0 q1 q2 H0 H1 H2 w; subst w.
+  solve_pack_rt 9 511 1023 1070599167.
+Qed.
+
+Theorem m_poly_pack4_roundtrip : forall q0 q1 q2 q3,
+  -127 <= q0 <= 127 -> -127 <= q1 <= 127 -> -127 <= q2 <= 127 -> -127 <= q3 <= 127 ->
+  let w := m_poly_pack4 7 q0 q1 q2 q3 in
+  0 <= w < 255 ^ 4 /\
+  m_poly_coeff_at 7 0 w = q0 /\
+  m_poly_coeff_at 7 1 w = q1 /\
+  m_poly_coeff_at 7 2 w = q2 /\
+  m_poly_coeff_at 7 3 w = q3.
+Proof.
+  intros q0 q1 q2 q3 H0 H1 H2 H3 w; subst w.
+  solve_pack_rt 7 127 255 4228250625.
+Qed.
+
+Theorem m_poly_pack5_roundtrip : forall q0 q1 q2 q3 q4,
+  -31 <= q0 <= 31 -> -31 <= q1 <= 31 -> -31 <= q2 <= 31 -> -31 <= q3 <= 31 -> -31 <= q4 <= 31 ->
+  let w := m_poly_pack5 5 q0 q1 q2 q3 q4 in
+  0 <= w < 63 ^ 5 /\
+  m_poly_coeff_at 5 0 w = q0 /\ m_poly_coeff_at 5 1 w = q1 /\
+  m_poly_coeff_at 5 2 w = q2 /\ m_poly_coeff_at 5 3 w = q3 /\ m_poly_coeff_at 5 4 w = q4.
+Proof.
+  intros q0 q1 q2 q3 q4 H0 H1 H2 H3 H4 w; subst w.
+  solve_pack_rt 5 31 63 992436543.
+Qed.
+
+Theorem m_poly_pack8_roundtrip : forall q0 q1 q2 q3 q4 q5 q6 q7,
+  -7 <= q0 <= 7 -> -7 <= q1 <= 7 -> -7 <= q2 <= 7 -> -7 <= q3 <= 7 ->
+  -7 <= q4 <= 7 -> -7 <= q5 <= 7 -> -7 <= q6 <= 7 -> -7 <= q7 <= 7 ->
+  let w := m_poly_pack8 3 q0 q1 q2 q3 q4 q5 q6 q7 in
+  0 <= w < 15 ^ 8 /\
+  m_poly_coeff_at 3 0 w = q0 /\ m_poly_coeff_at 3 1 w = q1 /\ m_poly_coeff_at 3 2 w = q2 /\ m_poly_coeff_at 3 3 w = q3 /\
+  m_poly_coeff_at 3 4 w = q4 /\ m_poly_coeff_at 3 5 w = q5 /\ m_poly_coeff_at 3 6 w = q6 /\ m_poly_coeff_at 3 7 w = q7.
+Proof.
+  intros q0 q1 q2 q3 q4 q5 q6 q7 H0 H1 H2 H3 H4 H5 H6 H7 w; subst w.
+  solve_pack_rt 3 7 15 2562890625.
 Qed.
 
 Definition m_attn_v_r_bias (q_pv : Z) : Z :=
-  q_pv * 256 - 2328.
+  q_pv * 256 - 2620.
 
-Definition m_corr_r_off : Z := -1661.
-
-Definition m_u4_to_lin_i8_vals : list Z :=
-  [0; 1; 2; 3; 4; 5; 6; 7; 0; -1; -2; -3; -4; -5; -6; -7].
-
-Definition m_u4_to_lin_i8 (nib : Z) : Z :=
-  nth (Z.to_nat (Z.land nib 15)) m_u4_to_lin_i8_vals 0.
+Definition m_corr_r_off : Z := -1953.
 
 (* 5-step branchless integer MSB for 1 <= x < 2^31 *)
 Definition m_msb32 (x : Z) : Z :=

@@ -119,7 +119,7 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
 #endif
             pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
             const char * bpw_env = std::getenv("PTLF_BPW");
-            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 8;
+            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 7;
             pm->n_layer    = (int) model.hparams.n_layer();
             pm->n_embd     = (int) model.hparams.n_embd;
             pm->n_ff       = (int) model.hparams.n_ff();
@@ -178,14 +178,17 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             pm->tg_rollback_pos = -1;
             if (pm->bpw_user > 0) {
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
-                if (ptlf_ext_ptlf_tg_enable_m2_stage() && out_t && out_t->data) {
+                const char * tg_st_env = std::getenv("PTLF_TG_STAGED");
+                const int tg_staged = tg_st_env ? (std::atoi(tg_st_env) != 0) : (ptlf_ext_ptlf_tg_enable_m3_stage() != 0);
+                pm->tg_enable_staged = tg_staged;
+                if (tg_staged && out_t && out_t->data) {
                     const int draft_b = (int) ptlf_ext_ptlf_lmhead_draft_bpw();
                     const int batch_n = (int) ptlf_ext_ptlf_tg_batch_size();
                     ptlf_pack_tensor_from_ptlf16_gamma_explicit(
                         draft_b, 0, (const uint16_t *) out_t->data, pm->output_norm,
-                        (size_t) out_t->ne[1], (size_t) out_t->ne[0], &pm->output_w_m2);
-                    pm->tg_h_buf      = (uint8_t  *) calloc((size_t) batch_n * ptlf_m7_packed_stride((size_t) pm->n_embd), 1);
-                    pm->tg_logits_m10 = (uint16_t *) calloc((size_t) batch_n * (size_t) pm->n_vocab, sizeof(uint16_t));
+                        (size_t) out_t->ne[1], (size_t) out_t->ne[0], &pm->output_w_m3);
+                    pm->tg_h_buf     = (uint8_t  *) calloc((size_t) batch_n * ptlf_m7_packed_stride((size_t) pm->n_embd), 1);
+                    pm->tg_logits_m9 = (uint16_t *) calloc((size_t) batch_n * (size_t) pm->n_vocab, sizeof(uint16_t));
                 }
                 if (model.per_layer_model_proj) {
                     ptlf_pack_ggml_2d(pm->bpw_user, "per_layer_model_proj.weight", model.per_layer_model_proj, &pm->per_layer_model_proj);

@@ -297,15 +297,15 @@ let () =
   emit_u16_arr oc "ptlf_tv_attn_rot" (rot_coeffs 7 m7_attn_out);
 
   let bpw = [|
-    ptlf_select_bpw_z 4 1 0;
-    ptlf_select_bpw_z 4 3 1;
-    ptlf_select_bpw_z 4 2 2;
-    ptlf_select_bpw_z 4 2 3;
-    ptlf_select_bpw_z 4 2 4;
-    ptlf_select_bpw_z 4 2 5;
-    ptlf_select_bpw_z 4 2 6;
-    ptlf_select_bpw_z 4 2 7;
-    ptlf_select_bpw_z 2 2 7;
+    ptlf_select_bpw_z 5 1 0;
+    ptlf_select_bpw_z 5 3 1;
+    ptlf_select_bpw_z 5 2 2;
+    ptlf_select_bpw_z 5 2 3;
+    ptlf_select_bpw_z 5 2 4;
+    ptlf_select_bpw_z 5 2 5;
+    ptlf_select_bpw_z 5 2 6;
+    ptlf_select_bpw_z 5 2 7;
+    ptlf_select_bpw_z 3 2 7;
     ptlf_select_bpw_z 9 2 7;
   |] in
   emit_u16_arr oc "ptlf_tv_load_bpw" bpw;

@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 *)
 (* Non-commercial and educational use only; no production use; no patent grant. See LICENSE-PTLF. *)
 (* ===================================================================== *)
-(* ptlf_lmhead_tg.v -- Two-stage TG LM head (m2 GEMV + n=8 m10 GEMM)     *)
+(* ptlf_lmhead_tg.v -- Two-stage TG LM head (m3 GEMV + n=8 m9 GEMM)      *)
 (*                     with Radix KV prefix verification and rollback.   *)
 (* ===================================================================== *)
 
@@ -13,15 +13,15 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition ptlf_tg_enable_m2_stage : bool := false.
-Definition ptlf_tg_batch_size     : Z := 8.
-Definition ptlf_lmhead_draft_bpw  : Z := 2.
-Definition ptlf_lmhead_verify_bpw : Z := 10.
+Definition ptlf_tg_enable_m3_stage : bool := false.
+Definition ptlf_tg_batch_size      : Z := 8.
+Definition ptlf_lmhead_draft_bpw   : Z := 3.
+Definition ptlf_lmhead_verify_bpw  : Z := 9.
 
-(* Select active LM head m-format bit-width for current decode step:
-   - Batched evaluation (n_out >= 8): m10 GEMM directly
-   - TG steps 0..6 (buf_count + n_out < 8): m2 GEMV initial output
-   - TG step 7 (buf_count + n_out >= 8): m10 GEMM over accumulated n=8 batch *)
+(* Select active LM head odd m-format for current decode step:
+   - Batched evaluation (n_out >= 8): m9 GEMM directly
+   - TG steps 0..6 (buf_count + n_out < 8): m3 GEMV initial output
+   - TG step 7 (buf_count + n_out >= 8): m9 GEMM over accumulated n=8 batch *)
 Definition tg_lmhead_select_bpw (n_out buf_count : Z) : Z :=
   if 8 <=? n_out then ptlf_lmhead_verify_bpw
   else if buf_count + n_out <? ptlf_tg_batch_size then ptlf_lmhead_draft_bpw
@@ -73,20 +73,20 @@ Definition radix_kv_rollback (n_keep : nat) (kv_seq : kv_head) : kv_head :=
   firstn n_keep kv_seq.
 
 (* 8-token LM head weight traffic (bytes) per 32-col block row:
-   m10 block = 44B (uint32[11], 3 per uint32), m2 block = 16B (u4[16]) *)
-Definition cost_lmhead_8tok_direct_m10_bytes (n_vocab nb_embd : Z) : Z :=
+   m9 block = 44B (uint32[11], R=1023), m3 block = 16B (uint32[4], R=15) *)
+Definition cost_lmhead_8tok_direct_m9_bytes (n_vocab nb_embd : Z) : Z :=
   8 * n_vocab * nb_embd * 44.
 
-Definition cost_lmhead_8tok_staged_m2_m10_bytes (n_vocab nb_embd : Z) : Z :=
+Definition cost_lmhead_8tok_staged_m3_m9_bytes (n_vocab nb_embd : Z) : Z :=
   7 * n_vocab * nb_embd * 16 + n_vocab * nb_embd * 44.
 
 (* --------------------------------------------------------------------- *)
 (* Formal Proofs (zero Admitted)                                         *)
 (* --------------------------------------------------------------------- *)
 
-Theorem tg_lmhead_draft_uses_m2 : forall buf_count,
+Theorem tg_lmhead_draft_uses_m3 : forall buf_count,
   0 <= buf_count < 7 ->
-  tg_lmhead_select_bpw 1 buf_count = 2 /\
+  tg_lmhead_select_bpw 1 buf_count = 3 /\
   tg_lmhead_should_verify 1 buf_count = false /\
   tg_lmhead_next_count 1 buf_count = buf_count + 1.
 Proof.
@@ -99,17 +99,17 @@ Proof.
   simpl. repeat split; reflexivity.
 Qed.
 
-Theorem tg_lmhead_step8_uses_m10_gemm :
-  tg_lmhead_select_bpw 1 7 = 10 /\
+Theorem tg_lmhead_step8_uses_m9_gemm :
+  tg_lmhead_select_bpw 1 7 = 9 /\
   tg_lmhead_should_verify 1 7 = true /\
   tg_lmhead_next_count 1 7 = 0.
 Proof.
   vm_compute. repeat split; reflexivity.
 Qed.
 
-Theorem tg_lmhead_batch_ge8_uses_m10_gemm : forall n_out buf_count,
+Theorem tg_lmhead_batch_ge8_uses_m9_gemm : forall n_out buf_count,
   8 <= n_out ->
-  tg_lmhead_select_bpw n_out buf_count = 10 /\
+  tg_lmhead_select_bpw n_out buf_count = 9 /\
   tg_lmhead_should_verify n_out buf_count = false /\
   tg_lmhead_next_count n_out buf_count = 0.
 Proof.
@@ -141,17 +141,14 @@ Proof.
   lia.
 Qed.
 
-(* Rolling back the KV sequence after an 8-step speculative batch (base ++ spec_kvs)
-   to length (length base + n_acc + 1) yields the exact causal prefix with zero
-   contamination from rejected draft suffix steps. *)
 Theorem radix_kv_rollback_exact_prefix :
-  forall (base spec_kvs : kv_head) (draft_toks m10_toks : list Z),
-  let n_acc := length (prefix_match draft_toks m10_toks) in
+  forall (base spec_kvs : kv_head) (draft_toks m9_toks : list Z),
+  let n_acc := length (prefix_match draft_toks m9_toks) in
   (n_acc < length spec_kvs)%nat ->
   radix_kv_rollback (length base + S n_acc) (base ++ spec_kvs) =
   base ++ firstn (S n_acc) spec_kvs.
 Proof.
-  intros base spec_kvs draft_toks m10_toks n_acc Hlt.
+  intros base spec_kvs draft_toks m9_toks n_acc Hlt.
   unfold radix_kv_rollback.
   rewrite firstn_app.
   replace (length base + S n_acc - length base)%nat with (S n_acc) by lia.
@@ -159,26 +156,25 @@ Proof.
   reflexivity.
 Qed.
 
-(* Matched prefix tokens between m2 draft and m10 batch-8 verification are identical *)
-Theorem tg_m2_m10_accepted_tokens_agree :
-  forall (draft_toks m10_toks : list Z),
-  let n_acc := length (prefix_match draft_toks m10_toks) in
-  firstn n_acc draft_toks = firstn n_acc m10_toks.
+Theorem tg_m3_m9_accepted_tokens_agree :
+  forall (draft_toks m9_toks : list Z),
+  let n_acc := length (prefix_match draft_toks m9_toks) in
+  firstn n_acc draft_toks = firstn n_acc m9_toks.
 Proof.
-  intros draft_toks m10_toks n_acc. unfold n_acc.
+  intros draft_toks m9_toks n_acc. unfold n_acc.
   rewrite <- prefix_match_soundness.
   rewrite <- prefix_match_soundness_r.
   reflexivity.
 Qed.
 
-(* 2.25x LM head weight byte reduction (156 vs 352 bytes per row-block over 8 tokens) *)
-Theorem lmhead_staged_m2_m10_saves_bandwidth : forall n_vocab nb_embd,
+(* 2.256x LM head weight byte reduction (156 vs 352 bytes per row-block over 8 tokens) *)
+Theorem lmhead_staged_m3_m9_saves_bandwidth : forall n_vocab nb_embd,
   0 < n_vocab -> 0 < nb_embd ->
-  9 * cost_lmhead_8tok_staged_m2_m10_bytes n_vocab nb_embd <
-  4 * cost_lmhead_8tok_direct_m10_bytes n_vocab nb_embd.
+  9 * cost_lmhead_8tok_staged_m3_m9_bytes n_vocab nb_embd <
+  4 * cost_lmhead_8tok_direct_m9_bytes n_vocab nb_embd.
 Proof.
   intros n_vocab nb_embd Hv Hb.
-  unfold cost_lmhead_8tok_staged_m2_m10_bytes, cost_lmhead_8tok_direct_m10_bytes.
+  unfold cost_lmhead_8tok_staged_m3_m9_bytes, cost_lmhead_8tok_direct_m9_bytes.
   assert (HP : 0 < n_vocab * nb_embd) by nia.
   replace (7 * n_vocab * nb_embd * 16 + n_vocab * nb_embd * 44) with (156 * (n_vocab * nb_embd)) by ring.
   replace (8 * n_vocab * nb_embd * 44) with (352 * (n_vocab * nb_embd)) by ring.

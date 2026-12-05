@@ -670,13 +670,16 @@ Proof.
   lia.
 Qed.
 
-(* When a quantized tensor has B >= 4 (m7..m4), corr_k = 0 so Hadamard residual
-   modes (hx_u8, hx_scales) contribute 0 terms to every matmul output. *)
-Definition hmodes_corr_k (B : Z) : Z := if B <=? 3 then 4 else 0.
+(* When a quantized tensor has B >= 6 (m7/m9), corr_k = 0; m5 uses corr_k = 2; m3 uses corr_k = 4. *)
+Definition hmodes_corr_k (B : Z) : Z :=
+  if B <=? 3 then 4
+  else if B <=? 5 then 2
+  else 0.
 
-Theorem hmodes_gate_b_ge_4_exact : forall B,
-  4 <= B -> hmodes_corr_k B = 0.
+Theorem hmodes_gate_b_ge_6_exact : forall B,
+  6 <= B -> hmodes_corr_k B = 0.
 Proof.
   intros B HB. unfold hmodes_corr_k.
-  destruct (Z.leb_spec B 3); [lia | reflexivity].
+  destruct (Z.leb_spec B 3); [lia|].
+  destruct (Z.leb_spec B 5); [lia | reflexivity].
 Qed.

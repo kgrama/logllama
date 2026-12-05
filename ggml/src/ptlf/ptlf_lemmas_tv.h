@@ -104,6 +104,6 @@ static const uint16_t ptlf_tv_attn_rot[2] = {
 };
 
 static const uint16_t ptlf_tv_load_bpw[10] = {
-    10, 10, 10, 10, 10, 10, 10, 4, 2, 8,
+    9, 9, 9, 9, 9, 9, 9, 5, 3, 9,
 };
 

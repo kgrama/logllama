@@ -59,9 +59,11 @@ Definition p16_clamp (x : Z) : Z := Z.min P16_CMAX (Z.max 1 x).
 
 Definition v32_set1   (x : Z) : Z   := x.
 Definition v32_add    (a b : Z) : Z := a + b.
+Definition v32_uadd   (a b : Z) : Z := u32_add a b.
 Definition v32_sub    (a b : Z) : Z := a - b.
 Definition v32_mullo  (a b : Z) : Z := a * b.
 Definition v32_srai   (a n : Z) : Z := Z.shiftr a n.
+Definition v32_srli   (a n : Z) : Z := u32_shr a n.
 Definition v32_slli   (a n : Z) : Z := Z.shiftl a n.
 Definition v32_and    (a b : Z) : Z := Z.land a b.
 Definition v32_or     (a b : Z) : Z := Z.lor a b.
@@ -193,10 +195,11 @@ Definition isa_acc_norm1_q_v32 (sum q : Z) : Z :=
 Definition isa_m_comb_scale_v16 (w_rel x_rel : Z) : Z :=
   v16_and (v16_mulhrs_s16 w_rel x_rel) (v16_set1 U16_MAX).
 
-(* Branchless 16-lane m8 [-255..255] -> exact m7 int8 [-127..127] over v16 *)
-Definition isa_m8_to_i8_v16 (x : Z) : Z :=
+(* Branchless 16-lane m9 [-511..511] -> exact m7 int8 [-127..127] over v16 *)
+Definition isa_m9_to_i8_v16 (x : Z) : Z :=
   let ax := v16_abs_s16 x in
-  let m  := v16_mulhi_u16 (v16_add (v16_mullo ax (v16_set1 127)) (v16_set1 128)) (v16_set1 257) in
+  let w  := v16_add (v16_mullo ax (v16_set1 127)) (v16_set1 255) in
+  let m  := v16_srli (v16_add (v16_add w (v16_srli w 9)) (v16_set1 1)) 9 in
   v16_sign_s16 m x.
 
 (* Branchless Q12 relative block scale [0..7534] over v32 *)
@@ -227,15 +230,66 @@ Definition isa_m_quant_signed_v32 (lvls x rec : Z) : Z :=
 Definition isa_m_q8_mac_lane_v32 (acc dot4 sc : Z) : Z :=
   v32_add acc (v32_mullo dot4 sc).
 
-(* Branchless 3-in-uint32 m10 lane unpackers over v32 *)
-Definition isa_m10_u0_v32 (w : Z) : Z :=
-  v32_sub (v32_xor (v32_and w (v32_set1 1023)) (v32_set1 512)) (v32_set1 512).
+(* Exact multiply-free Mersenne Horner polynomial unpackers over v32 for odd m in {9, 7, 5, 3} *)
+Definition isa_mdiv1023_d2_v32 (w : Z) : Z :=
+  v32_srli (v32_uadd (v32_uadd w (v32_srli w 10)) (v32_set1 1)) 10.
+Definition isa_mdiv1023_d3_v32 (w : Z) : Z :=
+  let q1 := v32_srli (v32_uadd (v32_uadd w (v32_srli w 10)) (v32_set1 1)) 10 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 10.
+Definition isa_mrem1023_s_v32 (w q : Z) : Z :=
+  v32_sub (v32_and (v32_uadd w q) (v32_set1 1023)) (v32_set1 511).
 
-Definition isa_m10_u1_v32 (w : Z) : Z :=
-  isa_m10_u0_v32 (v32_srai w 10).
+Definition isa_mdiv255_d2_v32 (w : Z) : Z :=
+  v32_srli (v32_uadd (v32_uadd w (v32_srli w 8)) (v32_set1 1)) 8.
+Definition isa_mdiv255_d3_v32 (w : Z) : Z :=
+  let q1 := v32_srli (v32_uadd (v32_uadd w (v32_srli w 8)) (v32_set1 1)) 8 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 8.
+Definition isa_mdiv255_d4_v32 (w : Z) : Z :=
+  let s  := v32_uadd (v32_srli w 8) (v32_srli w 16) in
+  let q1 := v32_srli (v32_uadd (v32_uadd w s) (v32_set1 1)) 8 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 8.
+Definition isa_mrem255_s_v32 (w q : Z) : Z :=
+  v32_sub (v32_and (v32_uadd w q) (v32_set1 255)) (v32_set1 127).
 
-Definition isa_m10_u2_v32 (w : Z) : Z :=
-  isa_m10_u0_v32 (v32_srai w 20).
+Definition isa_mdiv63_d2_v32 (w : Z) : Z :=
+  v32_srli (v32_uadd (v32_uadd w (v32_srli w 6)) (v32_set1 1)) 6.
+Definition isa_mdiv63_d3_v32 (w : Z) : Z :=
+  let q1 := v32_srli (v32_uadd (v32_uadd w (v32_srli w 6)) (v32_set1 1)) 6 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 6.
+Definition isa_mdiv63_d4_v32 (w : Z) : Z :=
+  let s  := v32_uadd (v32_srli w 6) (v32_srli w 12) in
+  let q1 := v32_srli (v32_uadd (v32_uadd w s) (v32_set1 1)) 6 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 6.
+Definition isa_mdiv63_d6_v32 (w : Z) : Z :=
+  let s0 := v32_uadd (v32_srli w 6) (v32_srli w 12) in
+  let s  := v32_uadd s0 (v32_srli s0 12) in
+  let q1 := v32_srli (v32_uadd (v32_uadd w s) (v32_set1 1)) 6 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 6.
+Definition isa_mrem63_s_v32 (w q : Z) : Z :=
+  v32_sub (v32_and (v32_uadd w q) (v32_set1 63)) (v32_set1 31).
+
+Definition isa_mdiv15_d2_v32 (w : Z) : Z :=
+  v32_srli (v32_uadd (v32_uadd w (v32_srli w 4)) (v32_set1 1)) 4.
+Definition isa_mdiv15_d3_v32 (w : Z) : Z :=
+  let q1 := v32_srli (v32_uadd (v32_uadd w (v32_srli w 4)) (v32_set1 1)) 4 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 4.
+Definition isa_mdiv15_d4_v32 (w : Z) : Z :=
+  let s  := v32_uadd (v32_srli w 4) (v32_srli w 8) in
+  let q1 := v32_srli (v32_uadd (v32_uadd w s) (v32_set1 1)) 4 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 4.
+Definition isa_mdiv15_d6_v32 (w : Z) : Z :=
+  let s0 := v32_uadd (v32_srli w 4) (v32_srli w 8) in
+  let s  := v32_uadd s0 (v32_srli s0 8) in
+  let q1 := v32_srli (v32_uadd (v32_uadd w s) (v32_set1 1)) 4 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 4.
+Definition isa_mdiv15_d8_v32 (w : Z) : Z :=
+  let s0 := v32_uadd (v32_srli w 4) (v32_srli w 8) in
+  let s1 := v32_uadd s0 (v32_srli s0 8) in
+  let s  := v32_uadd s1 (v32_srli s1 16) in
+  let q1 := v32_srli (v32_uadd (v32_uadd w s) (v32_set1 1)) 4 in
+  v32_srli (v32_uadd (v32_uadd w q1) (v32_set1 1)) 4.
+Definition isa_mrem15_s_v32 (w q : Z) : Z :=
+  v32_sub (v32_and (v32_uadd w q) (v32_set1 15)) (v32_set1 7).
 
 (* --------------------------------------------------------------------- *)
 (* 4. Formal equivalence proofs (zero Admitted)                          *)
@@ -664,26 +718,26 @@ Proof.
     reflexivity.
 Qed.
 
-Fixpoint check_isa_m8_to_i8 (n : nat) : bool :=
+Fixpoint check_isa_m9_to_i8 (n : nat) : bool :=
   match n with
   | O => true
   | S n' =>
       let m := Z.of_nat n' in
-      let pos_ok := (isa_m8_to_i8_v16 m =? m_lin_i8_from_m8 m) in
+      let pos_ok := (isa_m9_to_i8_v16 m =? m_lin_i8_from_m9 m) in
       let neg_in := Z.land (- m) U16_MAX in
-      let neg_exp := Z.land (- m_lin_i8_from_m8 m) U16_MAX in
-      let neg_ok := (isa_m8_to_i8_v16 neg_in =? neg_exp) in
-      pos_ok && neg_ok && check_isa_m8_to_i8 n'
+      let neg_exp := Z.land (- m_lin_i8_from_m9 m) U16_MAX in
+      let neg_ok := (isa_m9_to_i8_v16 neg_in =? neg_exp) in
+      pos_ok && neg_ok && check_isa_m9_to_i8 n'
   end.
 
-Lemma check_isa_m8_to_i8_ok : check_isa_m8_to_i8 256 = true.
+Lemma check_isa_m9_to_i8_ok : check_isa_m9_to_i8 512 = true.
 Proof. vm_compute. reflexivity. Qed.
 
-Lemma check_isa_m8_to_i8_sound : forall n m,
-  check_isa_m8_to_i8 n = true ->
+Lemma check_isa_m9_to_i8_sound : forall n m,
+  check_isa_m9_to_i8 n = true ->
   0 <= m < Z.of_nat n ->
-  isa_m8_to_i8_v16 m = m_lin_i8_from_m8 m /\
-  isa_m8_to_i8_v16 (Z.land (- m) U16_MAX) = Z.land (- m_lin_i8_from_m8 m) U16_MAX.
+  isa_m9_to_i8_v16 m = m_lin_i8_from_m9 m /\
+  isa_m9_to_i8_v16 (Z.land (- m) U16_MAX) = Z.land (- m_lin_i8_from_m9 m) U16_MAX.
 Proof.
   induction n as [| n' IH]; intros m Hchk Hm; [lia|].
   simpl in Hchk.
@@ -694,13 +748,13 @@ Proof.
   - apply IH; [exact Hrest | lia].
 Qed.
 
-Theorem isa_m8_to_i8_v16_equiv : forall mag,
-  0 <= mag <= 255 ->
-  isa_m8_to_i8_v16 mag = m_lin_i8_from_m8 mag /\
-  isa_m8_to_i8_v16 (Z.land (- mag) U16_MAX) = Z.land (- m_lin_i8_from_m8 mag) U16_MAX.
+Theorem isa_m9_to_i8_v16_equiv : forall mag,
+  0 <= mag <= 511 ->
+  isa_m9_to_i8_v16 mag = m_lin_i8_from_m9 mag /\
+  isa_m9_to_i8_v16 (Z.land (- mag) U16_MAX) = Z.land (- m_lin_i8_from_m9 mag) U16_MAX.
 Proof.
   intros mag Hmag.
-  apply (check_isa_m8_to_i8_sound 256 mag check_isa_m8_to_i8_ok). lia.
+  apply (check_isa_m9_to_i8_sound 512 mag check_isa_m9_to_i8_ok). lia.
 Qed.
 
 Theorem isa_m_quant_signed_v32_equiv : forall lvls x rec,
@@ -713,7 +767,7 @@ Proof.
   destruct (x <? 0); simpl; lia.
 Qed.
 
-(* No int16 saturation in vpmaddubsw for m7..m2 (127 x 127): 2 * 127 * 127 = 32258 <= 32767 *)
+(* No int16 saturation in vpmaddubsw for m7/m5/m3 (127 x 127): 2 * 127 * 127 = 32258 <= 32767 *)
 Theorem isa_m_q8_vpmaddubsw_no_sat : forall a0 a1 b0 b1,
   0 <= a0 <= 127 -> 0 <= a1 <= 127 ->
   -127 <= b0 <= 127 -> -127 <= b1 <= 127 ->
@@ -722,7 +776,7 @@ Proof.
   intros a0 a1 b0 b1 Ha0 Ha1 Hb0 Hb1. nia.
 Qed.
 
-(* No int32 overflow across 16 blocks of m7..m2 (512 columns) without inner-loop shifts *)
+(* No int32 overflow across 16 blocks of m7/m5/m3 (512 columns) without inner-loop shifts *)
 Theorem isa_m_q8_chunk16_no_overflow_i8 : forall k acc quad_sum sc,
   0 <= k < 16 ->
   Z.abs acc <= k * 111741712 ->
@@ -737,42 +791,42 @@ Proof.
   split; lia.
 Qed.
 
-(* No int32 overflow across 4 blocks of m8 (128 columns) without inner-loop shifts *)
-Theorem isa_m_q8_chunk4_no_overflow_m8 : forall k acc quad_sum sc,
-  0 <= k < 4 ->
-  Z.abs acc <= k * 450493200 ->
-  Z.abs quad_sum <= 4 * 255 * 255 ->
-  0 <= sc <= 1732 ->
-  Z.abs (isa_m_q8_mac_lane_v32 acc quad_sum sc) <= (k + 1) * 450493200 /\
-  (k + 1) * 450493200 <= 2147483647.
+(* Exact equivalence of SIMD Mersenne Horner polynomial unpackers across odd {m9, m7, m5, m3} *)
+Theorem isa_mpoly_unpack_v32_equiv : forall w q,
+  isa_mdiv1023_d2_v32 w = m_mdiv_d2 10 w /\
+  isa_mdiv1023_d3_v32 w = m_mdiv_d3 10 w /\
+  isa_mrem1023_s_v32 w q = m_mrem_s 511 1023 w q /\
+  isa_mdiv255_d2_v32 w = m_mdiv_d2 8 w /\
+  isa_mdiv255_d3_v32 w = m_mdiv_d3 8 w /\
+  isa_mdiv255_d4_v32 w = m_mdiv_d4 8 w /\
+  isa_mrem255_s_v32 w q = m_mrem_s 127 255 w q /\
+  isa_mdiv63_d2_v32 w = m_mdiv_d2 6 w /\
+  isa_mdiv63_d3_v32 w = m_mdiv_d3 6 w /\
+  isa_mdiv63_d4_v32 w = m_mdiv_d4 6 w /\
+  isa_mdiv63_d6_v32 w = m_mdiv_d6 6 w /\
+  isa_mrem63_s_v32 w q = m_mrem_s 31 63 w q /\
+  isa_mdiv15_d2_v32 w = m_mdiv_d2 4 w /\
+  isa_mdiv15_d3_v32 w = m_mdiv_d3 4 w /\
+  isa_mdiv15_d4_v32 w = m_mdiv_d4 4 w /\
+  isa_mdiv15_d6_v32 w = m_mdiv_d6 4 w /\
+  isa_mdiv15_d8_v32 w = m_mdiv_d8 4 w /\
+  isa_mrem15_s_v32 w q = m_mrem_s 7 15 w q.
 Proof.
-  intros k acc quad_sum sc Hk Hacc Hq Hsc.
-  unfold isa_m_q8_mac_lane_v32, v32_add, v32_mullo.
-  assert (Hp : Z.abs (quad_sum * sc) <= 450493200) by nia.
-  split; lia.
+  intros w q. repeat split; reflexivity.
 Qed.
 
-(* Exact equivalence of SIMD 3-in-uint32 m10 lane unpackers with scalar spec *)
-Theorem isa_m10_unpack_v32_equiv : forall w,
-  isa_m10_u0_v32 w = m10_unpack0 w /\
-  isa_m10_u1_v32 w = m10_unpack1 w /\
-  isa_m10_u2_v32 w = m10_unpack2 w.
-Proof.
-  intro w. repeat split; reflexivity.
-Qed.
-
-(* No int32 overflow across 2 blocks of m10 sensitive weights without inner-loop shifts *)
-Theorem isa_m_q8_chunk2_no_overflow_m10 : forall k acc quad_sum sc,
+(* No int32 overflow across 2 blocks of m9 x m9 (quad >> 1 bounded by 2 * 511 * 511 = 522242) *)
+Theorem isa_m_q8_chunk2_no_overflow_m9 : forall k acc quad_sum_shr1 sc,
   0 <= k < 2 ->
-  Z.abs acc <= k * 902753040 ->
-  Z.abs quad_sum <= 4 * 511 * 255 ->
+  Z.abs acc <= k * 904523144 ->
+  Z.abs quad_sum_shr1 <= 2 * 511 * 511 ->
   0 <= sc <= 1732 ->
-  Z.abs (isa_m_q8_mac_lane_v32 acc quad_sum sc) <= (k + 1) * 902753040 /\
-  (k + 1) * 902753040 <= 2147483647.
+  Z.abs (isa_m_q8_mac_lane_v32 acc quad_sum_shr1 sc) <= (k + 1) * 904523144 /\
+  (k + 1) * 904523144 <= 2147483647.
 Proof.
-  intros k acc quad_sum sc Hk Hacc Hq Hsc.
+  intros k acc quad_sum_shr1 sc Hk Hacc Hq Hsc.
   unfold isa_m_q8_mac_lane_v32, v32_add, v32_mullo.
-  assert (Hp : Z.abs (quad_sum * sc) <= 902753040) by nia.
+  assert (Hp : Z.abs (quad_sum_shr1 * sc) <= 904523144) by nia.
   split; lia.
 Qed.
 
@@ -861,3 +915,780 @@ Proof.
   assert (HM : 0 <= M) by (unfold M; nia).
   lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 6. 32-Element Block-SIMD ISA (b8 / b16 / b32) & Proved Block Kernels  *)
+(* --------------------------------------------------------------------- *)
+
+Definition isa_p16_code_r_v16 (c : Z) : Z :=
+  v16_and c (v16_set1 P16_CMAX).
+
+Theorem isa_p16_code_r_v16_equiv : forall c,
+  0 <= c <= U16_MAX -> isa_p16_code_r_v16 c = code_r c.
+Proof.
+  intros c Hc. reflexivity.
+Qed.
+
+Record b8_t := mk_b8 {
+  b8_0 : Z; b8_1 : Z; b8_2 : Z; b8_3 : Z;
+  b8_4 : Z; b8_5 : Z; b8_6 : Z; b8_7 : Z
+}.
+
+Record b16_t := mk_b16 { b16_lo : b8_t; b16_hi : b8_t }.
+Record b32_t := mk_b32 { b32_lo : b16_t; b32_hi : b16_t }.
+Record b32_i16_t := mk_b32_i16 { b32_i16_lo : b16_t; b32_i16_hi : b16_t }.
+Record b32_i32_t := mk_b32_i32 {
+  b32_i32_0 : b8_t; b32_i32_1 : b8_t; b32_i32_2 : b8_t; b32_i32_3 : b8_t
+}.
+Record b32_pair_t := mk_b32_pair { b32_p0 : b32_t; b32_p1 : b32_t }.
+
+Definition b8_map1 (f : Z -> Z) (a : b8_t) : b8_t :=
+  mk_b8 (f (b8_0 a)) (f (b8_1 a)) (f (b8_2 a)) (f (b8_3 a))
+        (f (b8_4 a)) (f (b8_5 a)) (f (b8_6 a)) (f (b8_7 a)).
+
+Definition b8_map2 (f : Z -> Z -> Z) (a b : b8_t) : b8_t :=
+  mk_b8 (f (b8_0 a) (b8_0 b)) (f (b8_1 a) (b8_1 b)) (f (b8_2 a) (b8_2 b)) (f (b8_3 a) (b8_3 b))
+        (f (b8_4 a) (b8_4 b)) (f (b8_5 a) (b8_5 b)) (f (b8_6 a) (b8_6 b)) (f (b8_7 a) (b8_7 b)).
+
+Definition b8_map3 (f : Z -> Z -> Z -> Z) (m a b : b8_t) : b8_t :=
+  mk_b8 (f (b8_0 m) (b8_0 a) (b8_0 b)) (f (b8_1 m) (b8_1 a) (b8_1 b))
+        (f (b8_2 m) (b8_2 a) (b8_2 b)) (f (b8_3 m) (b8_3 a) (b8_3 b))
+        (f (b8_4 m) (b8_4 a) (b8_4 b)) (f (b8_5 m) (b8_5 a) (b8_5 b))
+        (f (b8_6 m) (b8_6 a) (b8_6 b)) (f (b8_7 m) (b8_7 a) (b8_7 b)).
+
+Definition s16_sat (x : Z) : Z := Z.min 32767 (Z.max (-32768) x).
+Definition s8_sat  (x : Z) : Z := Z.min 127 (Z.max (-128) x).
+
+(* Leaf 8-lane int32 SIMD ISA instructions (Extraction NoInline) *)
+Definition b8_set1    (x : Z) : b8_t       := mk_b8 x x x x x x x x.
+Definition b8_add     (a b : b8_t) : b8_t  := b8_map2 Z.add a b.
+Definition b8_uadd    (a b : b8_t) : b8_t  := b8_map2 u32_add a b.
+Definition b8_sub     (a b : b8_t) : b8_t  := b8_map2 Z.sub a b.
+Definition b8_mullo   (a b : b8_t) : b8_t  := b8_map2 Z.mul a b.
+Definition b8_and     (a b : b8_t) : b8_t  := b8_map2 Z.land a b.
+Definition b8_or      (a b : b8_t) : b8_t  := b8_map2 Z.lor a b.
+Definition b8_xor     (a b : b8_t) : b8_t  := b8_map2 Z.lxor a b.
+Definition b8_min     (a b : b8_t) : b8_t  := b8_map2 Z.min a b.
+Definition b8_max     (a b : b8_t) : b8_t  := b8_map2 Z.max a b.
+Definition b8_abs     (a : b8_t) : b8_t    := b8_map1 Z.abs a.
+Definition b8_srai    (a : b8_t) (n : Z) : b8_t := b8_map1 (fun x => Z.shiftr x n) a.
+Definition b8_srli    (a : b8_t) (n : Z) : b8_t := b8_map1 (fun x => u32_shr x n) a.
+Definition b8_slli    (a : b8_t) (n : Z) : b8_t := b8_map1 (fun x => Z.shiftl x n) a.
+Definition b8_sra_var (a : b8_t) (n : Z) : b8_t := b8_map1 (fun x => Z.shiftr x n) a.
+Definition b8_cmpgt   (a b : b8_t) : b8_t  := b8_map2 v32_cmpgt a b.
+Definition b8_select  (m a b : b8_t) : b8_t := b8_map3 v32_select m a b.
+
+Definition b8_lut_trib (idx : b8_t) : b8_t :=
+  b8_map1 (fun i => trib_at (Z.min 16 (Z.max 0 i))) idx.
+
+Definition b8_lut_mant (idx : b8_t) : b8_t :=
+  b8_map1 (fun i => mant_at (Z.land i 255)) idx.
+
+Definition b8_bfly4 (x : b8_t) : b8_t :=
+  mk_b8 (b8_0 x + b8_4 x) (b8_1 x + b8_5 x) (b8_2 x + b8_6 x) (b8_3 x + b8_7 x)
+        (b8_0 x - b8_4 x) (b8_1 x - b8_5 x) (b8_2 x - b8_6 x) (b8_3 x - b8_7 x).
+
+Definition b8_bfly2 (x : b8_t) : b8_t :=
+  mk_b8 (b8_0 x + b8_2 x) (b8_1 x + b8_3 x) (b8_0 x - b8_2 x) (b8_1 x - b8_3 x)
+        (b8_4 x + b8_6 x) (b8_5 x + b8_7 x) (b8_4 x - b8_6 x) (b8_5 x - b8_7 x).
+
+Definition b8_bfly1 (x : b8_t) : b8_t :=
+  mk_b8 (b8_0 x + b8_1 x) (b8_0 x - b8_1 x) (b8_2 x + b8_3 x) (b8_2 x - b8_3 x)
+        (b8_4 x + b8_5 x) (b8_4 x - b8_5 x) (b8_6 x + b8_7 x) (b8_6 x - b8_7 x).
+
+Definition b8_m9_tail (td0 td1 td2 : b8_t) : b8_t :=
+  mk_b8 (b8_0 td0) (b8_1 td0) (b8_2 td0) (b8_0 td2)
+        (b8_0 td1) (b8_1 td1) (b8_2 td1) (b8_3 td2).
+
+Definition b8_set7_from0 (d s : b8_t) : b8_t :=
+  mk_b8 (b8_0 d) (b8_1 d) (b8_2 d) (b8_3 d) (b8_4 d) (b8_5 d) (b8_6 d) (b8_0 s).
+Definition b8_set7_from1 (d s : b8_t) : b8_t :=
+  mk_b8 (b8_0 d) (b8_1 d) (b8_2 d) (b8_3 d) (b8_4 d) (b8_5 d) (b8_6 d) (b8_1 s).
+Definition b8_set7_from2 (d s : b8_t) : b8_t :=
+  mk_b8 (b8_0 d) (b8_1 d) (b8_2 d) (b8_3 d) (b8_4 d) (b8_5 d) (b8_6 d) (b8_2 s).
+Definition b8_set7_from3 (d s : b8_t) : b8_t :=
+  mk_b8 (b8_0 d) (b8_1 d) (b8_2 d) (b8_3 d) (b8_4 d) (b8_5 d) (b8_6 d) (b8_3 s).
+
+Definition b8_hsum (x : b8_t) : Z :=
+  b8_0 x + b8_1 x + b8_2 x + b8_3 x + b8_4 x + b8_5 x + b8_6 x + b8_7 x.
+
+Definition b8_hmax (x : b8_t) : Z :=
+  Z.max (Z.max (Z.max (b8_0 x) (b8_1 x)) (Z.max (b8_2 x) (b8_3 x)))
+        (Z.max (Z.max (b8_4 x) (b8_5 x)) (Z.max (b8_6 x) (b8_7 x))).
+
+(* Leaf 16-lane int16 and 32-lane int8 packing & dot instructions *)
+Definition b16_pack_s32 (lo hi : b8_t) : b16_t :=
+  mk_b16 (b8_map1 s16_sat lo) (b8_map1 s16_sat hi).
+
+Definition b8_lo_s16 (v : b16_t) : b8_t := b16_lo v.
+Definition b8_hi_s16 (v : b16_t) : b8_t := b16_hi v.
+
+Definition m9_to_i8_signed_lane (v : Z) : Z :=
+  let ax := Z.land (Z.abs v) U16_MAX in
+  let w  := Z.land (ax * 127 + 255) U16_MAX in
+  let m  := Z.shiftr (Z.land (Z.land (w + Z.shiftr w 9) U16_MAX + 1) U16_MAX) 9 in
+  if v =? 0 then 0 else if v <? 0 then - m else m.
+
+Definition b16_m9_to_i8 (x : b16_t) : b16_t :=
+  mk_b16 (b8_map1 m9_to_i8_signed_lane (b16_lo x))
+         (b8_map1 m9_to_i8_signed_lane (b16_hi x)).
+
+Definition b32_pack_s16 (lo hi : b16_t) : b32_t :=
+  mk_b32 (mk_b16 (b8_map1 s8_sat (b16_lo lo)) (b8_map1 s8_sat (b16_hi lo)))
+         (mk_b16 (b8_map1 s8_sat (b16_lo hi)) (b8_map1 s8_sat (b16_hi hi))).
+
+Definition b32_pack2_m3 (d0 d1 d2 d3 d4 d5 d6 d7 : b8_t) : b32_pair_t :=
+  let lo4 (x : b8_t) (y : b8_t) :=
+    mk_b8 (s8_sat (b8_0 x)) (s8_sat (b8_1 x)) (s8_sat (b8_2 x)) (s8_sat (b8_3 x))
+          (s8_sat (b8_0 y)) (s8_sat (b8_1 y)) (s8_sat (b8_2 y)) (s8_sat (b8_3 y)) in
+  let hi4 (x : b8_t) (y : b8_t) :=
+    mk_b8 (s8_sat (b8_4 x)) (s8_sat (b8_5 x)) (s8_sat (b8_6 x)) (s8_sat (b8_7 x))
+          (s8_sat (b8_4 y)) (s8_sat (b8_5 y)) (s8_sat (b8_6 y)) (s8_sat (b8_7 y)) in
+  mk_b32_pair
+    (mk_b32 (mk_b16 (lo4 d0 d1) (lo4 d2 d3)) (mk_b16 (lo4 d4 d5) (lo4 d6 d7)))
+    (mk_b32 (mk_b16 (hi4 d0 d1) (hi4 d2 d3)) (mk_b16 (hi4 d4 d5) (hi4 d6 d7))).
+
+Definition quad4_b8 (x w : b8_t) : Z * Z :=
+  (b8_0 x * b8_0 w + b8_1 x * b8_1 w + b8_2 x * b8_2 w + b8_3 x * b8_3 w,
+   b8_4 x * b8_4 w + b8_5 x * b8_5 w + b8_6 x * b8_6 w + b8_7 x * b8_7 w).
+
+Definition b8_dot_i8_quads (vx w : b32_t) : b8_t :=
+  let '(q0, q1) := quad4_b8 (b16_lo (b32_lo vx)) (b16_lo (b32_lo w)) in
+  let '(q2, q3) := quad4_b8 (b16_hi (b32_lo vx)) (b16_hi (b32_lo w)) in
+  let '(q4, q5) := quad4_b8 (b16_lo (b32_hi vx)) (b16_lo (b32_hi w)) in
+  let '(q6, q7) := quad4_b8 (b16_hi (b32_hi vx)) (b16_hi (b32_hi w)) in
+  mk_b8 q0 q1 q2 q3 q4 q5 q6 q7.
+
+Definition b8_dot_i16_quads (x w : b32_i16_t) : b8_t :=
+  let xl0 := b16_lo (b32_i16_lo x) in let xl1 := b16_hi (b32_i16_lo x) in
+  let xh0 := b16_lo (b32_i16_hi x) in let xh1 := b16_hi (b32_i16_hi x) in
+  let wl0 := b16_lo (b32_i16_lo w) in let wl1 := b16_hi (b32_i16_lo w) in
+  let wh0 := b16_lo (b32_i16_hi w) in let wh1 := b16_hi (b32_i16_hi w) in
+  mk_b8
+    (b8_0 xl0 * b8_0 wl0 + b8_1 xl0 * b8_1 wl0 + b8_0 xh0 * b8_0 wh0 + b8_1 xh0 * b8_1 wh0)
+    (b8_2 xl0 * b8_2 wl0 + b8_3 xl0 * b8_3 wl0 + b8_2 xh0 * b8_2 wh0 + b8_3 xh0 * b8_3 wh0)
+    (b8_4 xl0 * b8_4 wl0 + b8_5 xl0 * b8_5 wl0 + b8_4 xh0 * b8_4 wh0 + b8_5 xh0 * b8_5 wh0)
+    (b8_6 xl0 * b8_6 wl0 + b8_7 xl0 * b8_7 wl0 + b8_6 xh0 * b8_6 wh0 + b8_7 xh0 * b8_7 wh0)
+    (b8_0 xl1 * b8_0 wl1 + b8_1 xl1 * b8_1 wl1 + b8_0 xh1 * b8_0 wh1 + b8_1 xh1 * b8_1 wh1)
+    (b8_2 xl1 * b8_2 wl1 + b8_3 xl1 * b8_3 wl1 + b8_2 xh1 * b8_2 wh1 + b8_3 xh1 * b8_3 wh1)
+    (b8_4 xl1 * b8_4 wl1 + b8_5 xl1 * b8_5 wl1 + b8_4 xh1 * b8_4 wh1 + b8_5 xh1 * b8_5 wh1)
+    (b8_6 xl1 * b8_6 wl1 + b8_7 xl1 * b8_7 wl1 + b8_6 xh1 * b8_6 wh1 + b8_7 xh1 * b8_7 wh1).
+
+Definition b8_mac_i8 (acc : b8_t) (vx w : b32_t) (sc : Z) : b8_t :=
+  b8_add acc (b8_mullo (b8_dot_i8_quads vx w) (b8_set1 sc)).
+
+Definition b8_mac_m9 (acc : b8_t) (x w : b32_i16_t) (sc : Z) : b8_t :=
+  b8_add acc (b8_mullo (b8_srai (b8_dot_i16_quads x w) 1) (b8_set1 sc)).
+
+Definition b8_dot_i16_i8 (x : b32_i16_t) (w : b32_t) : b8_t :=
+  b8_dot_i16_quads x (mk_b32_i16 (b32_lo w) (b32_hi w)).
+
+Definition b8_dot_i16 (x w : b32_i16_t) : b8_t :=
+  b8_dot_i16_quads x w.
+
+(* --- Composed Proved Block-SIMD Kernels (emitted to ptlf_extracted_simd.h) --- *)
+
+(* 1. Mersenne Horner b8 helpers & full 32-element polynomial unpackers *)
+Definition isa_b8_mdiv1023_d2 (w : b8_t) : b8_t :=
+  b8_srli (b8_uadd (b8_uadd w (b8_srli w 10)) (b8_set1 1)) 10.
+Definition isa_b8_mdiv1023_d3 (w : b8_t) : b8_t :=
+  let q1 := b8_srli (b8_uadd (b8_uadd w (b8_srli w 10)) (b8_set1 1)) 10 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 10.
+Definition isa_b8_mrem1023_s (w q : b8_t) : b8_t :=
+  b8_sub (b8_and (b8_uadd w q) (b8_set1 1023)) (b8_set1 511).
+
+Definition isa_b8_mdiv255_d2 (w : b8_t) : b8_t :=
+  b8_srli (b8_uadd (b8_uadd w (b8_srli w 8)) (b8_set1 1)) 8.
+Definition isa_b8_mdiv255_d3 (w : b8_t) : b8_t :=
+  let q1 := b8_srli (b8_uadd (b8_uadd w (b8_srli w 8)) (b8_set1 1)) 8 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 8.
+Definition isa_b8_mdiv255_d4 (w : b8_t) : b8_t :=
+  let s  := b8_uadd (b8_srli w 8) (b8_srli w 16) in
+  let q1 := b8_srli (b8_uadd (b8_uadd w s) (b8_set1 1)) 8 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 8.
+Definition isa_b8_mrem255_s (w q : b8_t) : b8_t :=
+  b8_sub (b8_and (b8_uadd w q) (b8_set1 255)) (b8_set1 127).
+
+Definition isa_b8_mdiv63_d2 (w : b8_t) : b8_t :=
+  b8_srli (b8_uadd (b8_uadd w (b8_srli w 6)) (b8_set1 1)) 6.
+Definition isa_b8_mdiv63_d3 (w : b8_t) : b8_t :=
+  let q1 := b8_srli (b8_uadd (b8_uadd w (b8_srli w 6)) (b8_set1 1)) 6 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 6.
+Definition isa_b8_mdiv63_d4 (w : b8_t) : b8_t :=
+  let s  := b8_uadd (b8_srli w 6) (b8_srli w 12) in
+  let q1 := b8_srli (b8_uadd (b8_uadd w s) (b8_set1 1)) 6 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 6.
+Definition isa_b8_mdiv63_d6 (w : b8_t) : b8_t :=
+  let s0 := b8_uadd (b8_srli w 6) (b8_srli w 12) in
+  let s  := b8_uadd s0 (b8_srli s0 12) in
+  let q1 := b8_srli (b8_uadd (b8_uadd w s) (b8_set1 1)) 6 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 6.
+Definition isa_b8_mrem63_s (w q : b8_t) : b8_t :=
+  b8_sub (b8_and (b8_uadd w q) (b8_set1 63)) (b8_set1 31).
+
+Definition isa_b8_mdiv15_d2 (w : b8_t) : b8_t :=
+  b8_srli (b8_uadd (b8_uadd w (b8_srli w 4)) (b8_set1 1)) 4.
+Definition isa_b8_mdiv15_d3 (w : b8_t) : b8_t :=
+  let q1 := b8_srli (b8_uadd (b8_uadd w (b8_srli w 4)) (b8_set1 1)) 4 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 4.
+Definition isa_b8_mdiv15_d4 (w : b8_t) : b8_t :=
+  let s  := b8_uadd (b8_srli w 4) (b8_srli w 8) in
+  let q1 := b8_srli (b8_uadd (b8_uadd w s) (b8_set1 1)) 4 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 4.
+Definition isa_b8_mdiv15_d6 (w : b8_t) : b8_t :=
+  let s0 := b8_uadd (b8_srli w 4) (b8_srli w 8) in
+  let s  := b8_uadd s0 (b8_srli s0 8) in
+  let q1 := b8_srli (b8_uadd (b8_uadd w s) (b8_set1 1)) 4 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 4.
+Definition isa_b8_mdiv15_d8 (w : b8_t) : b8_t :=
+  let s0 := b8_uadd (b8_srli w 4) (b8_srli w 8) in
+  let s1 := b8_uadd s0 (b8_srli s0 8) in
+  let s  := b8_uadd s1 (b8_srli s1 16) in
+  let q1 := b8_srli (b8_uadd (b8_uadd w s) (b8_set1 1)) 4 in
+  b8_srli (b8_uadd (b8_uadd w q1) (b8_set1 1)) 4.
+Definition isa_b8_mrem15_s (w q : b8_t) : b8_t :=
+  b8_sub (b8_and (b8_uadd w q) (b8_set1 15)) (b8_set1 7).
+
+Definition isa_unpack_m9_i32_b32 (u07 u_tail : b8_t) : b32_i32_t :=
+  let q1  := isa_b8_mdiv1023_d3 u07 in
+  let g0  := isa_b8_mrem1023_s u07 q1 in
+  let q2  := isa_b8_mdiv1023_d2 q1 in
+  let g1  := isa_b8_mrem1023_s q1 q2 in
+  let g2  := b8_sub q2 (b8_set1 511) in
+  let tq1 := isa_b8_mdiv1023_d3 u_tail in
+  let td0 := isa_b8_mrem1023_s u_tail tq1 in
+  let tq2 := isa_b8_mdiv1023_d2 tq1 in
+  let td1 := isa_b8_mrem1023_s tq1 tq2 in
+  let td2 := b8_sub tq2 (b8_set1 511) in
+  let g3  := b8_m9_tail td0 td1 td2 in
+  {| b32_i32_0 := g0; b32_i32_1 := g1; b32_i32_2 := g2; b32_i32_3 := g3 |}.
+
+Definition isa_unpack_m9_b32 (u07 u_tail : b8_t) : b32_i16_t :=
+  let g := isa_unpack_m9_i32_b32 u07 u_tail in
+  {| b32_i16_lo := b16_pack_s32 (b32_i32_0 g) (b32_i32_1 g);
+     b32_i16_hi := b16_pack_s32 (b32_i32_2 g) (b32_i32_3 g) |}.
+
+Definition isa_unpack_m7_b32 (u07 : b8_t) : b32_t :=
+  let q1 := isa_b8_mdiv255_d4 u07 in
+  let g0 := isa_b8_mrem255_s u07 q1 in
+  let q2 := isa_b8_mdiv255_d3 q1 in
+  let g1 := isa_b8_mrem255_s q1 q2 in
+  let q3 := isa_b8_mdiv255_d2 q2 in
+  let g2 := isa_b8_mrem255_s q2 q3 in
+  let g3 := b8_sub q3 (b8_set1 127) in
+  b32_pack_s16 (b16_pack_s32 g0 g1) (b16_pack_s32 g2 g3).
+
+Definition isa_unpack_m5_b32 (u06 : b8_t) : b32_t :=
+  let q1 := isa_b8_mdiv63_d6 u06 in
+  let d0 := isa_b8_mrem63_s u06 q1 in
+  let q2 := isa_b8_mdiv63_d4 q1 in
+  let d1 := isa_b8_mrem63_s q1 q2 in
+  let q3 := isa_b8_mdiv63_d3 q2 in
+  let d2 := isa_b8_mrem63_s q2 q3 in
+  let q4 := isa_b8_mdiv63_d2 q3 in
+  let d3 := isa_b8_mrem63_s q3 q4 in
+  let d4 := b8_sub q4 (b8_set1 31) in
+  let g0 := b8_set7_from0 d0 d4 in
+  let g1 := b8_set7_from1 d1 d4 in
+  let g2 := b8_set7_from2 d2 d4 in
+  let g3 := b8_set7_from3 d3 d4 in
+  b32_pack_s16 (b16_pack_s32 g0 g1) (b16_pack_s32 g2 g3).
+
+Definition isa_unpack2_m3_b32 (u_pair : b8_t) : b32_pair_t :=
+  let q1 := isa_b8_mdiv15_d8 u_pair in
+  let d0 := isa_b8_mrem15_s u_pair q1 in
+  let q2 := isa_b8_mdiv15_d8 q1 in
+  let d1 := isa_b8_mrem15_s q1 q2 in
+  let q3 := isa_b8_mdiv15_d6 q2 in
+  let d2 := isa_b8_mrem15_s q2 q3 in
+  let q4 := isa_b8_mdiv15_d6 q3 in
+  let d3 := isa_b8_mrem15_s q3 q4 in
+  let q5 := isa_b8_mdiv15_d4 q4 in
+  let d4 := isa_b8_mrem15_s q4 q5 in
+  let q6 := isa_b8_mdiv15_d3 q5 in
+  let d5 := isa_b8_mrem15_s q5 q6 in
+  let q7 := isa_b8_mdiv15_d2 q6 in
+  let d6 := isa_b8_mrem15_s q6 q7 in
+  let d7 := b8_sub q7 (b8_set1 7) in
+  b32_pack2_m3 d0 d1 d2 d3 d4 d5 d6 d7.
+
+Definition isa_unpack_m3_b32 (u03 : b8_t) : b32_t :=
+  b32_p0 (isa_unpack2_m3_b32 u03).
+
+(* 2. 32-element int32 Fast Walsh-Hadamard Transform *)
+Definition isa_fwht32_b32 (x : b32_i32_t) : b32_i32_t :=
+  let r0 := b32_i32_0 x in let r1 := b32_i32_1 x in
+  let r2 := b32_i32_2 x in let r3 := b32_i32_3 x in
+  let t0 := b8_add r0 r2 in let t2 := b8_sub r0 r2 in
+  let t1 := b8_add r1 r3 in let t3 := b8_sub r1 r3 in
+  let u0 := b8_bfly1 (b8_bfly2 (b8_bfly4 (b8_add t0 t1))) in
+  let u1 := b8_bfly1 (b8_bfly2 (b8_bfly4 (b8_sub t0 t1))) in
+  let u2 := b8_bfly1 (b8_bfly2 (b8_bfly4 (b8_add t2 t3))) in
+  let u3 := b8_bfly1 (b8_bfly2 (b8_bfly4 (b8_sub t2 t3))) in
+  {| b32_i32_0 := u0; b32_i32_1 := u1; b32_i32_2 := u2; b32_i32_3 := u3 |}.
+
+(* 3. Exact Z[T] Tribonacci decode & exact Horner Euclidean linear quantizer *)
+Definition isa_rot_fx_exact_b8 (q_max_u c : b8_t) : b8_t :=
+  let r   := b8_and c (b8_set1 P16_CMAX) in
+  let d   := b8_sub q_max_u (b8_srai r 8) in
+  let tr  := b8_lut_trib (b8_sub (b8_set1 16) d) in
+  let mn  := b8_lut_mant r in
+  let mag := b8_mullo tr mn in
+  let ok1 := b8_cmpgt r (b8_set1 0) in
+  let ok2 := b8_cmpgt d (b8_set1 (-1)) in
+  let ok3 := b8_cmpgt (b8_set1 15) d in
+  let ok  := b8_and ok1 (b8_and ok2 ok3) in
+  let v   := b8_select ok mag (b8_set1 0) in
+  let neg := b8_and c (b8_set1 P16_SIGN) in
+  b8_select neg (b8_sub (b8_set1 0) v) v.
+
+Definition isa_horner_step_b8 (a m two_m m1 m2_1 : b8_t) (qr : b8_t * b8_t) : b8_t * b8_t :=
+  let '(q, r) := qr in
+  let s   := b8_add (b8_add r r) a in
+  let q2  := b8_add q q in
+  let ge2 := b8_cmpgt s m2_1 in
+  let ge1 := b8_cmpgt s m1 in
+  let q'  := b8_select ge2 (b8_add q2 (b8_set1 2))
+               (b8_select ge1 (b8_add q2 (b8_set1 1)) q2) in
+  let r'  := b8_select ge2 (b8_sub s two_m)
+               (b8_select ge1 (b8_sub s m) s) in
+  (q', r').
+
+Definition isa_quant_exact_finish_b8 (lvls : Z) (fx abs_x m m1 : b8_t) (qr : b8_t * b8_t) : b8_t :=
+  let '(q, r) := qr in
+  let vlv   := b8_set1 lvls in
+  let q_rnd := b8_select (b8_cmpgt (b8_add r r) m1) (b8_add q (b8_set1 1)) q in
+  let mag0  := b8_min vlv (b8_select (b8_cmpgt abs_x m1) vlv q_rnd) in
+  let mag   := b8_select (b8_cmpgt m (b8_set1 0)) mag0 (b8_set1 0) in
+  b8_select (b8_cmpgt (b8_set1 0) fx) (b8_sub (b8_set1 0) mag) mag.
+
+Definition isa_quant_exact_b3_b8 (fx : b8_t) (max_abs : Z) : b8_t :=
+  let m     := b8_set1 max_abs in
+  let two_m := b8_add m m in
+  let m1    := b8_sub m (b8_set1 1) in
+  let m2_1  := b8_sub two_m (b8_set1 1) in
+  let abs_x := b8_abs fx in
+  let a     := b8_max (b8_set1 0) (b8_min abs_x m1) in
+  let qr0   := (b8_set1 0, b8_set1 0) in
+  let qr1   := isa_horner_step_b8 a m two_m m1 m2_1 qr0 in
+  let qr2   := isa_horner_step_b8 a m two_m m1 m2_1 qr1 in
+  let qr3   := isa_horner_step_b8 a m two_m m1 m2_1 qr2 in
+  isa_quant_exact_finish_b8 7 fx abs_x m m1 qr3.
+
+Definition isa_quant_exact_b5_b8 (fx : b8_t) (max_abs : Z) : b8_t :=
+  let m     := b8_set1 max_abs in
+  let two_m := b8_add m m in
+  let m1    := b8_sub m (b8_set1 1) in
+  let m2_1  := b8_sub two_m (b8_set1 1) in
+  let abs_x := b8_abs fx in
+  let a     := b8_max (b8_set1 0) (b8_min abs_x m1) in
+  let qr0   := (b8_set1 0, b8_set1 0) in
+  let qr1   := isa_horner_step_b8 a m two_m m1 m2_1 qr0 in
+  let qr2   := isa_horner_step_b8 a m two_m m1 m2_1 qr1 in
+  let qr3   := isa_horner_step_b8 a m two_m m1 m2_1 qr2 in
+  let qr4   := isa_horner_step_b8 a m two_m m1 m2_1 qr3 in
+  let qr5   := isa_horner_step_b8 a m two_m m1 m2_1 qr4 in
+  isa_quant_exact_finish_b8 31 fx abs_x m m1 qr5.
+
+Definition isa_quant_exact_b7_b8 (fx : b8_t) (max_abs : Z) : b8_t :=
+  let m     := b8_set1 max_abs in
+  let two_m := b8_add m m in
+  let m1    := b8_sub m (b8_set1 1) in
+  let m2_1  := b8_sub two_m (b8_set1 1) in
+  let abs_x := b8_abs fx in
+  let a     := b8_max (b8_set1 0) (b8_min abs_x m1) in
+  let qr0   := (b8_set1 0, b8_set1 0) in
+  let qr1   := isa_horner_step_b8 a m two_m m1 m2_1 qr0 in
+  let qr2   := isa_horner_step_b8 a m two_m m1 m2_1 qr1 in
+  let qr3   := isa_horner_step_b8 a m two_m m1 m2_1 qr2 in
+  let qr4   := isa_horner_step_b8 a m two_m m1 m2_1 qr3 in
+  let qr5   := isa_horner_step_b8 a m two_m m1 m2_1 qr4 in
+  let qr6   := isa_horner_step_b8 a m two_m m1 m2_1 qr5 in
+  let qr7   := isa_horner_step_b8 a m two_m m1 m2_1 qr6 in
+  isa_quant_exact_finish_b8 127 fx abs_x m m1 qr7.
+
+Definition isa_quant_exact_b9_b8 (fx : b8_t) (max_abs : Z) : b8_t :=
+  let m     := b8_set1 max_abs in
+  let two_m := b8_add m m in
+  let m1    := b8_sub m (b8_set1 1) in
+  let m2_1  := b8_sub two_m (b8_set1 1) in
+  let abs_x := b8_abs fx in
+  let a     := b8_max (b8_set1 0) (b8_min abs_x m1) in
+  let qr0   := (b8_set1 0, b8_set1 0) in
+  let qr1   := isa_horner_step_b8 a m two_m m1 m2_1 qr0 in
+  let qr2   := isa_horner_step_b8 a m two_m m1 m2_1 qr1 in
+  let qr3   := isa_horner_step_b8 a m two_m m1 m2_1 qr2 in
+  let qr4   := isa_horner_step_b8 a m two_m m1 m2_1 qr3 in
+  let qr5   := isa_horner_step_b8 a m two_m m1 m2_1 qr4 in
+  let qr6   := isa_horner_step_b8 a m two_m m1 m2_1 qr5 in
+  let qr7   := isa_horner_step_b8 a m two_m m1 m2_1 qr6 in
+  let qr8   := isa_horner_step_b8 a m two_m m1 m2_1 qr7 in
+  let qr9   := isa_horner_step_b8 a m two_m m1 m2_1 qr8 in
+  isa_quant_exact_finish_b8 511 fx abs_x m m1 qr9.
+
+(* 4. Runtime fast m9 activation quantize, m9->m7, block_add, hmodes, wsum_v, and GEMM MACs *)
+Definition isa_quant_signed_b8 (lvls rec : Z) (x : b8_t) : b8_t :=
+  let vlv  := b8_set1 lvls in
+  let vrec := b8_set1 rec in
+  let mag  := b8_min vlv (b8_srai (b8_add (b8_mullo (b8_abs x) vrec) (b8_set1 131072)) 18) in
+  b8_select (b8_cmpgt (b8_set1 0) x) (b8_sub (b8_set1 0) mag) mag.
+
+Definition isa_quant32_signed_b32 (fx : b32_i32_t) (lvls rec sh : Z) : b32_i32_t :=
+  {| b32_i32_0 := isa_quant_signed_b8 lvls rec (b8_sra_var (b32_i32_0 fx) sh);
+     b32_i32_1 := isa_quant_signed_b8 lvls rec (b8_sra_var (b32_i32_1 fx) sh);
+     b32_i32_2 := isa_quant_signed_b8 lvls rec (b8_sra_var (b32_i32_2 fx) sh);
+     b32_i32_3 := isa_quant_signed_b8 lvls rec (b8_sra_var (b32_i32_3 fx) sh) |}.
+
+Definition isa_pack_i32_to_i16_b32 (q : b32_i32_t) : b32_i16_t :=
+  {| b32_i16_lo := b16_pack_s32 (b32_i32_0 q) (b32_i32_1 q);
+     b32_i16_hi := b16_pack_s32 (b32_i32_2 q) (b32_i32_3 q) |}.
+
+Definition isa_m9_to_i8_b32 (x : b32_i16_t) : b32_t :=
+  b32_pack_s16 (b16_m9_to_i8 (b32_i16_lo x)) (b16_m9_to_i8 (b32_i16_hi x)).
+
+Definition isa_m9_add_scaled_b32 (ax bx : b32_i16_t) (wa wb : Z) : b32_i32_t :=
+  let vwa := b8_set1 wa in let vwb := b8_set1 wb in
+  let step a b := b8_add (b8_mullo a vwa) (b8_mullo b vwb) in
+  {| b32_i32_0 := step (b8_lo_s16 (b32_i16_lo ax)) (b8_lo_s16 (b32_i16_lo bx));
+     b32_i32_1 := step (b8_hi_s16 (b32_i16_lo ax)) (b8_hi_s16 (b32_i16_lo bx));
+     b32_i32_2 := step (b8_lo_s16 (b32_i16_hi ax)) (b8_lo_s16 (b32_i16_hi bx));
+     b32_i32_3 := step (b8_hi_s16 (b32_i16_hi ax)) (b8_hi_s16 (b32_i16_hi bx)) |}.
+
+Definition isa_scale_i16_b32 (x : b32_i16_t) (wb : Z) : b32_i32_t :=
+  let vwb := b8_set1 wb in
+  {| b32_i32_0 := b8_mullo (b8_lo_s16 (b32_i16_lo x)) vwb;
+     b32_i32_1 := b8_mullo (b8_hi_s16 (b32_i16_lo x)) vwb;
+     b32_i32_2 := b8_mullo (b8_lo_s16 (b32_i16_hi x)) vwb;
+     b32_i32_3 := b8_mullo (b8_hi_s16 (b32_i16_hi x)) vwb |}.
+
+Definition isa_add_i32_b32 (a b : b32_i32_t) : b32_i32_t :=
+  {| b32_i32_0 := b8_add (b32_i32_0 a) (b32_i32_0 b);
+     b32_i32_1 := b8_add (b32_i32_1 a) (b32_i32_1 b);
+     b32_i32_2 := b8_add (b32_i32_2 a) (b32_i32_2 b);
+     b32_i32_3 := b8_add (b32_i32_3 a) (b32_i32_3 b) |}.
+
+Definition isa_sub_i32_b32 (a b : b32_i32_t) : b32_i32_t :=
+  {| b32_i32_0 := b8_sub (b32_i32_0 a) (b32_i32_0 b);
+     b32_i32_1 := b8_sub (b32_i32_1 a) (b32_i32_1 b);
+     b32_i32_2 := b8_sub (b32_i32_2 a) (b32_i32_2 b);
+     b32_i32_3 := b8_sub (b32_i32_3 a) (b32_i32_3 b) |}.
+
+Definition isa_max_abs_b32 (x : b32_i32_t) : Z :=
+  b8_hmax (b8_max (b8_max (b8_abs (b32_i32_0 x)) (b8_abs (b32_i32_1 x)))
+                  (b8_max (b8_abs (b32_i32_2 x)) (b8_abs (b32_i32_3 x)))).
+
+Definition isa_wsum_v_m9_mac_b32 (acc : b32_i32_t) (u07 u_tail : b8_t) (pr : Z) : b32_i32_t :=
+  let v   := isa_unpack_m9_i32_b32 u07 u_tail in
+  let vpr := b8_set1 pr in
+  {| b32_i32_0 := b8_add (b32_i32_0 acc) (b8_mullo (b32_i32_0 v) vpr);
+     b32_i32_1 := b8_add (b32_i32_1 acc) (b8_mullo (b32_i32_1 v) vpr);
+     b32_i32_2 := b8_add (b32_i32_2 acc) (b8_mullo (b32_i32_2 v) vpr);
+     b32_i32_3 := b8_add (b32_i32_3 acc) (b8_mullo (b32_i32_3 v) vpr) |}.
+
+Definition isa_sra_add_b32 (tot acc : b32_i32_t) (sh : Z) : b32_i32_t :=
+  {| b32_i32_0 := b8_add (b32_i32_0 tot) (b8_sra_var (b32_i32_0 acc) sh);
+     b32_i32_1 := b8_add (b32_i32_1 tot) (b8_sra_var (b32_i32_1 acc) sh);
+     b32_i32_2 := b8_add (b32_i32_2 tot) (b8_sra_var (b32_i32_2 acc) sh);
+     b32_i32_3 := b8_add (b32_i32_3 tot) (b8_sra_var (b32_i32_3 acc) sh) |}.
+
+Definition isa_mac_i8_b8 (acc : b8_t) (vx w : b32_t) (sc : Z) : b8_t :=
+  b8_mac_i8 acc vx w sc.
+
+Definition isa_mac_m9_b8 (acc : b8_t) (x w : b32_i16_t) (sc : Z) : b8_t :=
+  b8_mac_m9 acc x w sc.
+
+Definition isa_chunk_acc_b8 (tot c : b8_t) (sh : Z) : b8_t :=
+  b8_add tot (b8_sra_var c sh).
+
+Definition isa_hsum8_shr3_b8 (tot : b8_t) : Z :=
+  b8_hsum (b8_srai tot 3).
+
+Definition isa_dot32_i16_i8_b32 (x : b32_i16_t) (w : b32_t) : Z :=
+  b8_hsum (b8_dot_i16_i8 x w).
+
+Definition isa_dot32_i16_b32 (x w : b32_i16_t) : Z :=
+  b8_hsum (b8_dot_i16 x w).
+
+(* --- Formal Equivalence & Safety Proofs for Block-SIMD Kernels --- *)
+
+Lemma b8_0_set1    : forall x, b8_0 (b8_set1 x) = x. Proof. reflexivity. Qed.
+Lemma b8_set1_map1 : forall f x, b8_map1 f (b8_set1 x) = b8_set1 (f x). Proof. reflexivity. Qed.
+Lemma b8_set1_map2 : forall f x y, b8_map2 f (b8_set1 x) (b8_set1 y) = b8_set1 (f x y). Proof. reflexivity. Qed.
+Lemma b8_set1_map3 : forall f x y z, b8_map3 f (b8_set1 x) (b8_set1 y) (b8_set1 z) = b8_set1 (f x y z). Proof. reflexivity. Qed.
+
+Lemma isa_rot_fx_exact_lane_equiv : forall q_max_u c,
+  0 <= c <= U16_MAX ->
+  b8_0 (isa_rot_fx_exact_b8 (b8_set1 q_max_u) (b8_set1 c)) = m_rot_fx_exact q_max_u c.
+Proof.
+  intros q_max_u c Hc.
+  Opaque mant_at trib_at b8_set1 b8_map1 b8_map2 b8_map3.
+  unfold isa_rot_fx_exact_b8, m_rot_fx_exact, code_r, code_neg,
+         P16_CMAX, P16_SIGN, CODE_MAX16, SIGN16,
+         b8_and, b8_sub, b8_srai, b8_lut_trib, b8_lut_mant,
+         b8_mullo, b8_cmpgt, b8_select; cbv zeta.
+  repeat (rewrite b8_set1_map1 || rewrite b8_set1_map2 || rewrite b8_set1_map3).
+  rewrite b8_0_set1.
+  unfold v32_cmpgt, v32_select.
+  pose proof (land_cmax_bounds c Hc) as Hr. unfold P16_CMAX in Hr.
+  set (r := Z.land c 32767) in *.
+  destruct (Z.eq_dec r 0) as [->|Hr_nz].
+  - simpl. destruct (Z.land c 32768 =? 0); reflexivity.
+  - replace (0 <? r) with true by (symmetry; apply Z.ltb_lt; lia).
+    replace (r =? 0) with false by (symmetry; apply Z.eqb_neq; lia).
+    set (d := q_max_u - Z.shiftr r 8).
+    destruct (Z.ltb_spec d 0) as [Hd_neg|Hd_nn].
+    + replace (-1 <? d) with false by (symmetry; apply Z.ltb_ge; lia).
+      simpl. destruct (Z.land c 32768 =? 0); reflexivity.
+    + replace (-1 <? d) with true by (symmetry; apply Z.ltb_lt; lia).
+      destruct (Z.leb_spec 15 d) as [Hd_hi|Hd_lo].
+      * replace (d <? 15) with false by (symmetry; apply Z.ltb_ge; lia).
+        simpl. destruct (Z.land c 32768 =? 0); reflexivity.
+      * replace (d <? 15) with true by (symmetry; apply Z.ltb_lt; lia).
+        replace (Z.min 16 (Z.max 0 (16 - d))) with (16 - d) by lia.
+        set (mag := trib_at (16 - d) * mant_at (Z.land r 255)).
+        change (Z.land (-1) (Z.land (-1) (-1)) =? 0) with false.
+        destruct (Z.land c 32768 =? 0); cbn [negb]; lia.
+  Transparent mant_at trib_at b8_set1 b8_map1 b8_map2 b8_map3.
+Qed.
+
+Definition horner_step_one (a m : Z) (qr : Z * Z) : Z * Z :=
+  let '(q, r) := qr in
+  let s := 2 * r + a in
+  if 2 * m <=? s then (2 * q + 2, s - 2 * m)
+  else if m <=? s then (2 * q + 1, s - m)
+  else (2 * q, s).
+
+Lemma isa_horner_step_set1 : forall a m q r,
+  isa_horner_step_b8 (b8_set1 a) (b8_set1 m) (b8_set1 (m + m))
+    (b8_set1 (m - 1)) (b8_set1 (m + m - 1)) (b8_set1 q, b8_set1 r) =
+  (b8_set1 (fst (horner_step_one a m (q, r))),
+   b8_set1 (snd (horner_step_one a m (q, r)))).
+Proof.
+  intros a m q r.
+  Opaque b8_set1 b8_map1 b8_map2 b8_map3.
+  unfold isa_horner_step_b8, horner_step_one, b8_add, b8_sub, b8_cmpgt, b8_select; cbv zeta.
+  repeat (rewrite b8_set1_map1 || rewrite b8_set1_map2 || rewrite b8_set1_map3).
+  unfold v32_cmpgt, v32_select.
+  replace (r + r) with (2 * r) by lia.
+  replace (q + q) with (2 * q) by lia.
+  replace (m + m) with (2 * m) by lia.
+  destruct (Z.leb_spec (2 * m) (2 * r + a)) as [H2|H2].
+  - replace (2 * m - 1 <? 2 * r + a) with true by (symmetry; apply Z.ltb_lt; lia).
+    simpl. reflexivity.
+  - replace (2 * m - 1 <? 2 * r + a) with false by (symmetry; apply Z.ltb_ge; lia).
+    destruct (Z.leb_spec m (2 * r + a)) as [H1|H1].
+    + replace (m - 1 <? 2 * r + a) with true by (symmetry; apply Z.ltb_lt; lia).
+      simpl. reflexivity.
+    + replace (m - 1 <? 2 * r + a) with false by (symmetry; apply Z.ltb_ge; lia).
+      simpl. reflexivity.
+  Transparent b8_set1 b8_map1 b8_map2 b8_map3.
+Qed.
+
+Lemma horner_ones_divmod_succ : forall n a m s,
+  horner_ones_divmod (S n) a m (fst s) (snd s) =
+  horner_ones_divmod n a m (fst (horner_step_one a m s)) (snd (horner_step_one a m s)).
+Proof.
+  intros n a m [q r]. cbn [fst snd horner_ones_divmod]; unfold horner_step_one; cbv zeta.
+  destruct (2 * m <=? 2 * r + a); [reflexivity|].
+  destruct (m <=? 2 * r + a); reflexivity.
+Qed.
+
+Definition b8_pair (s : Z * Z) : b8_t * b8_t := (b8_set1 (fst s), b8_set1 (snd s)).
+
+Lemma isa_horner_step_b8_pair : forall a m s,
+  isa_horner_step_b8 (b8_set1 a) (b8_set1 m) (b8_set1 (m + m))
+    (b8_set1 (m - 1)) (b8_set1 (m + m - 1)) (b8_pair s) =
+  b8_pair (horner_step_one a m s).
+Proof.
+  intros a m [q r]. unfold b8_pair; cbn [fst snd]. apply isa_horner_step_set1.
+Qed.
+
+Lemma isa_quant_exact_finish_set1 : forall lvls fx ax m m1v q r,
+  b8_0 (isa_quant_exact_finish_b8 lvls (b8_set1 fx) (b8_set1 ax) (b8_set1 m) (b8_set1 m1v) (b8_set1 q, b8_set1 r)) =
+  let q_rnd := v32_select (v32_cmpgt (r + r) m1v) (q + 1) q in
+  let mag0  := Z.min lvls (v32_select (v32_cmpgt ax m1v) lvls q_rnd) in
+  let mag   := v32_select (v32_cmpgt m 0) mag0 0 in
+  v32_select (v32_cmpgt 0 fx) (0 - mag) mag.
+Proof.
+  intros lvls fx ax m m1v q r.
+  Opaque b8_set1 b8_map1 b8_map2 b8_map3.
+  unfold isa_quant_exact_finish_b8, b8_select, b8_cmpgt, b8_min, b8_add, b8_sub; cbv zeta.
+  repeat (rewrite b8_set1_map1 || rewrite b8_set1_map2 || rewrite b8_set1_map3).
+  rewrite b8_0_set1.
+  reflexivity.
+  Transparent b8_set1 b8_map1 b8_map2 b8_map3.
+Qed.
+
+Theorem isa_quant_exact_b9_lane_equiv : forall fx max_abs,
+  let mag := m_quant_lin_exact 9 (Z.abs fx) max_abs in
+  b8_0 (isa_quant_exact_b9_b8 (b8_set1 fx) max_abs) = (if fx <? 0 then - mag else mag).
+Proof.
+  intros fx m mag. unfold mag, m_quant_lin_exact.
+  Opaque b8_set1 b8_map1 b8_map2 b8_map3 b8_pair isa_horner_step_b8 isa_quant_exact_finish_b8.
+  cbv beta delta [isa_quant_exact_b9_b8] zeta.
+  change (m_lin_levels 9) with 511. change (Z.to_nat 9) with 9%nat.
+  unfold b8_abs, b8_max, b8_min, b8_add, b8_sub.
+  repeat (rewrite b8_set1_map1 || rewrite b8_set1_map2).
+  change (b8_set1 0, b8_set1 0) with (b8_pair (0, 0)).
+  set (av := Z.max 0 (Z.min (Z.abs fx) (m - 1))).
+  replace (m + m - 1) with (m + m - 1) by reflexivity.
+  do 9 rewrite isa_horner_step_b8_pair.
+  set (s9 := horner_step_one av m (horner_step_one av m (horner_step_one av m
+              (horner_step_one av m (horner_step_one av m (horner_step_one av m
+              (horner_step_one av m (horner_step_one av m (horner_step_one av m (0, 0)))))))))).
+  Transparent b8_pair isa_quant_exact_finish_b8.
+  unfold b8_pair; rewrite isa_quant_exact_finish_set1; cbv zeta; unfold v32_cmpgt, v32_select.
+  destruct (Z.leb_spec m 0) as [Hm0|Hmp].
+  - replace (0 <? m) with false by (symmetry; apply Z.ltb_ge; lia).
+    cbn [Z.eqb]. destruct (fx <? 0); reflexivity.
+  - replace (0 <? m) with true by (symmetry; apply Z.ltb_lt; lia).
+    destruct (Z.leb_spec m (Z.abs fx)) as [Hge|Hlt].
+    + replace (m - 1 <? Z.abs fx) with true by (symmetry; apply Z.ltb_lt; lia).
+      cbn [Z.eqb]. replace (Z.min 511 511) with 511 by lia.
+      destruct (Z.ltb_spec fx 0); cbn [Z.eqb]; lia.
+    + replace (m - 1 <? Z.abs fx) with false by (symmetry; apply Z.ltb_ge; lia).
+      assert (Hav : av = Z.abs fx) by (unfold av; lia).
+      assert (Hs : horner_ones_divmod 9 (Z.abs fx) m 0 0 = s9).
+      { unfold s9; rewrite <- Hav.
+        change (horner_ones_divmod 9 av m 0 0) with (horner_ones_divmod 9 av m (fst (0, 0)) (snd (0, 0))).
+        do 9 rewrite horner_ones_divmod_succ.
+        destruct (horner_step_one av m _); reflexivity. }
+      rewrite Hs. destruct s9 as [qf rf]. cbn [fst snd].
+      replace (rf + rf) with (2 * rf) by lia.
+      destruct (Z.leb_spec m (2 * rf)) as [Hr1|Hr0].
+      * replace (m - 1 <? 2 * rf) with true by (symmetry; apply Z.ltb_lt; lia).
+        cbn [Z.eqb]. destruct (Z.ltb_spec fx 0); cbn [Z.eqb]; lia.
+      * replace (m - 1 <? 2 * rf) with false by (symmetry; apply Z.ltb_ge; lia).
+        cbn [Z.eqb]. destruct (Z.ltb_spec fx 0); cbn [Z.eqb]; lia.
+  Transparent b8_set1 b8_map1 b8_map2 b8_map3 isa_horner_step_b8.
+Qed.
+
+Theorem isa_dot32_i16_b32_comm_sum : forall x w,
+  isa_dot32_i16_b32 x w =
+  let xl0 := b16_lo (b32_i16_lo x) in let xl1 := b16_hi (b32_i16_lo x) in
+  let xh0 := b16_lo (b32_i16_hi x) in let xh1 := b16_hi (b32_i16_hi x) in
+  let wl0 := b16_lo (b32_i16_lo w) in let wl1 := b16_hi (b32_i16_lo w) in
+  let wh0 := b16_lo (b32_i16_hi w) in let wh1 := b16_hi (b32_i16_hi w) in
+  b8_hsum (b8_mullo xl0 wl0) + b8_hsum (b8_mullo xl1 wl1) +
+  b8_hsum (b8_mullo xh0 wh0) + b8_hsum (b8_mullo xh1 wh1).
+Proof.
+  intros [[xl0 xl1] [xh0 xh1]] [[wl0 wl1] [wh0 wh1]].
+  Opaque Z.mul.
+  unfold isa_dot32_i16_b32, b8_dot_i16, b8_dot_i16_quads, b8_hsum, b8_mullo, b8_map2; cbv zeta.
+  cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7 b32_i16_lo b32_i16_hi b16_lo b16_hi].
+  lia.
+  Transparent Z.mul.
+Qed.
+
+Definition b8_fwht8 (x : b8_t) : b8_t := b8_bfly1 (b8_bfly2 (b8_bfly4 x)).
+
+Lemma b8_bfly4_add : forall a b, b8_bfly4 (b8_add a b) = b8_add (b8_bfly4 a) (b8_bfly4 b).
+Proof. intros [] []; unfold b8_bfly4, b8_add, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly2_add : forall a b, b8_bfly2 (b8_add a b) = b8_add (b8_bfly2 a) (b8_bfly2 b).
+Proof. intros [] []; unfold b8_bfly2, b8_add, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly1_add : forall a b, b8_bfly1 (b8_add a b) = b8_add (b8_bfly1 a) (b8_bfly1 b).
+Proof. intros [] []; unfold b8_bfly1, b8_add, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly4_sub : forall a b, b8_bfly4 (b8_sub a b) = b8_sub (b8_bfly4 a) (b8_bfly4 b).
+Proof. intros [] []; unfold b8_bfly4, b8_sub, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly2_sub : forall a b, b8_bfly2 (b8_sub a b) = b8_sub (b8_bfly2 a) (b8_bfly2 b).
+Proof. intros [] []; unfold b8_bfly2, b8_sub, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly1_sub : forall a b, b8_bfly1 (b8_sub a b) = b8_sub (b8_bfly1 a) (b8_bfly1 b).
+Proof. intros [] []; unfold b8_bfly1, b8_sub, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+
+Lemma b8_fwht8_add : forall a b, b8_fwht8 (b8_add a b) = b8_add (b8_fwht8 a) (b8_fwht8 b).
+Proof.
+  intros a b. Opaque b8_add b8_bfly1 b8_bfly2 b8_bfly4. unfold b8_fwht8.
+  rewrite b8_bfly4_add, b8_bfly2_add, b8_bfly1_add. reflexivity.
+  Transparent b8_add b8_bfly1 b8_bfly2 b8_bfly4.
+Qed.
+
+Lemma b8_fwht8_sub : forall a b, b8_fwht8 (b8_sub a b) = b8_sub (b8_fwht8 a) (b8_fwht8 b).
+Proof.
+  intros a b. Opaque b8_sub b8_bfly1 b8_bfly2 b8_bfly4. unfold b8_fwht8.
+  rewrite b8_bfly4_sub, b8_bfly2_sub, b8_bfly1_sub. reflexivity.
+  Transparent b8_sub b8_bfly1 b8_bfly2 b8_bfly4.
+Qed.
+
+Lemma b8_bfly4_1 : forall x, b8_bfly4 (b8_bfly1 x) = b8_bfly1 (b8_bfly4 x).
+Proof. intros []; unfold b8_bfly4, b8_bfly1; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly4_2 : forall x, b8_bfly4 (b8_bfly2 x) = b8_bfly2 (b8_bfly4 x).
+Proof. intros []; unfold b8_bfly4, b8_bfly2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly2_1 : forall x, b8_bfly2 (b8_bfly1 x) = b8_bfly1 (b8_bfly2 x).
+Proof. intros []; unfold b8_bfly2, b8_bfly1; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly4_inv : forall x, b8_bfly4 (b8_bfly4 x) = b8_mullo x (b8_set1 2).
+Proof. intros []; unfold b8_bfly4, b8_mullo, b8_set1, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly2_inv : forall x, b8_bfly2 (b8_bfly2 x) = b8_mullo x (b8_set1 2).
+Proof. intros []; unfold b8_bfly2, b8_mullo, b8_set1, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_bfly1_inv : forall x, b8_bfly1 (b8_bfly1 x) = b8_mullo x (b8_set1 2).
+Proof. intros []; unfold b8_bfly1, b8_mullo, b8_set1, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. Qed.
+Lemma b8_fwht8_inv : forall x, b8_fwht8 (b8_fwht8 x) = b8_mullo x (b8_set1 8).
+Proof.
+  intros x.
+  Opaque b8_bfly1 b8_bfly2 b8_bfly4 b8_mullo b8_set1.
+  unfold b8_fwht8.
+  rewrite b8_bfly4_1, b8_bfly4_2, b8_bfly4_inv, b8_bfly2_1, b8_bfly2_inv, b8_bfly1_inv.
+  Transparent b8_mullo b8_set1.
+  destruct x; unfold b8_mullo, b8_set1, b8_map2; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia.
+  Transparent b8_bfly1 b8_bfly2 b8_bfly4.
+Qed.
+
+Lemma isa_fwht32_step : forall r0 r1 r2 r3,
+  isa_fwht32_b32 (mk_b32_i32 r0 r1 r2 r3) =
+  let t0 := b8_add r0 r2 in let t2 := b8_sub r0 r2 in
+  let t1 := b8_add r1 r3 in let t3 := b8_sub r1 r3 in
+  mk_b32_i32 (b8_fwht8 (b8_add t0 t1)) (b8_fwht8 (b8_sub t0 t1))
+             (b8_fwht8 (b8_add t2 t3)) (b8_fwht8 (b8_sub t2 t3)).
+Proof.
+  intros r0 r1 r2 r3.
+  Opaque b8_add b8_sub b8_bfly1 b8_bfly2 b8_bfly4.
+  unfold isa_fwht32_b32, b8_fwht8; reflexivity.
+  Transparent b8_add b8_sub b8_bfly1 b8_bfly2 b8_bfly4.
+Qed.
+
+Lemma fwht4_z_0 : forall a b c d : Z,
+  ((((a + c) + (b + d)) + ((a - c) + (b - d))) + (((a + c) - (b + d)) + ((a - c) - (b - d)))) * 8 = a * 32.
+Proof. intros; lia. Qed.
+Lemma fwht4_z_1 : forall a b c d : Z,
+  ((((a + c) + (b + d)) + ((a - c) + (b - d))) - (((a + c) - (b + d)) + ((a - c) - (b - d)))) * 8 = b * 32.
+Proof. intros; lia. Qed.
+Lemma fwht4_z_2 : forall a b c d : Z,
+  ((((a + c) + (b + d)) - ((a - c) + (b - d))) + (((a + c) - (b + d)) - ((a - c) - (b - d)))) * 8 = c * 32.
+Proof. intros; lia. Qed.
+Lemma fwht4_z_3 : forall a b c d : Z,
+  ((((a + c) + (b + d)) - ((a - c) + (b - d))) - (((a + c) - (b + d)) - ((a - c) - (b - d)))) * 8 = d * 32.
+Proof. intros; lia. Qed.
+
+Lemma b8_fwht4_inv : forall r0 r1 r2 r3,
+  let t0 := b8_add r0 r2 in let t2 := b8_sub r0 r2 in
+  let t1 := b8_add r1 r3 in let t3 := b8_sub r1 r3 in
+  let u0 := b8_add t0 t1 in let u1 := b8_sub t0 t1 in
+  let u2 := b8_add t2 t3 in let u3 := b8_sub t2 t3 in
+  let v0 := b8_add u0 u2 in let v2 := b8_sub u0 u2 in
+  let v1 := b8_add u1 u3 in let v3 := b8_sub u1 u3 in
+  b8_mullo (b8_add v0 v1) (b8_set1 8) = b8_mullo r0 (b8_set1 32) /\
+  b8_mullo (b8_sub v0 v1) (b8_set1 8) = b8_mullo r1 (b8_set1 32) /\
+  b8_mullo (b8_add v2 v3) (b8_set1 8) = b8_mullo r2 (b8_set1 32) /\
+  b8_mullo (b8_sub v2 v3) (b8_set1 8) = b8_mullo r3 (b8_set1 32).
+Proof.
+  intros r0 r1 r2 r3; cbv zeta; unfold b8_add, b8_sub, b8_mullo, b8_set1, b8_map2;
+    cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7].
+  repeat split; f_equal;
+    (apply fwht4_z_0 || apply fwht4_z_1 || apply fwht4_z_2 || apply fwht4_z_3).
+Qed.
+
+Theorem isa_fwht32_involutive_scaled : forall x,
+  let y := isa_fwht32_b32 (isa_fwht32_b32 x) in
+  b32_i32_0 y = b8_mullo (b32_i32_0 x) (b8_set1 32) /\
+  b32_i32_1 y = b8_mullo (b32_i32_1 x) (b8_set1 32) /\
+  b32_i32_2 y = b8_mullo (b32_i32_2 x) (b8_set1 32) /\
+  b32_i32_3 y = b8_mullo (b32_i32_3 x) (b8_set1 32).
+Proof.
+  intros [r0 r1 r2 r3]; cbv zeta.
+  Opaque b8_add b8_sub b8_mullo b8_set1 b8_fwht8.
+  rewrite !isa_fwht32_step; cbv zeta; cbn [b32_i32_0 b32_i32_1 b32_i32_2 b32_i32_3].
+  repeat (rewrite <- b8_fwht8_add || rewrite <- b8_fwht8_sub).
+  rewrite !b8_fwht8_inv.
+  Transparent b8_add b8_sub b8_mullo b8_set1 b8_fwht8.
+  exact (b8_fwht4_inv r0 r1 r2 r3).
+Qed.
+

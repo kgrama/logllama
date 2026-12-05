@@ -246,17 +246,17 @@ int main(void) {
     m7_rot_coeffs_1blk(attn_rot, &m7_attn_out);
     check_vec_u16("attn_head_step_rot", attn_rot, ptlf_tv_attn_rot, 2);
 
-    /* 8. Custom loader policy (PTLF16 on disk -> m7 / mB) vs Rocq VM */
+    /* 8. Custom loader policy (PTLF16 on disk -> odd mB / m9) vs Rocq VM */
     const uint16_t got_bpw[10] = {
-        (uint16_t)ptlf_select_bpw(4, 1, PTLF_ROLE_NORM_1D),
-        (uint16_t)ptlf_select_bpw(4, 3, PTLF_ROLE_TENSOR_3D),
-        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_ALTUP),
-        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_MOE),
-        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_EMBED),
-        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_LMHEAD),
-        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_LORA),
-        (uint16_t)ptlf_select_bpw(4, 2, PTLF_ROLE_LINEAR_2D),
-        (uint16_t)ptlf_select_bpw(2, 2, PTLF_ROLE_LINEAR_2D),
+        (uint16_t)ptlf_select_bpw(5, 1, PTLF_ROLE_NORM_1D),
+        (uint16_t)ptlf_select_bpw(5, 3, PTLF_ROLE_TENSOR_3D),
+        (uint16_t)ptlf_select_bpw(5, 2, PTLF_ROLE_ALTUP),
+        (uint16_t)ptlf_select_bpw(5, 2, PTLF_ROLE_MOE),
+        (uint16_t)ptlf_select_bpw(5, 2, PTLF_ROLE_EMBED),
+        (uint16_t)ptlf_select_bpw(5, 2, PTLF_ROLE_LMHEAD),
+        (uint16_t)ptlf_select_bpw(5, 2, PTLF_ROLE_LORA),
+        (uint16_t)ptlf_select_bpw(5, 2, PTLF_ROLE_LINEAR_2D),
+        (uint16_t)ptlf_select_bpw(3, 2, PTLF_ROLE_LINEAR_2D),
         (uint16_t)ptlf_select_bpw(9, 2, PTLF_ROLE_LINEAR_2D),
     };
     check_vec_u16("ptlf_select_bpw", got_bpw, ptlf_tv_load_bpw, 10);
@@ -307,28 +307,34 @@ int main(void) {
     ptlf_radix_free(rroot);
     free(rroot);
 
-    /* 11. q8-matching SIMD ISA, relative scales, dot, V-wsum, & cost model */
+    /* 11. q8-matching Rocq block-SIMD ISA, relative scales, polynomial KV dot & V-wsum */
     if (ptlf_ext_simd_total_insns(ptlf_ext_cost_ptlf_m_q8_i8_block()) != 6 ||
         ptlf_ext_simd_total_insns(ptlf_ext_cost_ptlf_m_q8_i16_block()) != 7 ||
         ptlf_ext_simd_total_insns(ptlf_ext_cost_ggml_q8_0_block()) != 10) {
         fprintf(stderr, "FAIL SIMD block cost model mismatch\n");
         g_failures++;
     }
-    for (int base = -255; base <= 255; base += 32) {
+    if (ptlf_ext_select_corr_k(1, 3) != 4 || ptlf_ext_select_corr_k(1, 5) != 2 ||
+        ptlf_ext_select_corr_k(1, 7) != 0 || ptlf_ext_select_corr_k(1, 9) != 0 ||
+        ptlf_ext_select_corr_k(0, 3) != 0) {
+        fprintf(stderr, "FAIL select_corr_k odd-m policy mismatch\n");
+        g_failures++;
+    }
+    for (int base = -511; base <= 511; base += 32) {
         int16_t in16[32];
         int8_t out8[32];
         for (int i = 0; i < 32; ++i) {
             int v = base + i;
-            if (v > 255) v = 255;
+            if (v > 511) v = 511;
             in16[i] = (int16_t) v;
         }
-        ptlf_m8_to_i8_block_simd(out8, in16);
+        ptlf_m9_to_i8_block_simd(out8, in16);
         for (int i = 0; i < 32; ++i) {
             int v = in16[i];
-            int exp_m = (int) ptlf_ext_m_lin_i8_from_m8(v < 0 ? -v : v);
+            int exp_m = (int) ptlf_ext_m_lin_i8_from_m9(v < 0 ? -v : v);
             int exp_s = v < 0 ? -exp_m : exp_m;
             if ((int) out8[i] != exp_s) {
-                fprintf(stderr, "FAIL ptlf_m8_to_i8_block_simd[%d]: got %d, expected %d\n", v, (int) out8[i], exp_s);
+                fprintf(stderr, "FAIL ptlf_m9_to_i8_block_simd[%d]: got %d, expected %d\n", v, (int) out8[i], exp_s);
                 g_failures++;
             }
         }
@@ -339,105 +345,180 @@ int main(void) {
         int16_t rel_out[10];
         int16_t tok_q = 0;
         uint16_t tok_nz = 0;
-        ptlf_m8_compute_rel_scales_simd(rel_out, &tok_q, &tok_nz, sc_in, 10);
+        ptlf_m9_compute_rel_scales_simd(rel_out, &tok_q, &tok_nz, sc_in, 10);
         int32_t q_max_u = (int32_t) tok_q + (PTLF_BIAS16 / PTLF_RUNGS16);
         for (size_t i = 0; i < 10; ++i) {
             int16_t exp_r = (int16_t) ptlf_ext_m_rel_scale_q12(q_max_u, (int32_t) sc_in[i]);
             if (rel_out[i] != exp_r) {
-                fprintf(stderr, "FAIL ptlf_m8_compute_rel_scales_simd[%zu]: got %d, expected %d\n", i, (int) rel_out[i], (int) exp_r);
+                fprintf(stderr, "FAIL ptlf_m9_compute_rel_scales_simd[%zu]: got %d, expected %d\n", i, (int) rel_out[i], (int) exp_r);
                 g_failures++;
             }
         }
-        /* Attention V weighted sum exact 1.0 identity test (verifies no 2x scaling bug) */
-        int16_t v_blk[32];
-        for (int i = 0; i < 32; ++i) v_blk[i] = (i == 0) ? 255 : 0;
-        const int16_t * v_ptrs[1] = { v_blk };
-        const uint16_t pv_sc[1]   = { PTLF_ONE16 };
+        /* Polynomial m9 KV attention V weighted sum & Q*K dot identity tests */
+        int32_t v_qv[32] = { 0 };
+        v_qv[0] = 511;
+        uint32_t v_u32[11] = { 0 };
+        ptlf_pack_poly_blk_u32(v_u32, v_qv, 9);
+        const uint32_t * v_ptrs[1] = { v_u32 };
+        const uint16_t pv_sc[1]    = { PTLF_ONE16 };
         int16_t pv_rel[1];
         int16_t q_pv = 0;
         uint16_t nz_pv = 0;
-        ptlf_m8_compute_rel_scales_simd(pv_rel, &q_pv, &nz_pv, pv_sc, 1);
+        ptlf_m9_compute_rel_scales_simd(pv_rel, &q_pv, &nz_pv, pv_sc, 1);
         int32_t va_tot[32] = { 0 };
-        ptlf_m8_wsum_v_chunk_simd(va_tot, v_ptrs, pv_rel, 1, 0);
+        ptlf_m9_wsum_v_poly_chunk_simd(va_tot, v_ptrs, pv_rel, 1, 0);
         uint16_t v_enc = ptlf_m_q8_encode_hsum(va_tot[0], ptlf_ext_m_attn_v_r_bias((int32_t) q_pv), -3);
         int32_t diff_v = (int32_t) v_enc - PTLF_ONE16;
         if (diff_v < -2 || diff_v > 2) {
-            fprintf(stderr, "FAIL attn V wsum unit scale: got %u, expected ~%u\n", (unsigned) v_enc, (unsigned) PTLF_ONE16);
+            fprintf(stderr, "FAIL attn poly m9 V wsum unit scale: got %u, expected ~%u\n", (unsigned) v_enc, (unsigned) PTLF_ONE16);
             g_failures++;
         }
+        int16_t k_i16[32];
+        ptlf_unpack_poly_m9_i16_simd(k_i16, v_u32);
+        uint16_t d_poly = ptlf_m9_dot_poly_q8_simd(v_u32, pv_rel, q_pv, nz_pv, k_i16, pv_rel, q_pv, nz_pv, 1);
+        uint16_t d_raw  = ptlf_m9_dot_q8_simd(k_i16, pv_rel, q_pv, nz_pv, k_i16, pv_rel, q_pv, nz_pv, 1);
+        check_eq_u16("ptlf_m9_dot_poly_q8_simd", 0, d_poly, d_raw);
     }
 
-    /* 12. m10 3-in-uint32 pack/unpack, SIMD tile4x2_m10, & TG LM head state machine */
-    for (int32_t q = -511; q <= 511; ++q) {
-        int32_t q1 = (q * 7) % 511;
-        int32_t q2 = (-q * 13) % 511;
-        int32_t w  = ptlf_ext_m10_pack3_u32(q, q1, q2);
-        if (w < 0 || w >= 1073741824 ||
-            ptlf_ext_m10_unpack0(w) != q ||
-            ptlf_ext_m10_unpack1(w) != q1 ||
-            ptlf_ext_m10_unpack2(w) != q2) {
-            fprintf(stderr, "FAIL m10_pack3_u32 roundtrip at q=%d\n", (int) q);
-            g_failures++;
-        }
-    }
+    /* 12. Odd-m {m9, m7, m5, m3} Horner polynomial pack/unpack, exact quantizer, & GEMM tiles */
     {
-        uint16_t src_p16[32];
-        for (int i = 0; i < 32; ++i) {
-            uint16_t r = (uint16_t) (PTLF_ONE16 + (i * 37) - 512);
-            src_p16[i] = (i & 3) ? r : (uint16_t) (r | PTLF_SIGN16);
-        }
-        uint32_t u32_blk[11];
-        int16_t  ref_i16[32], got_i16[32];
-        uint16_t sc_m10 = 0;
-        ptlf_rot32_to_m_simd(u32_blk, ref_i16, NULL, NULL, &sc_m10, NULL, src_p16, 32, 10);
-        ptlf_unpack_m10_i16_simd(got_i16, u32_blk);
-        for (int i = 0; i < 32; ++i) {
-            if (got_i16[i] != ref_i16[i] || ref_i16[i] < -511 || ref_i16[i] > 511) {
-                fprintf(stderr, "FAIL ptlf_unpack_m10_i16_simd[%d]: got %d, ref %d\n", i, (int) got_i16[i], (int) ref_i16[i]);
+        static const int bpws[4]     = { 3, 5, 7, 9 };
+        static const int exp_wpbs[4] = { 4, 7, 8, 11 };
+        for (int bi = 0; bi < 4; ++bi) {
+            const int B        = bpws[bi];
+            const int32_t lvls = ptlf_ext_m_lin_levels(B);
+            const int32_t wpb  = ptlf_ext_m_poly_words_per_blk(B);
+            if (wpb != exp_wpbs[bi]) {
+                fprintf(stderr, "FAIL m_poly_words_per_blk(%d): got %d, expected %d\n", B, (int) wpb, exp_wpbs[bi]);
                 g_failures++;
             }
-        }
-        uint32_t wu32_tile[4 * 4 * 11];
-        int16_t  wrel_tile[4 * 4];
-        int16_t  xi16_0[4 * 32], xi16_1[4 * 32];
-        int16_t  xrel_0[4], xrel_1[4];
-        for (int b = 0; b < 4; ++b) {
-            for (int ri = 0; ri < 4; ++ri) {
-                memcpy(wu32_tile + (b * 4 + ri) * 11, u32_blk, 11 * sizeof(uint32_t));
-                wrel_tile[b * 4 + ri] = (int16_t) (2048 + ri * 300 + b * 100);
+            /* Test exact Horner Euclidean quantizer vs reference m_quant_lin_exact */
+            {
+                const int32_t max_abs = 250000;
+                int32_t fx_in[32], q_got[32];
+                for (int i = 0; i < 32; ++i) {
+                    int32_t v = (i * 15625) - 240000;
+                    fx_in[i] = v;
+                }
+                ptlf_quant32_exact_b8_all(q_got, fx_in, max_abs, B);
+                for (int i = 0; i < 32; ++i) {
+                    int32_t x = fx_in[i];
+                    int32_t m = ptlf_ext_m_quant_lin_exact(B, x < 0 ? -x : x, max_abs);
+                    int32_t exp_q = (x < 0) ? -m : m;
+                    if (q_got[i] != exp_q) {
+                        fprintf(stderr, "FAIL quant32_exact B=%d [%d]: got %d, exp %d\n", B, i, (int) q_got[i], (int) exp_q);
+                        g_failures++;
+                    }
+                }
             }
-            for (int i = 0; i < 32; ++i) {
-                xi16_0[b * 32 + i] = (int16_t) (((i * 17 + b * 11) % 511) - 255);
-                xi16_1[b * 32 + i] = (int16_t) (255 - ((i * 23 + b * 7) % 511));
+            /* Test boundary & varied signed vectors (including all +lvls where bit 31 is set for m7/m3) */
+            for (int pat = 0; pat < 6; ++pat) {
+                int32_t qv[32];
+                for (int i = 0; i < 32; ++i) {
+                    if (pat == 0)      qv[i] = lvls;
+                    else if (pat == 1) qv[i] = -lvls;
+                    else if (pat == 2) qv[i] = 0;
+                    else if (pat == 3) qv[i] = (i & 1) ? lvls : -lvls;
+                    else               qv[i] = ((i * 19 + pat * 7 + B * 3) % (2 * lvls + 1)) - lvls;
+                }
+                uint32_t u32_blk[11] = { 0 };
+                ptlf_pack_poly_blk_u32(u32_blk, qv, B);
+                if (B >= 9) {
+                    int16_t got16[32];
+                    ptlf_unpack_poly_m9_i16_simd(got16, u32_blk);
+                    for (int i = 0; i < 32; ++i) {
+                        if ((int32_t) got16[i] != qv[i]) {
+                            fprintf(stderr, "FAIL unpack_poly_m9_i16 pat=%d [%d]: got %d, exp %d\n",
+                                    pat, i, (int) got16[i], (int) qv[i]);
+                            g_failures++;
+                        }
+                    }
+                } else {
+                    int8_t got8[32];
+                    ptlf_unpack_poly_i8_simd(got8, u32_blk, B);
+                    for (int i = 0; i < 32; ++i) {
+                        if ((int32_t) got8[i] != qv[i]) {
+                            fprintf(stderr, "FAIL unpack_poly_i8 B=%d pat=%d [%d]: got %d, exp %d\n",
+                                    B, pat, i, (int) got8[i], (int) qv[i]);
+                            g_failures++;
+                        }
+                    }
+                }
             }
-            xrel_0[b] = (int16_t) (3000 - b * 200);
-            xrel_1[b] = (int16_t) (2500 + b * 150);
-        }
-        int32_t hsum_pair[2][4], hsum_4x1[4];
-        ptlf_q8_tile4x2_m10_simd(hsum_pair, wu32_tile, wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, 4, 2);
-        ptlf_q8_tile4x1_m10_simd(hsum_4x1, wu32_tile, wrel_tile, xi16_0, xrel_0, 4, 2);
-        for (int ri = 0; ri < 4; ++ri) {
-            int32_t h0 = ptlf_q8_row1_m10_simd(wu32_tile + ri * 11, wrel_tile + ri, 4, xi16_0, xrel_0, 4, 2);
-            int32_t h1 = ptlf_q8_row1_m10_simd(wu32_tile + ri * 11, wrel_tile + ri, 4, xi16_1, xrel_1, 4, 2);
-            if (hsum_pair[0][ri] != h0 || hsum_pair[1][ri] != h1 || hsum_4x1[ri] != h0) {
-                fprintf(stderr, "FAIL m10 tile/row1 mismatch row %d: (%d,%d,%d) vs (%d,%d)\n",
-                        ri, (int) hsum_pair[0][ri], (int) hsum_pair[1][ri], (int) hsum_4x1[ri], (int) h0, (int) h1);
-                g_failures++;
+            /* Test 4-row x 2-token, 4-row x 1-token, raw L1-unpacked, and 1-row GEMM/GEMV */
+            uint32_t wu32_tile[4 * 4 * 11];
+            int16_t  wrel_tile[4 * 4];
+            int16_t  xi16_0[4 * 32], xi16_1[4 * 32];
+            int8_t   xi8_0[4 * 32],  xi8_1[4 * 32];
+            int16_t  xrel_0[4], xrel_1[4];
+            memset(wu32_tile, 0, sizeof(wu32_tile));
+            for (int b = 0; b < 4; ++b) {
+                for (int ri = 0; ri < 4; ++ri) {
+                    uint16_t src_p16[32];
+                    for (int i = 0; i < 32; ++i) {
+                        uint16_t r = (uint16_t) (PTLF_ONE16 + ((i * 37 + ri * 53 + b * 19) % 1024) - 512);
+                        src_p16[i] = ((i + ri + b) & 2) ? r : (uint16_t) (r | PTLF_SIGN16);
+                    }
+                    uint16_t sc_w = 0;
+                    uint16_t res_p16[32];
+                    ptlf_rot32_to_m_exact(wu32_tile + (b * 4 + ri) * wpb, &sc_w, res_p16, src_p16, 32, B);
+                    wrel_tile[b * 4 + ri] = (int16_t) (2048 + ri * 300 + b * 100);
+                }
+                for (int i = 0; i < 32; ++i) {
+                    xi16_0[b * 32 + i] = (int16_t) (((i * 17 + b * 11) % 1023) - 511);
+                    xi16_1[b * 32 + i] = (int16_t) (511 - ((i * 23 + b * 7) % 1023));
+                    xi8_0[b * 32 + i]  = (int8_t)  (((i * 13 + b * 9)  % 255) - 127);
+                    xi8_1[b * 32 + i]  = (int8_t)  (127 - ((i * 29 + b * 5) % 255));
+                }
+                xrel_0[b] = (int16_t) (3000 - b * 200);
+                xrel_1[b] = (int16_t) (2500 + b * 150);
+            }
+            int32_t hsum_pair[2][4], hsum_4x1[4], hsum_raw[2][4];
+            if (B >= 9) {
+                int16_t w_unp[4 * 128];
+                ptlf_unpack_tile4_poly_m9_i16(w_unp, wu32_tile, 4);
+                ptlf_q8_tile4x2_poly_i16_simd(hsum_pair, B, wu32_tile, wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, 4, 2);
+                ptlf_q8_tile4x1_poly_i16_simd(hsum_4x1,  B, wu32_tile, wrel_tile, xi16_0, xrel_0, 4, 2);
+                ptlf_q8_tile4x2_raw_i16_simd(hsum_raw,   B, w_unp,     wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, 4, 2);
+                for (int ri = 0; ri < 4; ++ri) {
+                    int32_t h0 = ptlf_q8_row1_poly_i16_simd(B, wu32_tile + ri * wpb, wrel_tile + ri, 4, xi16_0, xrel_0, 4, 2);
+                    int32_t h1 = ptlf_q8_row1_poly_i16_simd(B, wu32_tile + ri * wpb, wrel_tile + ri, 4, xi16_1, xrel_1, 4, 2);
+                    if (hsum_pair[0][ri] != h0 || hsum_pair[1][ri] != h1 || hsum_4x1[ri] != h0 ||
+                        hsum_raw[0][ri] != h0 || hsum_raw[1][ri] != h1) {
+                        fprintf(stderr, "FAIL poly_i16 B=%d row %d mismatch\n", B, ri);
+                        g_failures++;
+                    }
+                }
+            } else {
+                int8_t w_unp[4 * 128];
+                ptlf_unpack_tile4_poly_i8(w_unp, wu32_tile, 4, B);
+                ptlf_q8_tile4x2_poly_i8_simd(hsum_pair, B, wu32_tile, wrel_tile, xi8_0, xrel_0, xi8_1, xrel_1, 4, 0);
+                ptlf_q8_tile4x1_poly_i8_simd(hsum_4x1,  B, wu32_tile, wrel_tile, xi8_0, xrel_0, 4, 0);
+                ptlf_q8_tile4x2_raw_i8_simd(hsum_raw,   w_unp,        wrel_tile, xi8_0, xrel_0, xi8_1, xrel_1, 4, 0);
+                for (int ri = 0; ri < 4; ++ri) {
+                    int32_t h0 = ptlf_q8_row1_poly_i8_simd(B, wu32_tile + ri * wpb, wrel_tile + ri, 4, xi8_0, xrel_0, 4, 0);
+                    int32_t h1 = ptlf_q8_row1_poly_i8_simd(B, wu32_tile + ri * wpb, wrel_tile + ri, 4, xi8_1, xrel_1, 4, 0);
+                    if (hsum_pair[0][ri] != h0 || hsum_pair[1][ri] != h1 || hsum_4x1[ri] != h0 ||
+                        hsum_raw[0][ri] != h0 || hsum_raw[1][ri] != h1) {
+                        fprintf(stderr, "FAIL poly_i8 B=%d row %d mismatch\n", B, ri);
+                        g_failures++;
+                    }
+                }
             }
         }
     }
     for (int32_t c = 0; c < 7; ++c) {
-        if (ptlf_ext_tg_lmhead_select_bpw(1, c) != 2 ||
+        if (ptlf_ext_tg_lmhead_select_bpw(1, c) != 3 ||
             ptlf_ext_tg_lmhead_should_verify(1, c) != 0 ||
             ptlf_ext_tg_lmhead_next_count(1, c) != c + 1) {
             fprintf(stderr, "FAIL tg_lmhead draft step %d\n", (int) c);
             g_failures++;
         }
     }
-    if (ptlf_ext_tg_lmhead_select_bpw(1, 7) != 10 ||
+    if (ptlf_ext_tg_lmhead_select_bpw(1, 7) != 9 ||
         ptlf_ext_tg_lmhead_should_verify(1, 7) != 1 ||
         ptlf_ext_tg_lmhead_next_count(1, 7) != 0 ||
-        ptlf_ext_tg_lmhead_select_bpw(8, 3) != 10 ||
+        ptlf_ext_tg_lmhead_select_bpw(8, 3) != 9 ||
         ptlf_ext_tg_lmhead_rollback_pos(10, 4) != 15 ||
         ptlf_ext_tg_radix_clamp_len(15, 18) != 15) {
         fprintf(stderr, "FAIL tg_lmhead verify / rollback invariants\n");

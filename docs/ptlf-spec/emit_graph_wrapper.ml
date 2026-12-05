@@ -223,14 +223,14 @@ static inline struct ggml_tensor * ptlf_graph_decode_f32(struct ggml_context * c
     struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, logits_p16->ne[0], logits_p16->ne[1]);
     return ggml_map_custom2(ctx, shape, logits_p16, ptlf_graph_decode_f32_op, GGML_N_TASKS_MAX, NULL);
 }
-/* Rotated m10 / m8..m2 structures (aligned to ptlf_loader.v, ptlf_graph_ffn.v, ptlf_radix_kv.v) */
+/* Rotated odd {m9, m7, m5, m3} structures (aligned to ptlf_loader.v, ptlf_graph_ffn.v, ptlf_radix_kv.v) */
 typedef struct {
     size_t n_blocks;
     int16_t vec_q;
     uint16_t vec_nz;
     int16_t * rel;
     uint16_t * sc;
-    int16_t * qs16;
+    uint32_t * qu32;
 } ptlf_m7_vec_t;
 
 typedef struct {
@@ -246,9 +246,6 @@ typedef struct {
     int32_t * row_r_bias;
     int16_t * w_rel;
     uint32_t * q_u32;
-    int16_t * q_i16;
-    int8_t * q_i8;
-    uint8_t * q_u4;
     uint16_t * corr_modes;
     int8_t * corr_i8;
     uint16_t * corr_scales;
@@ -261,8 +258,8 @@ static inline void ptlf_m7_vec_free(ptlf_m7_vec_t * v) {
         v->rel = NULL;
         free(v->sc);
         v->sc = NULL;
-        free(v->qs16);
-        v->qs16 = NULL;
+        free(v->qu32);
+        v->qu32 = NULL;
         v->n_blocks = 0;
         v->vec_nz = 0;
     }
@@ -278,12 +275,6 @@ static inline void ptlf_quant_tensor_free(ptlf_quant_tensor_t * t) {
         t->w_rel = NULL;
         free(t->q_u32);
         t->q_u32 = NULL;
-        free(t->q_i16);
-        t->q_i16 = NULL;
-        free(t->q_i8);
-        t->q_i8 = NULL;
-        free(t->q_u4);
-        t->q_u4 = NULL;
         free(t->corr_modes);
         t->corr_modes = NULL;
         free(t->corr_i8);
@@ -310,21 +301,29 @@ static inline void ptlf_m7_pack_vec(ptlf_m7_vec_t * out, const uint16_t * v, siz
     size_t nb = (n + 31) / 32;
     size_t nb_al = nb ? nb : 1;
     out->n_blocks = nb;
-    out->qs16 = (int16_t *)calloc(nb_al * 32, sizeof(int16_t));
+    out->qu32 = (uint32_t *)calloc(nb_al * 11, sizeof(uint32_t));
     out->sc   = (uint16_t *)calloc(nb_al, sizeof(uint16_t));
     out->rel  = (int16_t *)calloc(nb_al, sizeof(int16_t));
     for (size_t b = 0; b < nb; ++b) {
         const size_t off = b * 32;
         const size_t len = ((n - off) < 32) ? (n - off) : 32;
-        ptlf_rot32_to_m_simd(NULL, out->qs16 + off, NULL, NULL, (&out->sc[b]), NULL, (v + off), len, 8);
+        ptlf_rot32_to_m9_act_simd(out->qu32 + b * 11, NULL, (&out->sc[b]), (v + off), len);
     }
-    ptlf_m8_compute_rel_scales_simd(out->rel, (&out->vec_q), (&out->vec_nz), out->sc, nb);
+    ptlf_m9_compute_rel_scales_simd(out->rel, (&out->vec_q), (&out->vec_nz), out->sc, nb);
 }
 
 static inline uint16_t ptlf_m7_dot_vec(const ptlf_m7_vec_t * x, const ptlf_m7_vec_t * y) {
     size_t nb = (x->n_blocks < y->n_blocks) ? x->n_blocks : y->n_blocks;
-    if (x->qs16 && y->qs16) {
-        return ptlf_m8_dot_q8_simd(x->qs16, x->rel, x->vec_q, x->vec_nz, y->qs16, y->rel, y->vec_q, y->vec_nz, nb);
+    if (x->qu32 && y->qu32 && nb > 0) {
+        int16_t yi16_stk[256];
+        int16_t * yi16_heap = (nb > 8) ? (int16_t *)malloc(nb * 32 * sizeof(int16_t)) : NULL;
+        int16_t * yi16 = (nb > 8) ? yi16_heap : yi16_stk;
+        for (size_t b = 0; b < nb; ++b) {
+            ptlf_unpack_poly_m9_i16_simd(yi16 + b * 32, y->qu32 + b * 11);
+        }
+        uint16_t res = ptlf_m9_dot_poly_q8_simd(x->qu32, x->rel, x->vec_q, x->vec_nz, yi16, y->rel, y->vec_q, y->vec_nz, nb);
+        if (yi16_heap) free(yi16_heap);
+        return res;
     }
     return 0;
 }
@@ -631,7 +630,7 @@ typedef struct {
     const uint16_t * tok_embd;
     const uint16_t * output_norm;
     ptlf_quant_tensor_t output_w;
-    ptlf_quant_tensor_t output_w_m2;
+    ptlf_quant_tensor_t output_w_m3;
     ptlf_native_tensor_t output_w_raw;
     uint8_t * tg_h_buf;
     uint16_t tg_s_buf[8];
@@ -642,10 +641,11 @@ typedef struct {
     uint16_t tg_thr_val[256];
     int32_t tg_thr_idx8[8][256];
     uint16_t tg_thr_val8[8][256];
-    uint16_t * tg_logits_m10;
+    uint16_t * tg_logits_m9;
     int32_t tg_count;
     int32_t tg_active_slot;
     int32_t tg_active_bpw;
+    int tg_enable_staged;
     int tg_do_verify;
     int32_t tg_rollback_pos;
     int32_t tg_pos_delta;
@@ -737,25 +737,25 @@ static inline void ptlf_m8_pack_tok_buf(uint8_t * base, const uint16_t * v, size
         size_t off = b * 32;
         size_t len = ((n - off) < 32) ? (n - off) : 32;
         if (do_rot) {
-            ptlf_rot32_to_m_simd(NULL, x_i16 + off, NULL, NULL, &x_sc[b], NULL, v + off, len, 8);
+            ptlf_rot32_to_m9_act_simd(NULL, x_i16 + off, &x_sc[b], v + off, len);
         } else if (len == 32) {
-            ptlf_already_rot32_to_m8_simd(x_i16 + off, &x_sc[b], v + off);
+            ptlf_already_rot32_to_m9_simd(x_i16 + off, &x_sc[b], v + off);
         } else {
             uint16_t rot[32];
             memcpy(rot, v + off, len * sizeof(uint16_t));
             memset(rot + len, 0, (32 - len) * sizeof(uint16_t));
-            ptlf_already_rot32_to_m8_simd(x_i16 + off, &x_sc[b], rot);
+            ptlf_already_rot32_to_m9_simd(x_i16 + off, &x_sc[b], rot);
         }
-        ptlf_m8_to_i8_block_simd(x_i8 + off, x_i16 + off);
+        ptlf_m9_to_i8_block_simd(x_i8 + off, x_i16 + off);
     }
-    ptlf_m8_compute_rel_scales_simd(x_rel, ptlf_m8_tok_q_ptr(base, nb), ptlf_m8_tok_nz_ptr(base, nb), x_sc, nb);
+    ptlf_m9_compute_rel_scales_simd(x_rel, ptlf_m8_tok_q_ptr(base, nb), ptlf_m8_tok_nz_ptr(base, nb), x_sc, nb);
     if (need_hmodes && nb > 0) {
-        ptlf_m8_pack_hmodes_from_m8_simd(
+        ptlf_m9_pack_hmodes_from_m9_simd(
             ptlf_m8_tok_hxi16(base, nb), ptlf_m7_tok_hxscales(base, nb, nb_pow2),
             x_i16, x_sc, nb, nb_pow2, k_pow2);
     }
 }
-// Graph Op 1: Token embedding lookup directly into rotated m8/m7 + pre-aligned relative scales
+// Graph Op 1: Token embedding lookup directly into rotated m9/m7 + pre-aligned relative scales
 static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {
     ((void)(shape));
     const ptlf_packed_model_t * pm = ((const ptlf_packed_model_t *)(userdata));
@@ -765,7 +765,7 @@ static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct
     const size_t stride = ptlf_m7_packed_stride(n_cols);
     const int64_t t0 = ((n_tokens * ith) / nth);
     const int64_t t1 = ((n_tokens * (ith + 1)) / nth);
-    const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 3));
+    const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 5));
     uint16_t * scaled = (((pm->embd_scale_p16 != 0) && (t0 < t1)) ? ((uint16_t *)(malloc((n_cols * sizeof(uint16_t))))) : NULL);
     for (int64_t t = t0; (t < t1); (++t)) {
         uint8_t * base = (((uint8_t *)(dst->data)) + (((size_t)(t)) * stride));
@@ -785,7 +785,7 @@ static inline struct ggml_tensor * ptlf_graph_embed_m7(struct ggml_context * ctx
     struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ((int64_t)(stride)), n_tokens);
     return ggml_map_custom2(ctx, shape, t_tokens, ptlf_graph_embed_m7_op, GGML_N_TASKS_MAX, pm);
 }
-// Graph Op 2: RMS scale directly on rotated m8 via single-pass q8-style Parseval dot
+// Graph Op 2: RMS scale directly on rotated m9 via single-pass q8-style Parseval dot
 static inline void ptlf_graph_rms_scale_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x_m7, int ith, int nth, void * userdata) {
     ((void)(shape));
     const ptlf_rmsnorm_args_t * args = ((const ptlf_rmsnorm_args_t *)(userdata));
@@ -797,7 +797,7 @@ static inline void ptlf_graph_rms_scale_m7_op(struct ggml_tensor * dst, const st
     const int64_t t1 = ((n_tokens * (ith + 1)) / nth);
     for (int64_t t = t0; (t < t1); (++t)) {
         const uint8_t * base = (((const uint8_t *)(x_m7->data)) + (((size_t)(t)) * stride));
-        ((uint16_t *)(dst->data))[t] = ptlf_m8_rms_scale_q8_simd(
+        ((uint16_t *)(dst->data))[t] = ptlf_m9_rms_scale_q8_simd(
             args->eps, ptlf_m8_tok_i16_c(base), ptlf_m8_tok_rel_c(base, nb),
             ptlf_m8_tok_q_c(base, nb), ptlf_m8_tok_nz_c(base, nb), nb, n_cols);
     }
@@ -885,22 +885,15 @@ static inline uint16_t ptlf_gemm_row1_q8(
         ? ((((rr >> 2) * nb) * 4) + (rr & 3))
         : (W->n_rows4 * nb + (rr - W->n_rows4) * nb);
     const size_t blk_stride = (rr < W->n_rows4) ? 4u : 1u;
+    const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     int32_t hsum = 0;
-    if (W->q_u32 != NULL) {
-        hsum = ptlf_q8_row1_m10_simd(
-            W->q_u32 + blk0 * 11, W->w_rel + blk0, blk_stride,
+    if (W->bpw >= 9) {
+        hsum = ptlf_q8_row1_poly_i16_simd(
+            W->bpw, W->q_u32 + blk0 * wpb, W->w_rel + blk0, blk_stride,
             ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
-    } else if (W->q_i16 != NULL) {
-        hsum = ptlf_q8_row1_i16_simd(
-            W->q_i16 + blk0 * 32, W->w_rel + blk0, blk_stride,
-            ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
-    } else if (W->q_i8 != NULL) {
-        hsum = ptlf_q8_row1_i8_simd(
-            W->q_i8 + blk0 * 32, W->w_rel + blk0, blk_stride,
-            ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
-    } else if (W->q_u4 != NULL) {
-        hsum = ptlf_q8_row1_u4_simd(
-            W->q_u4 + blk0 * 16, W->w_rel + blk0, blk_stride,
+    } else {
+        hsum = ptlf_q8_row1_poly_i8_simd(
+            W->bpw, W->q_u32 + blk0 * wpb, W->w_rel + blk0, blk_stride,
             ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
     }
     const int32_t r_bias = W->row_r_bias[rr] + r_sT_off + r_srms_off + ((int32_t)tok_q) * 256;
@@ -925,22 +918,15 @@ static inline void ptlf_gemm_tile4x1_q8(
     const int16_t tok_q = ptlf_m8_tok_q_c(base, nb);
     const int16_t * xrel = ptlf_m8_tok_rel_c(base, nb);
     const size_t tile_blk = r * nb;
+    const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     int32_t hsum4[4];
-    if (W->q_u32 != NULL) {
-        ptlf_q8_tile4x1_m10_simd(
-            hsum4, W->q_u32 + tile_blk * 11, W->w_rel + tile_blk,
+    if (W->bpw >= 9) {
+        ptlf_q8_tile4x1_poly_i16_simd(
+            hsum4, W->bpw, W->q_u32 + tile_blk * wpb, W->w_rel + tile_blk,
             ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
-    } else if (W->q_i16 != NULL) {
-        ptlf_q8_tile4x1_i16_simd(
-            hsum4, W->q_i16 + tile_blk * 32, W->w_rel + tile_blk,
-            ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
-    } else if (W->q_i8 != NULL) {
-        ptlf_q8_tile4x1_i8_simd(
-            hsum4, W->q_i8 + tile_blk * 32, W->w_rel + tile_blk,
-            ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
     } else {
-        ptlf_q8_tile4x1_u4_simd(
-            hsum4, W->q_u4 + tile_blk * 16, W->w_rel + tile_blk,
+        ptlf_q8_tile4x1_poly_i8_simd(
+            hsum4, W->bpw, W->q_u32 + tile_blk * wpb, W->w_rel + tile_blk,
             ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
     }
     const int32_t base_off = r_sT_off + r_srms_off + ((int32_t)tok_q) * 256;
@@ -979,28 +965,110 @@ static inline void ptlf_gemm_tile4x2_q8(
         return;
     }
     const size_t tile_blk = r * nb;
+    const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     int32_t hsum[2][4];
-    if (W->q_u32 != NULL) {
-        ptlf_q8_tile4x2_m10_simd(
-            hsum, W->q_u32 + tile_blk * 11, W->w_rel + tile_blk,
+    if (W->bpw >= 9) {
+        ptlf_q8_tile4x2_poly_i16_simd(
+            hsum, W->bpw, W->q_u32 + tile_blk * wpb, W->w_rel + tile_blk,
             ptlf_m8_tok_i16_c(base0), ptlf_m8_tok_rel_c(base0, nb),
             ptlf_m8_tok_i16_c(base1), ptlf_m8_tok_rel_c(base1, nb),
             nb, sh_chunk);
-    } else if (W->q_i16 != NULL) {
-        ptlf_q8_tile4x2_i16_simd(
-            hsum, W->q_i16 + tile_blk * 32, W->w_rel + tile_blk,
-            ptlf_m8_tok_i16_c(base0), ptlf_m8_tok_rel_c(base0, nb),
-            ptlf_m8_tok_i16_c(base1), ptlf_m8_tok_rel_c(base1, nb),
-            nb, sh_chunk);
-    } else if (W->q_i8 != NULL) {
-        ptlf_q8_tile4x2_i8_simd(
-            hsum, W->q_i8 + tile_blk * 32, W->w_rel + tile_blk,
+    } else {
+        ptlf_q8_tile4x2_poly_i8_simd(
+            hsum, W->bpw, W->q_u32 + tile_blk * wpb, W->w_rel + tile_blk,
             ptlf_m8_tok_i8_c(base0, nb), ptlf_m8_tok_rel_c(base0, nb),
             ptlf_m8_tok_i8_c(base1, nb), ptlf_m8_tok_rel_c(base1, nb),
             nb, sh_chunk);
+    }
+    const int32_t off0 = r_sT_off + r_srms0_off + ((int32_t)ptlf_m8_tok_q_c(base0, nb)) * 256;
+    const int32_t off1 = r_sT_off + r_srms1_off + ((int32_t)ptlf_m8_tok_q_c(base1, nb)) * 256;
+    const int sh_tot = sh_chunk + 3;
+    const int16_t * hxi0 = W->corr_i8 ? ptlf_m8_tok_hxi16_c(base0, nb) : NULL;
+    const uint16_t * hxs0 = W->corr_i8 ? ptlf_m8_tok_hxscales_c(base0, nb, nb_pow2) : NULL;
+    const int16_t * hxi1 = W->corr_i8 ? ptlf_m8_tok_hxi16_c(base1, nb) : NULL;
+    const uint16_t * hxs1 = W->corr_i8 ? ptlf_m8_tok_hxscales_c(base1, nb, nb_pow2) : NULL;
+    for (int ri = 0; ri < 4; ++ri) {
+        const size_t rr = r + (size_t)ri;
+        const int32_t wrb = W->row_r_bias[rr];
+        uint16_t v0 = ptlf_m_q8_encode_hsum(hsum[0][ri], wrb + off0, sh_tot);
+        uint16_t v1 = ptlf_m_q8_encode_hsum(hsum[1][ri], wrb + off1, sh_tot);
+        if (W->corr_i8 != NULL) {
+            v0 = p16_add(v0, ptlf_corr_row_p16(W, rr, r_sT_off, r_srms0_off, hxi0, hxs0));
+            v1 = p16_add(v1, ptlf_corr_row_p16(W, rr, r_sT_off, r_srms1_off, hxi1, hxs1));
+        }
+        out_pair[0][ri] = v0;
+        out_pair[1][ri] = v1;
+    }
+}
+
+static inline void ptlf_gemm_tile4x1_raw_q8(
+        uint16_t out4[4], const ptlf_quant_tensor_t * W, size_t r, const void * w_unp,
+        int sh_chunk, uint16_t r_sT, int32_t r_sT_off,
+        int has_srms, uint16_t r_srms, int32_t r_srms_off,
+        const uint8_t * base, size_t nb, size_t nb_pow2) {
+    if (r_sT == 0 || (has_srms && r_srms == 0) || !ptlf_m8_tok_nz_c(base, nb)) {
+        out4[0] = 0; out4[1] = 0; out4[2] = 0; out4[3] = 0;
+        return;
+    }
+    const int16_t tok_q = ptlf_m8_tok_q_c(base, nb);
+    const int16_t * xrel = ptlf_m8_tok_rel_c(base, nb);
+    const size_t tile_blk = r * nb;
+    int32_t hsum4[4];
+    if (W->bpw >= 9) {
+        ptlf_q8_tile4x1_raw_i16_simd(
+            hsum4, W->bpw, (const int16_t *)w_unp, W->w_rel + tile_blk,
+            ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
     } else {
-        ptlf_q8_tile4x2_u4_simd(
-            hsum, W->q_u4 + tile_blk * 16, W->w_rel + tile_blk,
+        ptlf_q8_tile4x1_raw_i8_simd(
+            hsum4, (const int8_t *)w_unp, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+    }
+    const int32_t base_off = r_sT_off + r_srms_off + ((int32_t)tok_q) * 256;
+    const int sh_tot = sh_chunk + 3;
+    const int16_t * hxi16 = W->corr_i8 ? ptlf_m8_tok_hxi16_c(base, nb) : NULL;
+    const uint16_t * hxsc = W->corr_i8 ? ptlf_m8_tok_hxscales_c(base, nb, nb_pow2) : NULL;
+    for (int ri = 0; ri < 4; ++ri) {
+        const size_t rr = r + (size_t)ri;
+        uint16_t v = ptlf_m_q8_encode_hsum(hsum4[ri], W->row_r_bias[rr] + base_off, sh_tot);
+        if (W->corr_i8 != NULL) {
+            v = p16_add(v, ptlf_corr_row_p16(W, rr, r_sT_off, r_srms_off, hxi16, hxsc));
+        }
+        out4[ri] = v;
+    }
+}
+
+static inline void ptlf_gemm_tile4x2_raw_q8(
+        uint16_t out_pair[2][4], const ptlf_quant_tensor_t * W, size_t r, const void * w_unp,
+        int sh_chunk, uint16_t r_sT, int32_t r_sT_off,
+        int has_srms, uint16_t r_srms0, int32_t r_srms0_off, uint16_t r_srms1, int32_t r_srms1_off,
+        const uint8_t * base0, const uint8_t * base1, size_t nb, size_t nb_pow2) {
+    const uint16_t nz0 = (r_sT != 0 && (!has_srms || r_srms0 != 0)) ? ptlf_m8_tok_nz_c(base0, nb) : 0;
+    const uint16_t nz1 = (r_sT != 0 && (!has_srms || r_srms1 != 0)) ? ptlf_m8_tok_nz_c(base1, nb) : 0;
+    if (!nz0 && !nz1) {
+        memset(out_pair, 0, sizeof(uint16_t) * 8);
+        return;
+    }
+    if (!nz1) {
+        ptlf_gemm_tile4x1_raw_q8(out_pair[0], W, r, w_unp, sh_chunk, r_sT, r_sT_off, has_srms, r_srms0, r_srms0_off, base0, nb, nb_pow2);
+        out_pair[1][0] = 0; out_pair[1][1] = 0; out_pair[1][2] = 0; out_pair[1][3] = 0;
+        return;
+    }
+    if (!nz0) {
+        out_pair[0][0] = 0; out_pair[0][1] = 0; out_pair[0][2] = 0; out_pair[0][3] = 0;
+        ptlf_gemm_tile4x1_raw_q8(out_pair[1], W, r, w_unp, sh_chunk, r_sT, r_sT_off, has_srms, r_srms1, r_srms1_off, base1, nb, nb_pow2);
+        return;
+    }
+    const size_t tile_blk = r * nb;
+    int32_t hsum[2][4];
+    if (W->bpw >= 9) {
+        ptlf_q8_tile4x2_raw_i16_simd(
+            hsum, W->bpw, (const int16_t *)w_unp, W->w_rel + tile_blk,
+            ptlf_m8_tok_i16_c(base0), ptlf_m8_tok_rel_c(base0, nb),
+            ptlf_m8_tok_i16_c(base1), ptlf_m8_tok_rel_c(base1, nb),
+            nb, sh_chunk);
+    } else {
+        ptlf_q8_tile4x2_raw_i8_simd(
+            hsum, (const int8_t *)w_unp, W->w_rel + tile_blk,
             ptlf_m8_tok_i8_c(base0, nb), ptlf_m8_tok_rel_c(base0, nb),
             ptlf_m8_tok_i8_c(base1, nb), ptlf_m8_tok_rel_c(base1, nb),
             nb, sh_chunk);
@@ -1036,7 +1104,7 @@ static inline void ptlf_thread_row_bounds_4(size_t n_rows, int ith, int nth, siz
     *out_r1 = r1;
 }
 
-/* Graph Op 4: Multi-threaded repacked q8-style GEMM/GEMV over m12 / m8..m2 weights and m8 chain */
+/* Graph Op 4: Multi-threaded repacked q8-style GEMM/GEMV over m10 / m8..m2 weights and m8 chain */
 static inline void ptlf_gemm_raw_buf_core(
         uint16_t * dst_p16, const ptlf_quant_tensor_t * W,
         const uint8_t * x_buf, size_t stride, const uint16_t * s_rms,
@@ -1060,27 +1128,63 @@ static inline void ptlf_gemm_raw_buf_core(
         }
         ++r;
     }
-    for (; r + 4u <= r1 && r + 4u <= W->n_rows4; r += 4u) {
-        int64_t t = 0;
-        for (; t + 2 <= n_tokens; t += 2) {
-            const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
-            const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
-            uint16_t out_pair[2][4];
-            ptlf_gemm_tile4x2_q8(
-                out_pair, W, r, sh_chunk, r_sT, r_sT_off,
-                has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
-                x_buf + (size_t)t * stride, x_buf + (size_t)(t + 1) * stride, nb, nb_pow2);
-            memcpy(dst_p16 + (size_t)t * n_rows + r,       out_pair[0], 4 * sizeof(uint16_t));
-            memcpy(dst_p16 + (size_t)(t + 1) * n_rows + r, out_pair[1], 4 * sizeof(uint16_t));
+    if (n_tokens > 2 && r + 4u <= r1 && r + 4u <= W->n_rows4) {
+        const size_t elem_sz = (W->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
+        const size_t unp_bytes = nb * 128u * elem_sz;
+        int16_t w_stk[16384];
+        void * w_heap = (unp_bytes > sizeof(w_stk)) ? malloc(unp_bytes) : NULL;
+        void * w_unp  = w_heap ? w_heap : (void *)w_stk;
+        const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
+        for (; r + 4u <= r1 && r + 4u <= W->n_rows4; r += 4u) {
+            const uint32_t * wu32_tile = W->q_u32 + (r * nb) * wpb;
+            if (W->bpw >= 9) ptlf_unpack_tile4_poly_m9_i16((int16_t *)w_unp, wu32_tile, nb);
+            else             ptlf_unpack_tile4_poly_i8((int8_t *)w_unp, wu32_tile, nb, W->bpw);
+            int64_t t = 0;
+            for (; t + 2 <= n_tokens; t += 2) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
+                const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
+                uint16_t out_pair[2][4];
+                ptlf_gemm_tile4x2_raw_q8(
+                    out_pair, W, r, w_unp, sh_chunk, r_sT, r_sT_off,
+                    has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
+                    x_buf + (size_t)t * stride, x_buf + (size_t)(t + 1) * stride, nb, nb_pow2);
+                memcpy(dst_p16 + (size_t)t * n_rows + r,       out_pair[0], 4 * sizeof(uint16_t));
+                memcpy(dst_p16 + (size_t)(t + 1) * n_rows + r, out_pair[1], 4 * sizeof(uint16_t));
+            }
+            for (; t < n_tokens; ++t) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                uint16_t out4[4];
+                ptlf_gemm_tile4x1_raw_q8(
+                    out4, W, r, w_unp, sh_chunk, r_sT, r_sT_off,
+                    has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
+                    x_buf + (size_t)t * stride, nb, nb_pow2);
+                memcpy(dst_p16 + (size_t)t * n_rows + r, out4, 4 * sizeof(uint16_t));
+            }
         }
-        for (; t < n_tokens; ++t) {
-            const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
-            uint16_t out4[4];
-            ptlf_gemm_tile4x1_q8(
-                out4, W, r, sh_chunk, r_sT, r_sT_off,
-                has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
-                x_buf + (size_t)t * stride, nb, nb_pow2);
-            memcpy(dst_p16 + (size_t)t * n_rows + r, out4, 4 * sizeof(uint16_t));
+        free(w_heap);
+    } else {
+        for (; r + 4u <= r1 && r + 4u <= W->n_rows4; r += 4u) {
+            int64_t t = 0;
+            for (; t + 2 <= n_tokens; t += 2) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
+                const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
+                uint16_t out_pair[2][4];
+                ptlf_gemm_tile4x2_q8(
+                    out_pair, W, r, sh_chunk, r_sT, r_sT_off,
+                    has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
+                    x_buf + (size_t)t * stride, x_buf + (size_t)(t + 1) * stride, nb, nb_pow2);
+                memcpy(dst_p16 + (size_t)t * n_rows + r,       out_pair[0], 4 * sizeof(uint16_t));
+                memcpy(dst_p16 + (size_t)(t + 1) * n_rows + r, out_pair[1], 4 * sizeof(uint16_t));
+            }
+            for (; t < n_tokens; ++t) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                uint16_t out4[4];
+                ptlf_gemm_tile4x1_q8(
+                    out4, W, r, sh_chunk, r_sT, r_sT_off,
+                    has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
+                    x_buf + (size_t)t * stride, nb, nb_pow2);
+                memcpy(dst_p16 + (size_t)t * n_rows + r, out4, 4 * sizeof(uint16_t));
+            }
         }
     }
     for (; r < r1; ++r) {
@@ -1144,21 +1248,21 @@ static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const stru
             int16_t dq[32];
             uint16_t dsc = 0;
             if (do_rot) {
-                ptlf_rot32_to_m_simd(NULL, dq, NULL, NULL, &dsc, NULL, (delta_t + off), len, 8);
+                ptlf_rot32_to_m9_act_simd(NULL, dq, &dsc, (delta_t + off), len);
             } else if (len == 32) {
-                ptlf_already_rot32_to_m8_simd(dq, &dsc, (delta_t + off));
+                ptlf_already_rot32_to_m9_simd(dq, &dsc, (delta_t + off));
             } else {
                 uint16_t rot[32];
                 memcpy(rot, (delta_t + off), (len * sizeof(uint16_t)));
                 memset((rot + len), 0, ((32 - len) * sizeof(uint16_t)));
-                ptlf_already_rot32_to_m8_simd(dq, &dsc, rot);
+                ptlf_already_rot32_to_m9_simd(dq, &dsc, rot);
             }
-            ptlf_m8_block_add_simd((o_i16 + off), (&o_sc[b]), (x_i16 + off), x_sc[b], dq, dsc);
-            ptlf_m8_to_i8_block_simd((o_i8 + off), (o_i16 + off));
+            ptlf_m9_block_add_simd((o_i16 + off), (&o_sc[b]), (x_i16 + off), x_sc[b], dq, dsc);
+            ptlf_m9_to_i8_block_simd((o_i8 + off), (o_i16 + off));
         }
-        ptlf_m8_compute_rel_scales_simd(o_rel, ptlf_m8_tok_q_ptr(o_base, nb), ptlf_m8_tok_nz_ptr(o_base, nb), o_sc, nb);
+        ptlf_m9_compute_rel_scales_simd(o_rel, ptlf_m8_tok_q_ptr(o_base, nb), ptlf_m8_tok_nz_ptr(o_base, nb), o_sc, nb);
         if (need_hmodes && nb > 0) {
-            ptlf_m8_pack_hmodes_from_m8_simd(
+            ptlf_m9_pack_hmodes_from_m9_simd(
                 ptlf_m8_tok_hxi16(o_base, nb), ptlf_m7_tok_hxscales(o_base, nb, nb_pow2),
                 o_i16, o_sc, nb, nb_pow2, k_pow2);
         }
@@ -1399,32 +1503,32 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
         for (size_t b = 0; (b < nb_hd); (++b)) {
             const size_t off = (b * 32);
             const size_t blen = (((((size_t)(hd)) - off) < 32) ? (((size_t)(hd)) - off) : 32);
-            ptlf_rot32_to_m_simd(NULL, (qi16 + off), NULL, NULL, (&qsc[b]), NULL, (q_ptr + off), blen, 8);
+            ptlf_rot32_to_m9_act_simd(NULL, (qi16 + off), (&qsc[b]), (q_ptr + off), blen);
         }
         int16_t q_q = 0;
         uint16_t q_nz = 0;
-        ptlf_m8_compute_rel_scales_simd(qrel, &q_q, &q_nz, qsc, nb_hd);
+        ptlf_m9_compute_rel_scales_simd(qrel, &q_q, &q_nz, qsc, nb_hd);
 
         uint16_t scores_stk[512];
         uint16_t probs_stk[512];
         uint16_t pvsc_stk[512];
         int16_t pvrel_stk[512];
-        const int16_t * vptrs_stk[512];
+        const uint32_t * vptrs_stk[512];
         uint16_t * scores_heap = ((n_ctx > 512) ? ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t))))) : NULL);
         uint16_t * probs_heap  = ((n_ctx > 512) ? ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t))))) : NULL);
         uint16_t * pvsc_heap   = ((n_ctx > 512) ? ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t))))) : NULL);
         int16_t  * pvrel_heap  = ((n_ctx > 512) ? ((int16_t  *)(malloc((n_ctx * sizeof(int16_t)))))  : NULL);
-        const int16_t ** vptrs_heap = ((n_ctx > 512) ? ((const int16_t **)(malloc((n_ctx * sizeof(const int16_t *))))) : NULL);
+        const uint32_t ** vptrs_heap = ((n_ctx > 512) ? ((const uint32_t **)(malloc((n_ctx * sizeof(const uint32_t *))))) : NULL);
         uint16_t * scores = ((n_ctx > 512) ? scores_heap : scores_stk);
         uint16_t * probs  = ((n_ctx > 512) ? probs_heap  : probs_stk);
         uint16_t * pv_sc  = ((n_ctx > 512) ? pvsc_heap   : pvsc_stk);
         int16_t  * pv_rel = ((n_ctx > 512) ? pvrel_heap  : pvrel_stk);
-        const int16_t ** v_ptrs = ((n_ctx > 512) ? vptrs_heap : vptrs_stk);
+        const uint32_t ** v_ptrs = ((n_ctx > 512) ? vptrs_heap : vptrs_stk);
 
         for (size_t c = 0; (c < n_ctx); ++c) {
             const ptlf_m7_vec_t * kn = (&sl->seq[(c_start + c)]->k);
-            uint16_t raw_qk = ptlf_m8_dot_q8_simd(
-                qi16, qrel, q_q, q_nz, kn->qs16, kn->rel, kn->vec_q, kn->vec_nz, nb_hd);
+            uint16_t raw_qk = ptlf_m9_dot_poly_q8_simd(
+                kn->qu32, kn->rel, kn->vec_q, kn->vec_nz, qi16, qrel, q_q, q_nz, nb_hd);
             scores[c] = (sc_attn == PTLF_ONE16) ? raw_qk : p16_mul(sc_attn, raw_qk);
         }
         if (ly->attn_sinks) {
@@ -1441,18 +1545,18 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
             for (size_t c = 0; (c < n_ctx); ++c) {
                 const ptlf_m7_vec_t * vn = (&sl->seq[(c_start + c)]->v);
                 pv_sc[c]  = p16_mul(probs[c], vn->sc[b]);
-                v_ptrs[c] = (vn->qs16 + off);
+                v_ptrs[c] = (vn->qu32 + (b * 11u));
             }
             int16_t q_pv = 0;
             uint16_t nz_pv = 0;
-            ptlf_m8_compute_rel_scales_simd(pv_rel, &q_pv, &nz_pv, pv_sc, n_ctx);
+            ptlf_m9_compute_rel_scales_simd(pv_rel, &q_pv, &nz_pv, pv_sc, n_ctx);
             uint16_t rot_blk[32];
             if (!nz_pv) {
                 memset(rot_blk, 0, sizeof(rot_blk));
             } else {
                 int32_t va_tot[32];
                 memset(va_tot, 0, sizeof(va_tot));
-                ptlf_m8_wsum_v_chunk_simd(va_tot, v_ptrs, pv_rel, n_ctx, sh_v);
+                ptlf_m9_wsum_v_poly_chunk_simd(va_tot, v_ptrs, pv_rel, n_ctx, sh_v);
                 const int32_t r_bias_v = ptlf_ext_m_attn_v_r_bias((int32_t)q_pv);
                 for (size_t i = 0; i < 32; ++i) {
                     rot_blk[i] = ptlf_m_q8_encode_hsum(va_tot[i], r_bias_v, sh_v - 3);
@@ -1463,8 +1567,8 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
             } else {
                 int16_t vq[32];
                 uint16_t vsc = 0;
-                ptlf_already_rot32_to_m8_simd(vq, &vsc, rot_blk);
-                ptlf_m8_dequant_block_p16((out_h + off), vq, vsc, blen);
+                ptlf_already_rot32_to_m9_simd(vq, &vsc, rot_blk);
+                ptlf_m9_dequant_block_p16((out_h + off), vq, vsc, blen);
             }
         }
         if (scores_heap) free(scores_heap);
@@ -1723,6 +1827,12 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
         }
     }
     uint16_t * dst_data = ((uint16_t *)(dst->data));
+    const size_t elem_sz = (W->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
+    const size_t unp_bytes = nb * 128u * elem_sz;
+    int16_t w_stk[16384];
+    void * w_heap = (unp_bytes > sizeof(w_stk)) ? malloc(unp_bytes) : NULL;
+    void * w_unp  = w_heap ? w_heap : (void *)w_stk;
+    const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     for (size_t e = 0; (e < E); (++e)) {
         if ((counts[e] == 0)) {
             continue;
@@ -1733,27 +1843,55 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
             const size_t fr = base_r + r;
             if (((fr & 3u) == 0u) && (r + 4u <= r1) && (fr + 4u <= W->n_rows4)) {
                 size_t p = offs[e];
-                for (; p + 2u <= offs[e + 1]; p += 2u) {
-                    const size_t slot0 = pairs[p], slot1 = pairs[p + 1];
-                    const size_t x_row0 = (k_in == 1) ? (slot0 / nk) : ((slot0 / nk) * k_in + (slot0 % nk));
-                    const size_t x_row1 = (k_in == 1) ? (slot1 / nk) : ((slot1 / nk) * k_in + (slot1 % nk));
-                    uint16_t out_pair[2][4];
-                    ptlf_gemm_tile4x2_q8(
-                        out_pair, W, fr, sh_chunk, r_sT, r_sT_off,
-                        0, PTLF_ONE16, 0, PTLF_ONE16, 0,
-                        ((const uint8_t *)x_m7->data) + x_row0 * stride,
-                        ((const uint8_t *)x_m7->data) + x_row1 * stride, nb, nb_pow2);
-                    memcpy(dst_data + slot0 * n + r, out_pair[0], 4 * sizeof(uint16_t));
-                    memcpy(dst_data + slot1 * n + r, out_pair[1], 4 * sizeof(uint16_t));
-                }
-                for (; p < offs[e + 1]; ++p) {
-                    const size_t slot = pairs[p];
-                    const size_t x_row = (k_in == 1) ? (slot / nk) : ((slot / nk) * k_in + (slot % nk));
-                    uint16_t out4[4];
-                    ptlf_gemm_tile4x1_q8(
-                        out4, W, fr, sh_chunk, r_sT, r_sT_off,
-                        0, PTLF_ONE16, 0, ((const uint8_t *)x_m7->data) + x_row * stride, nb, nb_pow2);
-                    memcpy(dst_data + slot * n + r, out4, 4 * sizeof(uint16_t));
+                if (counts[e] > 2u) {
+                    const uint32_t * wu32_tile = W->q_u32 + (fr * nb) * wpb;
+                    if (W->bpw >= 9) ptlf_unpack_tile4_poly_m9_i16((int16_t *)w_unp, wu32_tile, nb);
+                    else             ptlf_unpack_tile4_poly_i8((int8_t *)w_unp, wu32_tile, nb, W->bpw);
+                    for (; p + 2u <= offs[e + 1]; p += 2u) {
+                        const size_t slot0 = pairs[p], slot1 = pairs[p + 1];
+                        const size_t x_row0 = (k_in == 1) ? (slot0 / nk) : ((slot0 / nk) * k_in + (slot0 % nk));
+                        const size_t x_row1 = (k_in == 1) ? (slot1 / nk) : ((slot1 / nk) * k_in + (slot1 % nk));
+                        uint16_t out_pair[2][4];
+                        ptlf_gemm_tile4x2_raw_q8(
+                            out_pair, W, fr, w_unp, sh_chunk, r_sT, r_sT_off,
+                            0, PTLF_ONE16, 0, PTLF_ONE16, 0,
+                            ((const uint8_t *)x_m7->data) + x_row0 * stride,
+                            ((const uint8_t *)x_m7->data) + x_row1 * stride, nb, nb_pow2);
+                        memcpy(dst_data + slot0 * n + r, out_pair[0], 4 * sizeof(uint16_t));
+                        memcpy(dst_data + slot1 * n + r, out_pair[1], 4 * sizeof(uint16_t));
+                    }
+                    for (; p < offs[e + 1]; ++p) {
+                        const size_t slot = pairs[p];
+                        const size_t x_row = (k_in == 1) ? (slot / nk) : ((slot / nk) * k_in + (slot % nk));
+                        uint16_t out4[4];
+                        ptlf_gemm_tile4x1_raw_q8(
+                            out4, W, fr, w_unp, sh_chunk, r_sT, r_sT_off,
+                            0, PTLF_ONE16, 0, ((const uint8_t *)x_m7->data) + x_row * stride, nb, nb_pow2);
+                        memcpy(dst_data + slot * n + r, out4, 4 * sizeof(uint16_t));
+                    }
+                } else {
+                    for (; p + 2u <= offs[e + 1]; p += 2u) {
+                        const size_t slot0 = pairs[p], slot1 = pairs[p + 1];
+                        const size_t x_row0 = (k_in == 1) ? (slot0 / nk) : ((slot0 / nk) * k_in + (slot0 % nk));
+                        const size_t x_row1 = (k_in == 1) ? (slot1 / nk) : ((slot1 / nk) * k_in + (slot1 % nk));
+                        uint16_t out_pair[2][4];
+                        ptlf_gemm_tile4x2_q8(
+                            out_pair, W, fr, sh_chunk, r_sT, r_sT_off,
+                            0, PTLF_ONE16, 0, PTLF_ONE16, 0,
+                            ((const uint8_t *)x_m7->data) + x_row0 * stride,
+                            ((const uint8_t *)x_m7->data) + x_row1 * stride, nb, nb_pow2);
+                        memcpy(dst_data + slot0 * n + r, out_pair[0], 4 * sizeof(uint16_t));
+                        memcpy(dst_data + slot1 * n + r, out_pair[1], 4 * sizeof(uint16_t));
+                    }
+                    for (; p < offs[e + 1]; ++p) {
+                        const size_t slot = pairs[p];
+                        const size_t x_row = (k_in == 1) ? (slot / nk) : ((slot / nk) * k_in + (slot % nk));
+                        uint16_t out4[4];
+                        ptlf_gemm_tile4x1_q8(
+                            out4, W, fr, sh_chunk, r_sT, r_sT_off,
+                            0, PTLF_ONE16, 0, ((const uint8_t *)x_m7->data) + x_row * stride, nb, nb_pow2);
+                        memcpy(dst_data + slot * n + r, out4, 4 * sizeof(uint16_t));
+                    }
                 }
                 r += 4u;
             } else {
@@ -1768,6 +1906,7 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
             }
         }
     }
+    free(w_heap);
     free(pairs);
     free(cursor);
     free(offs);
@@ -2770,35 +2909,87 @@ static inline void ptlf_graph_ffn_glu_fused_op(struct ggml_tensor * dst, const s
     size_t r0 = 0, r1 = 0;
     ptlf_thread_row_bounds_4(n_rows, ith, nth, &r0, &r1);
     size_t r = r0;
-    for (; r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4; r += 4u) {
-        int64_t t = 0;
-        for (; t + 2 <= n_tokens; t += 2) {
-            const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
-            const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
-            const int32_t roff0 = (int32_t)rs0 - PTLF_BIAS16;
-            const int32_t roff1 = (int32_t)rs1 - PTLF_BIAS16;
-            const uint8_t * b0 = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
-            const uint8_t * b1 = ((const uint8_t *)x_m7->data) + (size_t)(t + 1) * stride;
-            uint16_t gp[2][4], up[2][4];
-            ptlf_gemm_tile4x2_q8(gp, Wg, r, sh_g, r_sTg, off_sTg, has_srms, rs0, roff0, rs1, roff1, b0, b1, nb, nb_pow2);
-            ptlf_gemm_tile4x2_q8(up, Wu, r, sh_u, r_sTu, off_sTu, has_srms, rs0, roff0, rs1, roff1, b0, b1, nb, nb_pow2);
-            for (int ti = 0; ti < 2; ++ti) {
+    if (n_tokens > 2 && r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4) {
+        const size_t elem_g = (Wg->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
+        const size_t elem_u = (Wu->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
+        const size_t bytes_g = nb * 128u * elem_g;
+        const size_t bytes_u = nb * 128u * elem_u;
+        int16_t wg_stk[8192], wu_stk[8192];
+        void * wg_heap = (bytes_g > sizeof(wg_stk)) ? malloc(bytes_g) : NULL;
+        void * wu_heap = (bytes_u > sizeof(wu_stk)) ? malloc(bytes_u) : NULL;
+        void * wg_unp  = wg_heap ? wg_heap : (void *)wg_stk;
+        void * wu_unp  = wu_heap ? wu_heap : (void *)wu_stk;
+        const size_t wpbg = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)Wg->bpw);
+        const size_t wpbu = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)Wu->bpw);
+        for (; r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4; r += 4u) {
+            if (Wg->bpw >= 9) ptlf_unpack_tile4_poly_m9_i16((int16_t *)wg_unp, Wg->q_u32 + (r * nb) * wpbg, nb);
+            else              ptlf_unpack_tile4_poly_i8((int8_t *)wg_unp,  Wg->q_u32 + (r * nb) * wpbg, nb, Wg->bpw);
+            if (Wu->bpw >= 9) ptlf_unpack_tile4_poly_m9_i16((int16_t *)wu_unp, Wu->q_u32 + (r * nb) * wpbu, nb);
+            else              ptlf_unpack_tile4_poly_i8((int8_t *)wu_unp,  Wu->q_u32 + (r * nb) * wpbu, nb, Wu->bpw);
+            int64_t t = 0;
+            for (; t + 2 <= n_tokens; t += 2) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
+                const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
+                const int32_t roff0 = (int32_t)rs0 - PTLF_BIAS16;
+                const int32_t roff1 = (int32_t)rs1 - PTLF_BIAS16;
+                const uint8_t * b0 = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
+                const uint8_t * b1 = ((const uint8_t *)x_m7->data) + (size_t)(t + 1) * stride;
+                uint16_t gp[2][4], up[2][4];
+                ptlf_gemm_tile4x2_raw_q8(gp, Wg, r, wg_unp, sh_g, r_sTg, off_sTg, has_srms, rs0, roff0, rs1, roff1, b0, b1, nb, nb_pow2);
+                ptlf_gemm_tile4x2_raw_q8(up, Wu, r, wu_unp, sh_u, r_sTu, off_sTu, has_srms, rs0, roff0, rs1, roff1, b0, b1, nb, nb_pow2);
+                for (int ti = 0; ti < 2; ++ti) {
+                    for (int ri = 0; ri < 4; ++ri) {
+                        dst_p16[(size_t)(t + ti) * n_rows + r + (size_t)ri] =
+                            use_geglu ? p16_geglu(gp[ti][ri], up[ti][ri]) : p16_swiglu(gp[ti][ri], up[ti][ri]);
+                    }
+                }
+            }
+            for (; t < n_tokens; ++t) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                const int32_t roff0 = (int32_t)rs0 - PTLF_BIAS16;
+                const uint8_t * b0 = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
+                uint16_t g4[4], u4[4];
+                ptlf_gemm_tile4x1_raw_q8(g4, Wg, r, wg_unp, sh_g, r_sTg, off_sTg, has_srms, rs0, roff0, b0, nb, nb_pow2);
+                ptlf_gemm_tile4x1_raw_q8(u4, Wu, r, wu_unp, sh_u, r_sTu, off_sTu, has_srms, rs0, roff0, b0, nb, nb_pow2);
                 for (int ri = 0; ri < 4; ++ri) {
-                    dst_p16[(size_t)(t + ti) * n_rows + r + (size_t)ri] =
-                        use_geglu ? p16_geglu(gp[ti][ri], up[ti][ri]) : p16_swiglu(gp[ti][ri], up[ti][ri]);
+                    dst_p16[(size_t)t * n_rows + r + (size_t)ri] =
+                        use_geglu ? p16_geglu(g4[ri], u4[ri]) : p16_swiglu(g4[ri], u4[ri]);
                 }
             }
         }
-        for (; t < n_tokens; ++t) {
-            const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
-            const int32_t roff0 = (int32_t)rs0 - PTLF_BIAS16;
-            const uint8_t * b0 = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
-            uint16_t g4[4], u4[4];
-            ptlf_gemm_tile4x1_q8(g4, Wg, r, sh_g, r_sTg, off_sTg, has_srms, rs0, roff0, b0, nb, nb_pow2);
-            ptlf_gemm_tile4x1_q8(u4, Wu, r, sh_u, r_sTu, off_sTu, has_srms, rs0, roff0, b0, nb, nb_pow2);
-            for (int ri = 0; ri < 4; ++ri) {
-                dst_p16[(size_t)t * n_rows + r + (size_t)ri] =
-                    use_geglu ? p16_geglu(g4[ri], u4[ri]) : p16_swiglu(g4[ri], u4[ri]);
+        free(wg_heap);
+        free(wu_heap);
+    } else {
+        for (; r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4; r += 4u) {
+            int64_t t = 0;
+            for (; t + 2 <= n_tokens; t += 2) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
+                const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
+                const int32_t roff0 = (int32_t)rs0 - PTLF_BIAS16;
+                const int32_t roff1 = (int32_t)rs1 - PTLF_BIAS16;
+                const uint8_t * b0 = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
+                const uint8_t * b1 = ((const uint8_t *)x_m7->data) + (size_t)(t + 1) * stride;
+                uint16_t gp[2][4], up[2][4];
+                ptlf_gemm_tile4x2_q8(gp, Wg, r, sh_g, r_sTg, off_sTg, has_srms, rs0, roff0, rs1, roff1, b0, b1, nb, nb_pow2);
+                ptlf_gemm_tile4x2_q8(up, Wu, r, sh_u, r_sTu, off_sTu, has_srms, rs0, roff0, rs1, roff1, b0, b1, nb, nb_pow2);
+                for (int ti = 0; ti < 2; ++ti) {
+                    for (int ri = 0; ri < 4; ++ri) {
+                        dst_p16[(size_t)(t + ti) * n_rows + r + (size_t)ri] =
+                            use_geglu ? p16_geglu(gp[ti][ri], up[ti][ri]) : p16_swiglu(gp[ti][ri], up[ti][ri]);
+                    }
+                }
+            }
+            for (; t < n_tokens; ++t) {
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                const int32_t roff0 = (int32_t)rs0 - PTLF_BIAS16;
+                const uint8_t * b0 = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
+                uint16_t g4[4], u4[4];
+                ptlf_gemm_tile4x1_q8(g4, Wg, r, sh_g, r_sTg, off_sTg, has_srms, rs0, roff0, b0, nb, nb_pow2);
+                ptlf_gemm_tile4x1_q8(u4, Wu, r, sh_u, r_sTu, off_sTu, has_srms, rs0, roff0, b0, nb, nb_pow2);
+                for (int ri = 0; ri < 4; ++ri) {
+                    dst_p16[(size_t)t * n_rows + r + (size_t)ri] =
+                        use_geglu ? p16_geglu(g4[ri], u4[ri]) : p16_swiglu(g4[ri], u4[ri]);
+                }
             }
         }
     }
@@ -2855,35 +3046,78 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
         const uint16_t r_sT = p16_code_r(W->s_T);
         const int32_t off_sT = (int32_t)r_sT - PTLF_BIAS16;
         if (((lr & 3u) == 0u) && (rg + 4u <= r1) && (lr + 4u <= W->n_rows4)) {
-            int64_t t = 0;
-            for (; t + 2 <= n_tokens; t += 2) {
-                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
-                const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
-                uint16_t out_pair[2][4];
-                ptlf_gemm_tile4x2_q8(
-                    out_pair, W, lr, sh_c, r_sT, off_sT,
-                    has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
-                    ((const uint8_t *)x_m7->data) + (size_t)t * stride,
-                    ((const uint8_t *)x_m7->data) + (size_t)(t + 1) * stride, nb, nb_pow2);
-                for (int ti = 0; ti < 2; ++ti) {
-                    for (int ri = 0; ri < 4; ++ri) {
-                        uint16_t v = out_pair[ti][ri];
-                        if (bias) v = p16_add(v, bias[lr + (size_t)ri]);
-                        out_base[(size_t)(t + ti) * out_stride + lr + (size_t)ri] = v;
+            if (n_tokens > 2) {
+                const size_t elem_sz = (W->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
+                const size_t unp_bytes = nb * 128u * elem_sz;
+                int16_t w_stk[16384];
+                void * w_heap = (unp_bytes > sizeof(w_stk)) ? malloc(unp_bytes) : NULL;
+                void * w_unp  = w_heap ? w_heap : (void *)w_stk;
+                const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
+                if (W->bpw >= 9) ptlf_unpack_tile4_poly_m9_i16((int16_t *)w_unp, W->q_u32 + (lr * nb) * wpb, nb);
+                else             ptlf_unpack_tile4_poly_i8((int8_t *)w_unp,  W->q_u32 + (lr * nb) * wpb, nb, W->bpw);
+                int64_t t = 0;
+                for (; t + 2 <= n_tokens; t += 2) {
+                    const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
+                    const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
+                    uint16_t out_pair[2][4];
+                    ptlf_gemm_tile4x2_raw_q8(
+                        out_pair, W, lr, w_unp, sh_c, r_sT, off_sT,
+                        has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
+                        ((const uint8_t *)x_m7->data) + (size_t)t * stride,
+                        ((const uint8_t *)x_m7->data) + (size_t)(t + 1) * stride, nb, nb_pow2);
+                    for (int ti = 0; ti < 2; ++ti) {
+                        for (int ri = 0; ri < 4; ++ri) {
+                            uint16_t v = out_pair[ti][ri];
+                            if (bias) v = p16_add(v, bias[lr + (size_t)ri]);
+                            out_base[(size_t)(t + ti) * out_stride + lr + (size_t)ri] = v;
+                        }
                     }
                 }
-            }
-            for (; t < n_tokens; ++t) {
-                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
-                uint16_t out4[4];
-                ptlf_gemm_tile4x1_q8(
-                    out4, W, lr, sh_c, r_sT, off_sT,
-                    has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
-                    ((const uint8_t *)x_m7->data) + (size_t)t * stride, nb, nb_pow2);
-                for (int ri = 0; ri < 4; ++ri) {
-                    uint16_t v = out4[ri];
-                    if (bias) v = p16_add(v, bias[lr + (size_t)ri]);
-                    out_base[(size_t)t * out_stride + lr + (size_t)ri] = v;
+                for (; t < n_tokens; ++t) {
+                    const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                    uint16_t out4[4];
+                    ptlf_gemm_tile4x1_raw_q8(
+                        out4, W, lr, w_unp, sh_c, r_sT, off_sT,
+                        has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
+                        ((const uint8_t *)x_m7->data) + (size_t)t * stride, nb, nb_pow2);
+                    for (int ri = 0; ri < 4; ++ri) {
+                        uint16_t v = out4[ri];
+                        if (bias) v = p16_add(v, bias[lr + (size_t)ri]);
+                        out_base[(size_t)t * out_stride + lr + (size_t)ri] = v;
+                    }
+                }
+                free(w_heap);
+            } else {
+                int64_t t = 0;
+                for (; t + 2 <= n_tokens; t += 2) {
+                    const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t])     : PTLF_ONE16;
+                    const uint16_t rs1 = has_srms ? p16_code_r(s_rms[t + 1]) : PTLF_ONE16;
+                    uint16_t out_pair[2][4];
+                    ptlf_gemm_tile4x2_q8(
+                        out_pair, W, lr, sh_c, r_sT, off_sT,
+                        has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
+                        ((const uint8_t *)x_m7->data) + (size_t)t * stride,
+                        ((const uint8_t *)x_m7->data) + (size_t)(t + 1) * stride, nb, nb_pow2);
+                    for (int ti = 0; ti < 2; ++ti) {
+                        for (int ri = 0; ri < 4; ++ri) {
+                            uint16_t v = out_pair[ti][ri];
+                            if (bias) v = p16_add(v, bias[lr + (size_t)ri]);
+                            out_base[(size_t)(t + ti) * out_stride + lr + (size_t)ri] = v;
+                        }
+                    }
+                }
+                for (; t < n_tokens; ++t) {
+                    const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                    uint16_t out4[4];
+                    ptlf_gemm_tile4x1_q8(
+                        out4, W, lr, sh_c, r_sT, off_sT,
+                        has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
+                        ((const uint8_t *)x_m7->data) + (size_t)t * stride, nb, nb_pow2);
+                    for (int ri = 0; ri < 4; ++ri) {
+                        uint16_t v = out4[ri];
+                        if (bias) v = p16_add(v, bias[lr + (size_t)ri]);
+                        out_base[(size_t)t * out_stride + lr + (size_t)ri] = v;
+                    }
                 }
             }
             rg += 4u;
@@ -2996,7 +3230,7 @@ static inline void ptlf_graph_tg_lmhead_compute_op(struct ggml_tensor * dst, con
 
     if (!pm->tg_do_verify) {
         uint16_t * out_p16 = (uint16_t *)dst->data;
-        ptlf_gemm_raw_buf_core(out_p16, &pm->output_w_m2, (const uint8_t *)x_out_m7->data, stride, &pm->tg_s_buf[pm->tg_active_slot], 1, ith, nth);
+        ptlf_gemm_raw_buf_core(out_p16, &pm->output_w_m3, (const uint8_t *)x_out_m7->data, stride, &pm->tg_s_buf[pm->tg_active_slot], 1, ith, nth);
         if (r0 < r1) {
             int32_t best_i = (int32_t)r0;
             uint16_t best_v = out_p16[r0];
@@ -3013,9 +3247,9 @@ static inline void ptlf_graph_tg_lmhead_compute_op(struct ggml_tensor * dst, con
             pm->tg_thr_val[t_idx] = 0;
         }
     } else {
-        ptlf_gemm_raw_buf_core(pm->tg_logits_m10, &pm->output_w, pm->tg_h_buf, stride, pm->tg_s_buf, 8, ith, nth);
+        ptlf_gemm_raw_buf_core(pm->tg_logits_m9, &pm->output_w, pm->tg_h_buf, stride, pm->tg_s_buf, 8, ith, nth);
         for (int s = 0; s < 8; ++s) {
-            const uint16_t * row_s = pm->tg_logits_m10 + (size_t)s * n_vocab;
+            const uint16_t * row_s = pm->tg_logits_m9 + (size_t)s * n_vocab;
             if (r0 < r1) {
                 int32_t best_i = (int32_t)r0;
                 uint16_t best_v = row_s[r0];
@@ -3078,7 +3312,7 @@ static inline void ptlf_graph_tg_lmhead_finalize_op(struct ggml_tensor * dst, co
             }
         }
     } else {
-        int32_t m10_top1[8];
+        int32_t m9_top1[8];
         for (int s = 0; s < 8; ++s) {
             int32_t best_i = 0;
             uint16_t best_v = 0;
@@ -3091,13 +3325,13 @@ static inline void ptlf_graph_tg_lmhead_finalize_op(struct ggml_tensor * dst, co
                     have = 1;
                 }
             }
-            m10_top1[s] = best_i;
+            m9_top1[s] = best_i;
         }
         int32_t n_acc = 0;
         for (int s = 0; s < 7; ++s) {
             const int32_t fed = pm->tg_tok_buf[s + 1];
             const int32_t drf = pm->tg_draft_top1[s];
-            const int ok = (fed == drf) ? (fed == m10_top1[s]) : (drf == m10_top1[s]);
+            const int ok = (fed == drf) ? (fed == m9_top1[s]) : (drf == m9_top1[s]);
             if (ok) {
                 ++n_acc;
             } else {
@@ -3108,7 +3342,7 @@ static inline void ptlf_graph_tg_lmhead_finalize_op(struct ggml_tensor * dst, co
         const size_t r0 = (n_vocab * (size_t)ith) / (size_t)nth;
         const size_t r1 = (n_vocab * (size_t)(ith + 1)) / (size_t)nth;
         if (r1 > r0) {
-            memcpy(((uint16_t *)dst->data) + r0, pm->tg_logits_m10 + out_slot * n_vocab + r0, (r1 - r0) * sizeof(uint16_t));
+            memcpy(((uint16_t *)dst->data) + r0, pm->tg_logits_m9 + out_slot * n_vocab + r0, (r1 - r0) * sizeof(uint16_t));
         }
         if (ith == 0) {
             if (n_acc < 7) {
@@ -3132,7 +3366,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
     struct ggml_tensor * t_tokens = ggml_map_custom2(ctx, t_tokens_in, t_pos, ptlf_graph_tg_pos_sync_op, GGML_N_TASKS_MAX, pm);
     const int has_altup = ((pm->n_altup > 1) && (pm->altup_proj_raw.data != NULL));
     const int has_ple = ((pm->per_layer_tok_embd != NULL) && (pm->n_embd_per_layer > 0));
-    const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 3));
+    const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 5));
     int need_p16 = has_ple;
     for (int l = 0; (l < pm->n_layer); (++l)) {
         if ((pm->layers[l].laurel_l_raw.data || pm->layers[l].out_scale)) {
@@ -3400,7 +3634,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
     pm->out_norm_args.n_cols = ((size_t)(pm->n_embd));
     pm->out_norm_args.eps = pm->eps_p16;
     struct ggml_tensor * s_out = ptlf_graph_rms_scale_m7(ctx, x_out_m7, (&pm->out_norm_args));
-    const int use_staged_tg = (ptlf_ext_ptlf_tg_enable_m2_stage() && n_tokens == 1 && n_outputs == 1 && pm->output_w_m2.n_rows > 0 && pm->tg_h_buf != NULL && pm->tg_logits_m10 != NULL);
+    const int use_staged_tg = ((ptlf_ext_ptlf_tg_enable_m3_stage() || pm->tg_enable_staged) && n_tokens == 1 && n_outputs == 1 && pm->output_w_m3.n_rows > 0 && pm->tg_h_buf != NULL && pm->tg_logits_m9 != NULL);
     struct ggml_tensor * logits_p16 = use_staged_tg
         ? ptlf_graph_tg_lmhead(ctx, pm, x_out_m7, s_out, t_tokens)
         : ptlf_graph_gemm_scaled(ctx, (&pm->output_w), x_out_m7, s_out);

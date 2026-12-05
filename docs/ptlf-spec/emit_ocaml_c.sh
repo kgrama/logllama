@@ -68,16 +68,27 @@ for hdr in "$OUT_H" "$OUT_SIMD" "$OUT_LEMMAS" "$OUT_TV" "$OUT_KSIMD" "$OUT_LOADE
   fi
 done
 
-# 5. Verify strict C99 and C++17 compilation (AVX2 and scalar)
+# 4b. Verify zero raw hardware SIMD intrinsics or #ifdef __AVX*/__ARM_NEON in ptlf_simd.h
+if grep -E '(__AVX|__ARM_NEON|_mm256_|_mm512_|_mm_|vld1|vst1|immintrin\.h|arm_neon\.h)' "$OUT_KSIMD" | grep -vE '^\s*/\*'; then
+  echo "ERROR: raw hardware SIMD intrinsics found in $OUT_KSIMD (must live strictly in ptlf_extracted_simd.h)" >&2
+  exit 1
+fi
+
+# 5. Verify strict C99 and C++17 compilation (AVX-512, AVX2, and scalar)
 gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_H"
 g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c++ "$OUT_H"
+gcc -std=c99 -mavx512f -mavx512bw -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_SIMD"
 gcc -std=c99 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_SIMD"
 g++ -std=c++17 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c++ "$OUT_SIMD"
 gcc -std=c99 -mno-avx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_SIMD"
 gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_LEMMAS"
 g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c++ "$OUT_LEMMAS"
+gcc -std=c99 -mavx512f -mavx512bw -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_KSIMD"
 gcc -std=c99 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_KSIMD"
 g++ -std=c++17 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c++ "$OUT_KSIMD"
 gcc -std=c99 -mno-avx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_KSIMD"
+gcc -std=c99 -mavx512f -mavx512bw -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/include" -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_LOADER"
+gcc -std=c99 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/include" -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_LOADER"
+gcc -std=c99 -mno-avx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/include" -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_LOADER"
 
 echo "OK: Rocq -> OCaml -> C99+SIMD emitted and verified: $OUT_H + $OUT_SIMD + $OUT_LEMMAS + $OUT_TV + $OUT_KSIMD + $OUT_GRAPH + $OUT_LOADER"
