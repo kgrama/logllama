@@ -5,9 +5,9 @@
 <b>Integer LLM inference and training in a Tribonacci logarithmic format, on llama.cpp</b>
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE-PTLF)
-[![Rocq: 35 modules](https://img.shields.io/badge/Rocq-35%20modules-brightgreen.svg)](docs/ptlf-spec/)
+[![Rocq: 33 modules](https://img.shields.io/badge/Rocq-33%20modules-brightgreen.svg)](docs/ptlf-spec/)
 
-[paper](docs/ptlf-paper/ptlf_arxiv_v2.pdf) / [Rocq spec](docs/ptlf-spec/) / [kernels](ggml/src/ptlf/) / [ptlf-train](tools/ptlf-train/ptlf-train.cpp) / [results](docs/ptlf-paper/results/) / [llama.cpp](https://github.com/ggml-org/llama.cpp)
+[paper](docs/ptlf-paper/ptlf_arxiv_v2.pdf) / [Rocq spec](docs/ptlf-spec/) / [kernels](ggml/src/ptlf/) / [ptlf-convert](tools/ptlf-convert/ptlf-convert.cpp) / [ptlf-train](tools/ptlf-train/ptlf-train.cpp) / [results](docs/ptlf-paper/results/) / [llama.cpp](https://github.com/ggml-org/llama.cpp)
 
 </div>
 
@@ -20,7 +20,7 @@
 Against a standard mixed-precision process, computed and not measured, the workflow holds 4.1 bytes of training state per parameter against 16 to 18 and stores one 16 GB file for an 8B model against five files totalling 68 GB. Its measured cost per training token is 59 to 1,500 times the computed lower bound of the standard process; mixed-precision training of the 1.7B and 8B models does not fit in the memory of the instances used here. All measurements use small samples; see [Limitations](#limitations).
 
 > [!IMPORTANT]
-> The arithmetic primitives, overflow bounds, SIMD/CUDA instruction orderings, architectural operators, and training kernels are specified in Rocq (Coq) across 35 modules in [docs/ptlf-spec/](docs/ptlf-spec/) with zero `Admitted` lemmas. The five generated headers (`ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`) are emitted from a typed pure-integer Rocq C-AST (`docs/ptlf-spec/ptlf_cast.v`).
+> The arithmetic primitives, overflow bounds, SIMD/AMX/VNNI/NEON/CUDA instruction orderings, architectural operators, Radix KV -> Laurel/AltUp mappings, and training kernels are specified and proved in Rocq (Coq) across 33 modules in [docs/ptlf-spec/](docs/ptlf-spec/) with zero `Admitted` lemmas. The generated C99 headers (`ptlf_extracted.h`, `ptlf_extracted_simd.h`, `ptlf_lemmas.h`, `ptlf_lemmas_tv.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_loader.h`, `ptlf_train.h`) are emitted directly from Rocq extraction via `docs/ptlf-spec/emit_ocaml_c.sh`.
 
 ## Quick start
 
@@ -28,18 +28,22 @@ Against a standard mixed-precision process, computed and not measured, the workf
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target llama-perplexity llama-cli ptlf-train -j
+cmake --build build --target llama-perplexity llama-cli llama-bench ptlf-convert ptlf-train -j
 ```
 
-### 2. Convert an `F16` / `BF16` GGUF to `PTLF16`
+### 2. Convert any `F32` / `BF16` / `F16` / `Q8` GGUF to `PTLF16`
 
 `PTLF16` is registered as `GGMLQuantizationType.PTLF16 = 79` in [gguf-py/gguf/constants.py](gguf-py/gguf/constants.py) and `GGML_TYPE_PTLF16 = 79` in [ggml/include/ggml.h](ggml/include/ggml.h).
 
 ```sh
-python3 scripts/f16_to_ptlf16.py /path/to/model-F16.gguf /path/to/model-PTLF16.gguf
+# Fast streaming C++ converter (F32, BF16, F16, Q8_0, Q8_1, Q8_K -> PTLF16; zero exclusions)
+./build/bin/ptlf-convert /path/to/model.gguf /path/to/model-PTLF16.gguf -t 8 -v
+
+# Optional: also dequantize other GGML quant types (e.g. Q4_K, Q6_K) via GGML traits
+./build/bin/ptlf-convert /path/to/model.gguf /path/to/model-PTLF16.gguf --allow-any-quant -t 8
 ```
 
-`F16`, `BF16`, and `F32` tensors are encoded to `PTLF16`; other tensor types and all metadata are copied unchanged.
+`ptlf-convert` streams tensors in 4 MB row chunks and encodes every float and Q8 tensor to `PTLF16` with zero exclusions, preserving all metadata and 1D/2D/3D/4D shapes across dense, MoE (`*_exps`, `*_shexp`, routers), AltUp, Laurel, PLE, RoPE (`rope_freqs`), and SSM/DeltaNet architectures. A Python fallback for `F16`/`BF16`/`F32` is also available at [scripts/f16_to_ptlf16.py](scripts/f16_to_ptlf16.py).
 
 ### 3. Run inference (`p16`, `m7` to `m2`)
 
@@ -108,22 +112,27 @@ Switches:
 --eval-file <path>     held-out token stream
 --eval-every <N>       evaluate every N steps
 --eval-batches <N>     held-out batches per evaluation
---target-loss <float>  stop when held-out loss is at or below this value
+--target-loss <float>  stop when held-out (or train, if no --eval-file) loss is at or below this value
 --mllog                emit :::MLLOG events
 --save-out <path>      write the trained PTLF16 GGUF checkpoint
+--altup                emit a Coq-defined PTLF16 AltUp session checkpoint when target is reached
+--altup-out <path>     output path for the AltUp session checkpoint (implies --altup)
+--altup-streams <N>    AltUp stream count, clamped to [2, 8] (default: 4; implies --altup)
 -t <N>                 OpenMP thread count (physical core count for AMX-INT8)
 ```
 
 ### 5. Verify Rocq proofs and regenerate C headers
 
 ```sh
-sh docs/ptlf-spec/emit_lemmas.sh
+sh docs/ptlf-spec/emit_ocaml_c.sh
 ```
 
-This compiles the 35 Rocq modules in [docs/ptlf-spec/](docs/ptlf-spec/) and regenerates:
+This compiles the Rocq modules in [docs/ptlf-spec/](docs/ptlf-spec/), extracts them to OCaml, transpiles them to pure-integer C99, and regenerates:
+- `ggml/src/ptlf/ptlf_extracted.h` & `ggml/src/ptlf/ptlf_extracted_simd.h`
 - `ggml/src/ptlf/ptlf_lemmas.h` & `ggml/src/ptlf/ptlf_lemmas_tv.h`
 - `ggml/src/ptlf/ptlf_simd.h`
 - `ggml/src/ptlf/ptlf_graph.h`
+- `ggml/src/ptlf/ptlf_loader.h`
 - `ggml/src/ptlf/ptlf_train.h`
 
 ## Workflow
@@ -154,9 +163,9 @@ All `PTLF16` operations saturate; no code represents NaN or infinity.
 ## What's implemented
 
 - Inference: a `PTLF16` GGUF is a complete inference format. It loads through `libllama` ([src/ptlf_load.cpp](src/ptlf_load.cpp)) and runs at `p16` or any of `m7` to `m2` from the same file, with activations, norms, attention, and the residual stream in `PTLF16` at every width.
-- Integer execution: zero `float`, zero `double`, and zero `int64_t` in `ggml/src/ptlf/ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_train.h`, and `ptlf_cuda.cuh`. Three API boundary codecs (`ptlf16_decode_f32_once`, `ptlf_encode_f64`, `ptlf_graph_decode_f32_op`) in `ggml/src/ptlf/ptlf_graph.h` interface with the `llama.cpp` host API.
-- Formal verification in Rocq: 35 modules, zero `Admitted` lemmas in [docs/ptlf-spec/](docs/ptlf-spec/). A typed pure-integer C-AST ([docs/ptlf-spec/ptlf_cast.v](docs/ptlf-spec/ptlf_cast.v)) emits the five headers with machine-checked `decls_pure_int`, `decls_no_float`, and `ceval_fn` semantic equivalence proofs.
-- CPU kernels: AMX-INT8 tiles with a 16-wide AVX-512 register-arithmetic epilogue (`mant_poly3` and 4-bit `inv_q` in place of LUT gathers), and an AVX512-VNNI path.
+- Integer execution: zero `float`, zero `double`, and zero `int64_t` in `ggml/src/ptlf/ptlf_extracted.h`, `ptlf_extracted_simd.h`, `ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_loader.h`, `ptlf_train.h`, and `ptlf_cuda.cuh` (checked at generation time by `emit_ocaml_c.sh`). PTLF16 -> `m`-format packing is 100% pure integer; `double` is used only at the external GGUF/host API boundary (`ptlf-convert` and scalar hyperparameter loading in `src/ptlf_load.cpp`).
+- Formal verification in Rocq: 33 modules, zero `Admitted` lemmas in [docs/ptlf-spec/](docs/ptlf-spec/), including proved x86 AMX/VNNI ISA kernels ([ptlf_isa_amx.v](docs/ptlf-spec/ptlf_isa_amx.v)), ARMv8.6-A `i8mm`/`dotprod` NEON kernels ([ptlf_isa_neon_adv.v](docs/ptlf-spec/ptlf_isa_neon_adv.v)), and formal Radix KV -> Laurel/AltUp equivalence + AltUp session checkpoint specs ([ptlf_radix_kv_altup.v](docs/ptlf-spec/ptlf_radix_kv_altup.v)).
+- CPU kernels: load-time pre-packed AMX-INT8 panels (`16x16` single-config `tdpbusd` + ZMM epilogue across `gemm_op`, fused Gate/Up, and fused QKV), 16-row ZMM `vpdpbusd` GEMV (`ptlf_isa_amx_gemv_16x1`) for zero-unpack `tg`, 512-bit ZMM `b8_dpbusd_pair`, pre-unpacked `m9` (`raw_i16`), zero-unpack Radix KV decode (`qi16` + `isa_wsum_v_i16_mac_b32`), and ARMv8.6-A `smmla`/`sdot` NEON kernels.
 - CUDA kernels ([ggml/src/ptlf/ptlf_cuda.cuh](ggml/src/ptlf/ptlf_cuda.cuh)): signed `__dp4a` GEMV/GEMM, 16x16x32 INT8 Tensor Core WMMA GEMM, warp-parallel RMSNorm/Softmax, tiled online-softmax attention, and GPU `m7` AdamW, selected at runtime with `PTLF_CUDA=1`.
 - RoPE: 32-bit Binary Angular Measurement (BAM) partial RoPE (`NEOX`, `MROPE`, `IMROPE`) with zero float and zero 64-bit arithmetic.
 - Hadamard sign mask `0x87777888U`: 16 set bits, `WH[0] = 0`, spectrum of 16 zeros and 16 coefficients of magnitude 8.
@@ -368,13 +377,14 @@ The Rocq proofs cover integer arithmetic: value ranges, saturation, instruction 
 
 #### Tools
 
-- [ptlf-train](tools/ptlf-train/ptlf-train.cpp) - integer trainer
-- [f16_to_ptlf16.py](scripts/f16_to_ptlf16.py) - `F16` / `BF16` / `F32` GGUF to `PTLF16` GGUF encoder
+- [ptlf-convert](tools/ptlf-convert/ptlf-convert.cpp) - streaming `F32` / `BF16` / `F16` / `Q8_0` / `Q8_1` / `Q8_K` GGUF to `PTLF16` GGUF converter (zero exclusions)
+- [ptlf-train](tools/ptlf-train/ptlf-train.cpp) - integer trainer with `--altup` session checkpoint export
+- [f16_to_ptlf16.py](scripts/f16_to_ptlf16.py) - Python `F16` / `BF16` / `F32` GGUF to `PTLF16` GGUF encoder
 
 #### Development
 
-- [Rocq specification](docs/ptlf-spec/) - 35 modules and `emit_lemmas.sh`
-- [Generated kernels](ggml/src/ptlf/) - `ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_train.h`, `ptlf_cuda.cuh`
+- [Rocq specification](docs/ptlf-spec/) - 33 modules and `emit_ocaml_c.sh`
+- [Generated kernels](ggml/src/ptlf/) - `ptlf_extracted.h`, `ptlf_extracted_simd.h`, `ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_graph.h`, `ptlf_loader.h`, `ptlf_train.h`, `ptlf_cuda.cuh`
 - [Technical paper (PDF)](docs/ptlf-paper/ptlf_arxiv_v2.pdf) - [LaTeX source](docs/ptlf-paper/ptlf_arxiv_v2.tex)
 - [Benchmark logs](docs/ptlf-paper/results/)
 - [Upstream llama.cpp README](https://github.com/ggml-org/llama.cpp)
