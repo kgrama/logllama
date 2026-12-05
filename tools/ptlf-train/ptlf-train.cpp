@@ -83,7 +83,7 @@ static int ptlf_make_model_writable(const ptlf_packed_model_t * pm) {
 }
 
 static void print_usage(const char * prog) {
-    fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--mllog] [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
+    fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--save-out <out.gguf>] [--altup] [--altup-out <altup.gguf>] [--altup-streams N] [--mllog] [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
 }
 
 static int ptlf_write_param_to_gguf(FILE * fp, struct gguf_context * gctx, size_t data_off, const char * name, const ptlf_train_param_t * p, std::vector<uint16_t> & row_buf) {
@@ -182,11 +182,227 @@ static int ptlf_save_checkpoint_gguf(const char * src_path, const char * dst_pat
     return ok;
 }
 
+static bool ptlf_write_zero_pad(FILE * fp, size_t nbytes) {
+    static const uint8_t zeros[4096] = {0};
+    while (nbytes > 0) {
+        const size_t chunk = nbytes < sizeof(zeros) ? nbytes : sizeof(zeros);
+        if (fwrite(zeros, 1, chunk, fp) != chunk) return false;
+        nbytes -= chunk;
+    }
+    return true;
+}
+
+static int ptlf_save_altup_checkpoint_gguf(
+        const char * src_path,
+        const char * dst_path,
+        const ptlf_train_model_t * tm,
+        int n_altup_req,
+        int converged,
+        int steps_done,
+        size_t tokens_done,
+        float target_loss,
+        float final_loss,
+        uint64_t seed) {
+    if (!src_path || !dst_path || !tm) return 0;
+
+    // First stage updated base weights into a temp copy so all trained params are canonical PTLF16.
+    const std::string tmp_base = std::string(dst_path) + ".base.tmp";
+    if (!ptlf_save_checkpoint_gguf(src_path, tmp_base.c_str(), tm)) {
+        remove(tmp_base.c_str());
+        return 0;
+    }
+
+    struct ggml_context * src_mctx = nullptr;
+    struct gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ &src_mctx };
+    struct gguf_context * src_gctx = gguf_init_from_file(tmp_base.c_str(), gp);
+    if (!src_gctx || !src_mctx) {
+        if (src_gctx) gguf_free(src_gctx);
+        if (src_mctx) ggml_free(src_mctx);
+        remove(tmp_base.c_str());
+        return 0;
+    }
+
+    const int32_t n_altup = ptlf_ext_altup_ckpt_clamp_streams((int32_t) n_altup_req);
+    const int32_t i_act   = ptlf_ext_altup_ckpt_active_idx();
+    const int64_t n_embd  = (int64_t) tm->n_embd;
+    const int     n_layer = (int) tm->n_layer;
+    const int64_t n_src_t = gguf_get_n_tensors(src_gctx);
+    const size_t  src_data_off = gguf_get_data_offset(src_gctx);
+
+    struct gguf_context * dst_gctx = gguf_init_empty();
+    gguf_set_kv(dst_gctx, src_gctx);
+
+    std::string arch = "llama";
+    const int64_t arch_kid = gguf_find_key(src_gctx, "general.architecture");
+    if (arch_kid >= 0 && gguf_get_kv_type(src_gctx, arch_kid) == GGUF_TYPE_STRING) {
+        arch = gguf_get_val_str(src_gctx, arch_kid);
+    }
+    gguf_set_val_u32(dst_gctx, (arch + ".altup.num_inputs").c_str(), (uint32_t) n_altup);
+    gguf_set_val_u32(dst_gctx, (arch + ".altup.active_idx").c_str(), (uint32_t) i_act);
+    gguf_set_val_bool(dst_gctx, "ptlf.altup.session_converged", converged != 0);
+    gguf_set_val_u32(dst_gctx, "ptlf.altup.steps_done", (uint32_t) steps_done);
+    gguf_set_val_u64(dst_gctx, "ptlf.altup.tokens_processed", (uint64_t) tokens_done);
+    gguf_set_val_f32(dst_gctx, "ptlf.altup.target_loss", target_loss);
+    gguf_set_val_f32(dst_gctx, "ptlf.altup.final_loss", final_loss);
+    gguf_set_val_u64(dst_gctx, "ptlf.altup.seed", seed);
+
+    struct altup_synth_t {
+        std::string name;
+        int kind; // 0=proj_3d, 1=norm_1d, 2=predict_2d, 3=correct_2d, 4=router_2d
+        int n_dims;
+        int64_t ne[4];
+    };
+    std::vector<altup_synth_t> synth;
+    auto maybe_add = [&](const std::string & name, int kind, int n_dims, int64_t d0, int64_t d1, int64_t d2) {
+        if (gguf_find_tensor(src_gctx, name.c_str()) < 0) {
+            synth.push_back({ name, kind, n_dims, { d0, d1, d2, 1 } });
+        }
+    };
+    maybe_add("altup_proj.weight",        0, 3, n_embd, n_embd, (int64_t)(n_altup - 1));
+    maybe_add("altup_unembd_proj.weight", 0, 3, n_embd, n_embd, (int64_t)(n_altup - 1));
+    char tbuf[128];
+    for (int l = 0; l < n_layer; ++l) {
+        snprintf(tbuf, sizeof(tbuf), "blk.%d.altup_router.weight", l);
+        maybe_add(tbuf, 4, 2, n_embd, (int64_t) n_altup, 1);
+        snprintf(tbuf, sizeof(tbuf), "blk.%d.altup_router_norm.weight", l);
+        maybe_add(tbuf, 1, 1, n_embd, 1, 1);
+        snprintf(tbuf, sizeof(tbuf), "blk.%d.altup_predict_coef.weight", l);
+        maybe_add(tbuf, 2, 2, (int64_t) n_altup, (int64_t)(n_altup * n_altup), 1);
+        snprintf(tbuf, sizeof(tbuf), "blk.%d.altup_correct_coef.weight", l);
+        maybe_add(tbuf, 3, 2, (int64_t) n_altup, (int64_t) n_altup, 1);
+        snprintf(tbuf, sizeof(tbuf), "blk.%d.altup_correct_scale.weight", l);
+        maybe_add(tbuf, 1, 1, n_embd, 1, 1);
+    }
+
+    const size_t meta_mem = ((size_t) n_src_t + synth.size() + 16u) * ggml_tensor_overhead();
+    struct ggml_init_params mp = { meta_mem, nullptr, /*no_alloc=*/ true };
+    struct ggml_context * dst_mctx = ggml_init(mp);
+    if (!dst_mctx) {
+        gguf_free(dst_gctx); gguf_free(src_gctx); ggml_free(src_mctx);
+        remove(tmp_base.c_str());
+        return 0;
+    }
+
+    for (int64_t i = 0; i < n_src_t; ++i) {
+        const char * name = gguf_get_tensor_name(src_gctx, i);
+        struct ggml_tensor * st = ggml_get_tensor(src_mctx, name);
+        struct ggml_tensor * dt = ggml_new_tensor(dst_mctx, st->type, ggml_n_dims(st), st->ne);
+        ggml_set_name(dt, name);
+        gguf_add_tensor(dst_gctx, dt);
+    }
+    for (const auto & s : synth) {
+        struct ggml_tensor * dt = ggml_new_tensor(dst_mctx, GGML_TYPE_PTLF16, s.n_dims, s.ne);
+        ggml_set_name(dt, s.name.c_str());
+        gguf_add_tensor(dst_gctx, dt);
+    }
+
+    FILE * fin = fopen(tmp_base.c_str(), "rb");
+    FILE * fout = fopen(dst_path, "wb");
+    if (!fin || !fout) {
+        if (fin) fclose(fin);
+        if (fout) fclose(fout);
+        ggml_free(dst_mctx); gguf_free(dst_gctx); gguf_free(src_gctx); ggml_free(src_mctx);
+        remove(tmp_base.c_str());
+        return 0;
+    }
+
+    const size_t meta_size = gguf_get_meta_size(dst_gctx);
+    const size_t dst_align = gguf_get_alignment(dst_gctx);
+    std::vector<uint8_t> meta_buf(meta_size);
+    gguf_get_meta_data(dst_gctx, meta_buf.data());
+
+    int ok = (fwrite(meta_buf.data(), 1, meta_size, fout) == meta_size) ? 1 : 0;
+    size_t cur_off = meta_size;
+    std::vector<uint8_t> copy_buf(4u * 1024u * 1024u);
+
+    for (int64_t i = 0; i < n_src_t && ok; ++i) {
+        const size_t target_off = meta_size + gguf_get_tensor_offset(dst_gctx, i);
+        if (target_off > cur_off) {
+            if (!ptlf_write_zero_pad(fout, target_off - cur_off)) { ok = 0; break; }
+            cur_off = target_off;
+        }
+        const char * name = gguf_get_tensor_name(src_gctx, i);
+        struct ggml_tensor * st = ggml_get_tensor(src_mctx, name);
+        const size_t nbytes = ggml_nbytes(st);
+        const size_t src_off = src_data_off + gguf_get_tensor_offset(src_gctx, i);
+        if (fseeko(fin, (off_t) src_off, SEEK_SET) != 0) { ok = 0; break; }
+        size_t rem = nbytes;
+        while (rem > 0) {
+            const size_t chunk = rem < copy_buf.size() ? rem : copy_buf.size();
+            if (fread(copy_buf.data(), 1, chunk, fin) != chunk ||
+                fwrite(copy_buf.data(), 1, chunk, fout) != chunk) {
+                ok = 0;
+                break;
+            }
+            rem -= chunk;
+        }
+        cur_off += nbytes;
+    }
+
+    std::vector<uint16_t> synth_buf;
+    for (size_t si = 0; si < synth.size() && ok; ++si) {
+        const auto & s = synth[si];
+        const int64_t tid = n_src_t + (int64_t) si;
+        const size_t target_off = meta_size + gguf_get_tensor_offset(dst_gctx, tid);
+        if (target_off > cur_off) {
+            if (!ptlf_write_zero_pad(fout, target_off - cur_off)) { ok = 0; break; }
+            cur_off = target_off;
+        }
+        const size_t nelem = (size_t) (s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3]);
+        synth_buf.resize(nelem);
+        if (s.kind == 0) {
+            const int64_t d = s.ne[0];
+            const int64_t ns = s.ne[2];
+            for (int64_t st_i = 0; st_i < ns; ++st_i) {
+                for (int64_t r = 0; r < d; ++r) {
+                    for (int64_t c = 0; c < d; ++c) {
+                        synth_buf[(size_t)((st_i * d + r) * d + c)] = (uint16_t) ptlf_ext_altup_ckpt_proj_elem((int32_t) r, (int32_t) c);
+                    }
+                }
+            }
+        } else if (s.kind == 1) {
+            const uint16_t v = (uint16_t) ptlf_ext_altup_ckpt_norm_val();
+            std::fill(synth_buf.begin(), synth_buf.end(), v);
+        } else if (s.kind == 2) {
+            const uint16_t v = (uint16_t) ptlf_ext_altup_ckpt_predict_coef_val();
+            std::fill(synth_buf.begin(), synth_buf.end(), v);
+        } else if (s.kind == 3) {
+            const uint16_t v = (uint16_t) ptlf_ext_altup_ckpt_correct_coef_val();
+            std::fill(synth_buf.begin(), synth_buf.end(), v);
+        } else {
+            const uint16_t v = (uint16_t) ptlf_ext_altup_ckpt_router_val();
+            std::fill(synth_buf.begin(), synth_buf.end(), v);
+        }
+        if (fwrite(synth_buf.data(), sizeof(uint16_t), nelem, fout) != nelem) {
+            ok = 0;
+            break;
+        }
+        cur_off += nelem * sizeof(uint16_t);
+    }
+
+    if (ok) {
+        const size_t final_pad = GGML_PAD(cur_off, dst_align) - cur_off;
+        if (final_pad > 0 && !ptlf_write_zero_pad(fout, final_pad)) ok = 0;
+    }
+
+    fclose(fout);
+    fclose(fin);
+    ggml_free(dst_mctx);
+    gguf_free(dst_gctx);
+    gguf_free(src_gctx);
+    ggml_free(src_mctx);
+    remove(tmp_base.c_str());
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string data_path;
     std::string eval_path;
     std::string save_out_path;
+    std::string altup_out_path;
+    int enable_altup = 0;
+    int altup_streams = 4;
     int steps = 10;
     int seq_len = 8;
     float lr = 1e-4f;
@@ -207,6 +423,9 @@ int main(int argc, char ** argv) {
         else if (arg == "-f" && i + 1 < argc) data_path = argv[++i];
         else if (arg == "--eval-file" && i + 1 < argc) eval_path = argv[++i];
         else if (arg == "--save-out" && i + 1 < argc) save_out_path = argv[++i];
+        else if (arg == "--altup" || arg == "altup") enable_altup = 1;
+        else if (arg == "--altup-out" && i + 1 < argc) { altup_out_path = argv[++i]; enable_altup = 1; }
+        else if (arg == "--altup-streams" && i + 1 < argc) { altup_streams = std::atoi(argv[++i]); enable_altup = 1; }
         else if (arg == "--seed" && i + 1 < argc) { seed = (uint64_t) std::strtoull(argv[++i], nullptr, 10); has_seed = 1; }
         else if (arg == "--eval-every" && i + 1 < argc) eval_every = std::atoi(argv[++i]);
         else if (arg == "--eval-batches" && i + 1 < argc) eval_batches = std::atoi(argv[++i]);
@@ -347,6 +566,7 @@ int main(int argc, char ** argv) {
     }
 
     int converged = 0;
+    float last_loss = 0.0f;
     size_t tokens_processed = 0;
     for (int s = 0; s < steps; ++s) {
         size_t off = repeat_seq ? 0 : batch_offs[(size_t) s % batch_offs.size()];
@@ -355,11 +575,13 @@ int main(int argc, char ** argv) {
         uint16_t loss_p16 = ptlf_train_step(tm, x_toks, y_toks, (size_t) seq_len, lr_p16, wd_p16);
         tokens_processed += (size_t) seq_len;
         float loss_f32 = ptlf16_decode_f32_once(loss_p16);
+        last_loss = loss_f32;
         printf("step %d/%d | tokens = %zu | elapsed_s = %.2f | loss = %.4f | ppl = %.4f (ptlf16=%u)\n",
                s + 1, steps, tokens_processed, elapsed_sec(), loss_f32, std::exp(loss_f32), (unsigned) loss_p16);
         fflush(stdout);
         if (!eval_toks.empty() && eval_every > 0 && ((s + 1) % eval_every == 0 || s + 1 == steps)) {
             float ev = run_eval(s + 1, tokens_processed);
+            last_loss = ev;
             if (target_loss > 0.0f && ev <= target_loss) {
                 converged = 1;
                 printf("TARGET_REACHED | seed=%llu | step=%d | tokens=%zu | elapsed_s=%.2f | eval_loss=%.4f | eval_ppl=%.4f\n",
@@ -367,10 +589,17 @@ int main(int argc, char ** argv) {
                 fflush(stdout);
                 break;
             }
+        } else if (eval_toks.empty() && target_loss > 0.0f && loss_f32 <= target_loss) {
+            converged = 1;
+            printf("TARGET_REACHED | seed=%llu | step=%d | tokens=%zu | elapsed_s=%.2f | train_loss=%.4f | train_ppl=%.4f\n",
+                   (unsigned long long) seed, s + 1, tokens_processed, elapsed_sec(), loss_f32, std::exp(loss_f32));
+            fflush(stdout);
+            break;
         }
     }
+    const int steps_done = (int) (tokens_processed / (size_t) seq_len);
     printf("TRAIN_SUMMARY | seed=%llu | steps_done=%d | tokens=%zu | elapsed_s=%.2f | converged=%d\n",
-           (unsigned long long) seed, (int) (tokens_processed / (size_t) seq_len), tokens_processed, elapsed_sec(), converged);
+           (unsigned long long) seed, steps_done, tokens_processed, elapsed_sec(), converged);
     fflush(stdout);
     mllog_event(use_mllog, "run_stop", "null", converged ? "{\"status\": \"success\"}" : "{\"status\": \"aborted\"}");
 
@@ -382,6 +611,32 @@ int main(int argc, char ** argv) {
         } else {
             fprintf(stderr, "error: failed to save PTLF16 checkpoint to %s\n", save_out_path.c_str());
         }
+        fflush(stdout);
+    }
+
+    if (ptlf_ext_altup_ckpt_should_emit(enable_altup, converged, target_loss > 0.0f ? 1 : 0)) {
+        if (altup_out_path.empty()) {
+            const std::string base = !save_out_path.empty() ? save_out_path : model_path;
+            const size_t dot = base.rfind(".gguf");
+            altup_out_path = (dot != std::string::npos)
+                ? (base.substr(0, dot) + ".altup.gguf")
+                : (base + ".altup.gguf");
+        }
+        const int32_t clamped_streams = ptlf_ext_altup_ckpt_clamp_streams((int32_t) altup_streams);
+        printf("ptlf-train: saving AltUp session checkpoint (streams=%d) to %s ...\n",
+               (int) clamped_streams, altup_out_path.c_str());
+        fflush(stdout);
+        if (ptlf_save_altup_checkpoint_gguf(model_path.c_str(), altup_out_path.c_str(), tm,
+                                            (int) clamped_streams, converged, steps_done,
+                                            tokens_processed, target_loss, last_loss, seed)) {
+            printf("ALTUP_CHECKPOINT_SAVED | path=%s | streams=%d | steps=%d | tokens=%zu | loss=%.4f\n",
+                   altup_out_path.c_str(), (int) clamped_streams, steps_done, tokens_processed, last_loss);
+        } else {
+            fprintf(stderr, "error: failed to save AltUp session checkpoint to %s\n", altup_out_path.c_str());
+        }
+        fflush(stdout);
+    } else if (enable_altup && target_loss > 0.0f && !converged) {
+        printf("ptlf-train: --altup skipped (target_loss=%.4f not reached)\n", target_loss);
         fflush(stdout);
     }
 

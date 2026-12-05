@@ -1932,4 +1932,72 @@ PTLF_FINLINE int32_t ptlf_ext_m7_opt_dequant_signed(int32_t s_B, int32_t d) {
   }
 }
 
+PTLF_FINLINE int32_t ptlf_ext_aLTUP_CKPT_ONE16(void) {
+  return INT32_C(16384);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_aLTUP_CKPT_MIN_STREAMS(void) {
+  return INT32_C(2);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_aLTUP_CKPT_MAX_STREAMS(void) {
+  return INT32_C(8);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_clamp_streams(int32_t n0) {
+  if (n0 < ptlf_ext_aLTUP_CKPT_MIN_STREAMS()) {
+    return ptlf_ext_aLTUP_CKPT_MIN_STREAMS();
+  } else {
+    if (ptlf_ext_aLTUP_CKPT_MAX_STREAMS() < n0) {
+      return ptlf_ext_aLTUP_CKPT_MAX_STREAMS();
+    } else {
+      return n0;
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_should_emit(int32_t enable_altup, int32_t converged, int32_t has_target) {
+  if (enable_altup == INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    if (has_target == INT32_C(0)) {
+      return INT32_C(1);
+    } else {
+      if (converged == INT32_C(0)) {
+        return INT32_C(0);
+      } else {
+        return INT32_C(1);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_proj_elem(int32_t r, int32_t c) {
+  if (r == c) {
+    return ptlf_ext_aLTUP_CKPT_ONE16();
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_norm_val(void) {
+  return ptlf_ext_aLTUP_CKPT_ONE16();
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_predict_coef_val(void) {
+  return INT32_C(0);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_correct_coef_val(void) {
+  return INT32_C(0);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_router_val(void) {
+  return INT32_C(0);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_active_idx(void) {
+  return INT32_C(0);
+}
+
 #endif /* PTLF_EXTRACTED_H */

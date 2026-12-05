@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup.
 
 Extraction Language OCaml.
 
@@ -306,4 +306,13 @@ Extraction "ptlf_extracted.ml"
   isa_vnni_dot_i16_b8
   isa_neon_i8mm_mac4x2_b8
   isa_neon_sdot_mac_i8_b8
-  isa_neon_sdot_mac2x2_i8_b8.
+  isa_neon_sdot_mac2x2_i8_b8
+  (* Proved AltUp session checkpoint specification *)
+  altup_ckpt_clamp_streams
+  altup_ckpt_should_emit
+  altup_ckpt_proj_elem
+  altup_ckpt_norm_val
+  altup_ckpt_predict_coef_val
+  altup_ckpt_correct_coef_val
+  altup_ckpt_router_val
+  altup_ckpt_active_idx.
