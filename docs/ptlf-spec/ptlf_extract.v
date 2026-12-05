@@ -29,7 +29,7 @@ Extraction NoInline
   b16_pack_s32 b8_lo_s16 b8_hi_s16 b16_m9_to_i8
   b32_pack_s16 b32_pack2_m3
   b8_mac_i8 b8_mac2x2_i8 b8_mac4x2_dot32 b8_mac_m9 b8_dot_i16_i8 b8_dot_i16
-  b32_u8_bias128 b32_sad_u8 b8_dpbusd b8_dpwssd b32_set1_i8
+  b32_u8_bias128 b32_sad_u8 b8_dpbusd b8_dpbusd_pair b8_dpwssd b32_set1_i8
   b32_zip_lo_i8 b32_zip_hi_i8 b8_smmla2 b8_zip64_2x2 b8_combine_lo4 b8_sdot_i8.
 
 Extract Inlined Constant Z.shiftr => "(asr)".
@@ -283,6 +283,7 @@ Extraction "ptlf_extracted.ml"
   isa_sub_i32_b32
   isa_max_abs_b32
   isa_wsum_v_m9_mac_b32
+  isa_wsum_v_i16_mac_b32
   isa_sra_add_b32
   isa_mac_i8_b8
   isa_mac_m9_b8
@@ -299,6 +300,7 @@ Extraction "ptlf_extracted.ml"
   isa_amx_u8_bias_b32
   isa_amx_wsum128_b32
   isa_amx_epilogue_b8
+  isa_amx_epilogue_v32
   isa_vnni_mac_i8_b8
   isa_vnni_mac2x2_i8_b8
   isa_vnni_dot_i16_b8

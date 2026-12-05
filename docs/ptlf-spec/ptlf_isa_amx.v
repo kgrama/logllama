@@ -19,6 +19,9 @@ Definition b32_sad_u8 (u : b32_t) : Z :=
 Definition b8_dpbusd (acc : b8_t) (u w : b32_t) : b8_t :=
   b8_add acc (b8_dot_i8_quads u w).
 
+Definition b8_dpbusd_pair (acc0 acc1 : b8_t) (u wa wb : b32_t) : b8_t * b8_t :=
+  (b8_dpbusd acc0 u wa, b8_dpbusd acc1 u wb).
+
 Definition b8_dpwssd (acc : b8_t) (x w : b16_t) : b8_t :=
   let xl := b16_lo x in
   let xh := b16_hi x in
@@ -47,6 +50,9 @@ Definition isa_amx_wsum128_b32 (w : b32_t) : Z :=
 Definition isa_amx_epilogue_b8 (acc dot_u8 wsum128 sc : b8_t) : b8_t :=
   b8_add acc (b8_srai (b8_mullo (b8_sub dot_u8 wsum128) sc) 3).
 
+Definition isa_amx_epilogue_v32 (acc dot_u8 wsum128 sc : Z) : Z :=
+  v32_add acc (v32_srai (v32_mullo (v32_sub dot_u8 wsum128) sc) 3).
+
 Definition isa_vnni_mac_i8_b8 (acc : b8_t) (vx w : b32_t) (sc : Z) : b8_t :=
   let v128 := b32_set1_i8 128 in
   let nw := b8_sub (b8_set1 0) (b8_dpbusd (b8_set1 0) v128 w) in
@@ -57,13 +63,16 @@ Definition isa_vnni_mac2x2_i8_b8 (acc : b32_i32_t) (vx0 vx1 wa wb : b32_t) (sc0a
   let v128 := b32_set1_i8 128 in
   let u0 := b32_u8_bias128 vx0 in
   let u1 := b32_u8_bias128 vx1 in
-  let nwa := b8_sub (b8_set1 0) (b8_dpbusd (b8_set1 0) v128 wa) in
-  let nwb := b8_sub (b8_set1 0) (b8_dpbusd (b8_set1 0) v128 wb) in
+  let '(swa, swb) := b8_dpbusd_pair (b8_set1 0) (b8_set1 0) v128 wa wb in
+  let nwa := b8_sub (b8_set1 0) swa in
+  let nwb := b8_sub (b8_set1 0) swb in
+  let '(d0a, d0b) := b8_dpbusd_pair nwa nwb u0 wa wb in
+  let '(d1a, d1b) := b8_dpbusd_pair nwa nwb u1 wa wb in
   mk_b32_i32
-    (b8_add (b32_i32_0 acc) (b8_mullo (b8_dpbusd nwa u0 wa) (b8_set1 sc0a)))
-    (b8_add (b32_i32_1 acc) (b8_mullo (b8_dpbusd nwb u0 wb) (b8_set1 sc0b)))
-    (b8_add (b32_i32_2 acc) (b8_mullo (b8_dpbusd nwa u1 wa) (b8_set1 sc1a)))
-    (b8_add (b32_i32_3 acc) (b8_mullo (b8_dpbusd nwb u1 wb) (b8_set1 sc1b))).
+    (b8_add (b32_i32_0 acc) (b8_mullo d0a (b8_set1 sc0a)))
+    (b8_add (b32_i32_1 acc) (b8_mullo d0b (b8_set1 sc0b)))
+    (b8_add (b32_i32_2 acc) (b8_mullo d1a (b8_set1 sc1a)))
+    (b8_add (b32_i32_3 acc) (b8_mullo d1b (b8_set1 sc1b))).
 
 Definition isa_vnni_dot_i16_b8 (x w : b32_i16_t) : b8_t :=
   b8_dpwssd (b8_dpwssd (b8_set1 0) (b32_i16_lo x) (b32_i16_lo w)) (b32_i16_hi x) (b32_i16_hi w).
@@ -127,9 +136,9 @@ Theorem isa_vnni_mac2x2_i8_equiv : forall acc vx0 vx1 wa wb sc0a sc0b sc1a sc1b,
   isa_vnni_mac2x2_i8_b8 acc vx0 vx1 wa wb sc0a sc0b sc1a sc1b = isa_mac2x2_i8_b8 acc vx0 vx1 wa wb sc0a sc0b sc1a sc1b.
 Proof.
   intros acc vx0 vx1 wa wb sc0a sc0b sc1a sc1b.
-  unfold isa_vnni_mac2x2_i8_b8, isa_mac2x2_i8_b8, b8_mac2x2_i8, b8_mac_i8.
-  rewrite !b8_dpbusd_signed_eq.
-  reflexivity.
+  unfold isa_vnni_mac2x2_i8_b8, isa_mac2x2_i8_b8, b8_mac2x2_i8, b8_mac_i8, b8_dpbusd_pair.
+  cbv zeta.
+  rewrite !b8_dpbusd_signed_eq; reflexivity.
 Qed.
 
 Theorem isa_vnni_dot_i16_equiv : forall x w, isa_vnni_dot_i16_b8 x w = b8_dot_i16 x w.
@@ -189,4 +198,14 @@ Proof.
   rewrite b8_0_set1, amx_dot_u8_sub_wsum128.
   reflexivity.
   Transparent b8_set1 b8_map1 b8_map2.
+Qed.
+
+Theorem isa_amx_epilogue_v32_equiv : forall acc vx w sc,
+  isa_amx_epilogue_v32 acc (b8_hsum (b8_dot_i8_quads (b32_u8_bias128 vx) w)) (isa_amx_wsum128_b32 w) sc =
+  acc + dot32_q8_term vx w sc.
+Proof.
+  intros acc vx w sc.
+  unfold isa_amx_epilogue_v32, dot32_q8_term, v32_add, v32_srai, v32_mullo, v32_sub.
+  rewrite amx_dot_u8_sub_wsum128.
+  reflexivity.
 Qed.

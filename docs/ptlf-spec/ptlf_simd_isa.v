@@ -1405,6 +1405,13 @@ Definition isa_wsum_v_m9_mac_b32 (acc : b32_i32_t) (u07 u_tail : b8_t) (pr : Z) 
      b32_i32_2 := b8_add (b32_i32_2 acc) (b8_mullo (b32_i32_2 v) vpr);
      b32_i32_3 := b8_add (b32_i32_3 acc) (b8_mullo (b32_i32_3 v) vpr) |}.
 
+Definition isa_wsum_v_i16_mac_b32 (acc : b32_i32_t) (v : b32_i16_t) (pr : Z) : b32_i32_t :=
+  let vpr := b8_set1 pr in
+  {| b32_i32_0 := b8_add (b32_i32_0 acc) (b8_mullo (b8_lo_s16 (b32_i16_lo v)) vpr);
+     b32_i32_1 := b8_add (b32_i32_1 acc) (b8_mullo (b8_hi_s16 (b32_i16_lo v)) vpr);
+     b32_i32_2 := b8_add (b32_i32_2 acc) (b8_mullo (b8_lo_s16 (b32_i16_hi v)) vpr);
+     b32_i32_3 := b8_add (b32_i32_3 acc) (b8_mullo (b8_hi_s16 (b32_i16_hi v)) vpr) |}.
+
 Definition isa_sra_add_b32 (tot acc : b32_i32_t) (sh : Z) : b32_i32_t :=
   {| b32_i32_0 := b8_add (b32_i32_0 tot) (b8_sra_var (b32_i32_0 acc) sh);
      b32_i32_1 := b8_add (b32_i32_1 tot) (b8_sra_var (b32_i32_1 acc) sh);

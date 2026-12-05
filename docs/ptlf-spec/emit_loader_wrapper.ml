@@ -225,6 +225,61 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
 #ifdef _OPENMP
     }
 #endif
+
+    if ((ptlf_isa_amx_available() || ptlf_isa_has_vnni()) && B <= 7 && n_rows >= 16 && nb > 0) {
+        const size_t n_panels16 = n_rows / 16;
+        out->n_rows16    = n_panels16 * 16;
+        out->amx_b       = (int8_t  *) malloc(n_panels16 * nb * 512u);
+        out->amx_wsum128 = (int32_t *) malloc(n_panels16 * nb * 16u * sizeof(int32_t));
+        out->amx_wrel    = (int16_t *) malloc(n_panels16 * nb * 16u * sizeof(int16_t));
+        if (out->amx_b && out->amx_wsum128 && out->amx_wrel) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_panels16 >= 4)
+#endif
+            for (size_t p = 0; p < n_panels16; ++p) {
+                const size_t r = p * 16u;
+                int8_t * w_tiles = (int8_t *) malloc(4u * nb * 128u);
+                if (!w_tiles) continue;
+                for (size_t tg = 0; tg < 4u; ++tg) {
+                    ptlf_unpack_tile4_poly_i8(w_tiles + tg * nb * 128u, out->q_u32 + ((r + tg * 4u) * nb) * wpb, nb, B);
+                }
+                int8_t  * b_dst  = out->amx_b       + p * nb * 512u;
+                int32_t * ws_dst = out->amx_wsum128 + p * nb * 16u;
+                int16_t * wr_dst = out->amx_wrel    + p * nb * 16u;
+                for (size_t b = 0; b < nb; ++b) {
+                    ptlf_isa_amx_pack_b16_k32(
+                        b_dst + b * 512u, ws_dst + b * 16u,
+                        w_tiles + 0u * nb * 128u + b * 128u,
+                        w_tiles + 1u * nb * 128u + b * 128u,
+                        w_tiles + 2u * nb * 128u + b * 128u,
+                        w_tiles + 3u * nb * 128u + b * 128u);
+                    for (size_t tg = 0; tg < 4u; ++tg) {
+                        memcpy(wr_dst + b * 16u + tg * 4u, out->w_rel + (r + tg * 4u) * nb + b * 4u, 4u * sizeof(int16_t));
+                    }
+                }
+                free(w_tiles);
+            }
+        } else {
+            free(out->amx_b); out->amx_b = NULL;
+            free(out->amx_wsum128); out->amx_wsum128 = NULL;
+            free(out->amx_wrel); out->amx_wrel = NULL;
+            out->n_rows16 = 0;
+        }
+    }
+
+    if (B >= 9 && n_rows4 > 0 && nb > 0) {
+        const size_t n_tiles4 = n_rows4 / 4;
+        out->raw_i16 = (int16_t *) malloc(n_tiles4 * nb * 128u * sizeof(int16_t));
+        if (out->raw_i16) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
+#endif
+            for (size_t tg = 0; tg < n_tiles4; ++tg) {
+                const size_t r = tg * 4u;
+                ptlf_unpack_tile4_poly_m9_i16(out->raw_i16 + tg * nb * 128u, out->q_u32 + (r * nb) * wpb, nb);
+            }
+        }
+    }
 }
 
 static inline void ptlf_pack_tensor_from_ptlf16_gamma(

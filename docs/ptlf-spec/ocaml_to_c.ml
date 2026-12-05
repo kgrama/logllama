@@ -1464,6 +1464,17 @@ ptlf_isa_b8_t ptlf_isa_b8_dpwssd_avx512_hw(ptlf_isa_b8_t acc, ptlf_isa_b16_t x, 
 static __attribute__((unused, target(\"avx2,avxvnni\")))
 ptlf_isa_b8_t ptlf_isa_b8_dpwssd_avx_hw(ptlf_isa_b8_t acc, ptlf_isa_b16_t x, ptlf_isa_b16_t w) { return _mm256_dpwssd_avx_epi32(acc, x, w); }
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__))
+static __attribute__((unused, target(\"avx512f,avx512bw,avx512vl,avx512vnni\")))
+ptlf_isa_b8_pair_t ptlf_isa_b8_dpbusd_pair_avx512_hw(ptlf_isa_b8_t acc0, ptlf_isa_b8_t acc1, ptlf_isa_b32_t u, ptlf_isa_b32_t wa, ptlf_isa_b32_t wb) {
+  __m512i a512 = _mm512_inserti64x4(_mm512_castsi256_si512(acc0), acc1, 1);
+  __m512i w512 = _mm512_inserti64x4(_mm512_castsi256_si512(wa), wb, 1);
+  __m512i u512 = _mm512_broadcast_i64x4(u);
+  __m512i r512 = _mm512_dpbusd_epi32(a512, u512, w512);
+  ptlf_isa_b8_pair_t r = { _mm512_castsi512_si256(r512), _mm512_extracti64x4_epi64(r512, 1) };
+  return r;
+}
+#endif
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpbusd(ptlf_isa_b8_t acc, ptlf_isa_b32_t u, ptlf_isa_b32_t w) {
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
   return _mm256_dpbusd_epi32(acc, u, w);
@@ -1480,6 +1491,23 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpbusd(ptlf_isa_b8_t acc, ptlf_isa_b32_t 
   __m256i dlo = _mm256_madd_epi16(_mm256_maddubs_epi16(ulo, w), _mm256_set1_epi16(1));
   __m256i dhi = _mm256_madd_epi16(_mm256_maddubs_epi16(uhi, w), _mm256_set1_epi16(128));
   return _mm256_add_epi32(acc, _mm256_add_epi32(dlo, dhi));
+#endif
+}
+PTLF_FINLINE ptlf_isa_b8_pair_t ptlf_isa_b8_dpbusd_pair(ptlf_isa_b8_t acc0, ptlf_isa_b8_t acc1, ptlf_isa_b32_t u, ptlf_isa_b32_t wa, ptlf_isa_b32_t wb) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+  __m512i a512 = _mm512_inserti64x4(_mm512_castsi256_si512(acc0), acc1, 1);
+  __m512i w512 = _mm512_inserti64x4(_mm512_castsi256_si512(wa), wb, 1);
+  __m512i u512 = _mm512_broadcast_i64x4(u);
+  __m512i r512 = _mm512_dpbusd_epi32(a512, u512, w512);
+  ptlf_isa_b8_pair_t r = { _mm512_castsi512_si256(r512), _mm512_extracti64x4_epi64(r512, 1) };
+  return r;
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (ptlf_isa_x86_caps() & 2) return ptlf_isa_b8_dpbusd_pair_avx512_hw(acc0, acc1, u, wa, wb);
+  ptlf_isa_b8_pair_t r = { ptlf_isa_b8_dpbusd(acc0, u, wa), ptlf_isa_b8_dpbusd(acc1, u, wb) };
+  return r;
+#else
+  ptlf_isa_b8_pair_t r = { ptlf_isa_b8_dpbusd(acc0, u, wa), ptlf_isa_b8_dpbusd(acc1, u, wb) };
+  return r;
 #endif
 }
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpwssd(ptlf_isa_b8_t acc, ptlf_isa_b16_t x, ptlf_isa_b16_t w) {
@@ -1866,6 +1894,10 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpbusd(ptlf_isa_b8_t acc, ptlf_isa_b32_t 
   return r;
 #endif
 }
+PTLF_FINLINE ptlf_isa_b8_pair_t ptlf_isa_b8_dpbusd_pair(ptlf_isa_b8_t acc0, ptlf_isa_b8_t acc1, ptlf_isa_b32_t u, ptlf_isa_b32_t wa, ptlf_isa_b32_t wb) {
+  ptlf_isa_b8_pair_t r = { ptlf_isa_b8_dpbusd(acc0, u, wa), ptlf_isa_b8_dpbusd(acc1, u, wb) };
+  return r;
+}
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpwssd(ptlf_isa_b8_t acc, ptlf_isa_b16_t x, ptlf_isa_b16_t w) {
   int32x4_t p0 = vmull_s16(vget_low_s16(x.lo),  vget_low_s16(w.lo));
   int32x4_t p1 = vmull_s16(vget_high_s16(x.lo), vget_high_s16(w.lo));
@@ -2173,6 +2205,10 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpbusd(ptlf_isa_b8_t acc, ptlf_isa_b32_t 
   }
   return acc;
 }
+PTLF_FINLINE ptlf_isa_b8_pair_t ptlf_isa_b8_dpbusd_pair(ptlf_isa_b8_t acc0, ptlf_isa_b8_t acc1, ptlf_isa_b32_t u, ptlf_isa_b32_t wa, ptlf_isa_b32_t wb) {
+  ptlf_isa_b8_pair_t r = { ptlf_isa_b8_dpbusd(acc0, u, wa), ptlf_isa_b8_dpbusd(acc1, u, wb) };
+  return r;
+}
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpwssd(ptlf_isa_b8_t acc, ptlf_isa_b16_t x, ptlf_isa_b16_t w) {
   for (int k = 0; k < 8; ++k) {
     acc.v[k] += (int32_t)x.v[2*k+0]*w.v[2*k+0] + (int32_t)x.v[2*k+1]*w.v[2*k+1];
@@ -2248,8 +2284,12 @@ typedef struct {
   uint8_t  rows[16];
 } ptlf_amx_tilecfg_t;
 
-static __attribute__((unused, target(\"amx-tile,amx-int8\")))
-void ptlf_isa_amx_tdpbusd_chunk_hw(int32_t dot_tiles[][16][16], const uint8_t * a_u8, const int8_t * b_amx, size_t cnt) {
+static __attribute__((unused, target(\"amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx512vnni\")))
+void ptlf_isa_amx_gemm_16x16_hw(
+    int32_t out_hsum[16][16],
+    const uint8_t * a_u8_panel, const int16_t * a_rel_panel,
+    const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+    size_t nb, int sh_chunk) {
   __attribute__((aligned(64))) ptlf_amx_tilecfg_t cfg;
   ptlf_isa_memset(&cfg, 0, sizeof(cfg));
   cfg.palette_id = 1;
@@ -2257,24 +2297,111 @@ void ptlf_isa_amx_tdpbusd_chunk_hw(int32_t dot_tiles[][16][16], const uint8_t * 
   cfg.rows[4] = 16; cfg.colsb[4] = 32;
   cfg.rows[6] = 8;  cfg.colsb[6] = 64;
   _tile_loadconfig(&cfg);
-  for (size_t k = 0; k < cnt; ++k) {
-    _tile_zero(0);
-    _tile_loadd(4, a_u8  + k * 512, 32);
-    _tile_loadd(6, b_amx + k * 512, 64);
-    _tile_dpbusd(0, 4, 6);
-    _tile_stored(0, dot_tiles[k], 64);
+  __m512i tot[16];
+  for (int m = 0; m < 16; ++m) tot[m] = _mm512_setzero_si512();
+  const __m128i vsh = _mm_cvtsi32_si128(sh_chunk <= 0 ? 0 : (sh_chunk >= 31 ? 31 : sh_chunk));
+  for (size_t b0 = 0; b0 < nb; b0 += 16) {
+    const size_t bend = (b0 + 16 < nb) ? (b0 + 16) : nb;
+    __m512i c[16];
+    for (int m = 0; m < 16; ++m) c[m] = _mm512_setzero_si512();
+    for (size_t b = b0; b < bend; ++b) {
+      __attribute__((aligned(64))) int32_t dot_tile[16][16];
+      _tile_zero(0);
+      _tile_loadd(4, a_u8_panel  + b * 512, 32);
+      _tile_loadd(6, b_amx_panel + b * 512, 64);
+      _tile_dpbusd(0, 4, 6);
+      _tile_stored(0, dot_tile, 64);
+      const __m512i vwsum = _mm512_loadu_si512((const void *)(b_wsum128_panel + b * 16));
+      const __m256i vwrel = _mm256_loadu_si256((const __m256i *)(b_rel_panel + b * 16));
+      const int16_t * arel = a_rel_panel + b * 16;
+      for (int m = 0; m < 16; ++m) {
+        const __m512i vdot = _mm512_load_si512((const void *)dot_tile[m]);
+        const __m512i vsc  = _mm512_cvtepi16_epi32(_mm256_mulhrs_epi16(vwrel, _mm256_set1_epi16(arel[m])));
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        c[m] = ptlf_ext_isa_amx_epilogue_v32(c[m], vdot, vwsum, vsc);
+#else
+        c[m] = _mm512_add_epi32(c[m], _mm512_srai_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(vdot, vwsum), vsc), 3));
+#endif
+      }
+    }
+    for (int m = 0; m < 16; ++m) tot[m] = _mm512_add_epi32(tot[m], _mm512_sra_epi32(c[m], vsh));
   }
   _tile_release();
+  for (int m = 0; m < 16; ++m) _mm512_storeu_si512((void *)out_hsum[m], tot[m]);
 }
 #endif
 
-PTLF_FINLINE void ptlf_isa_amx_tdpbusd_chunk(int32_t dot_tiles[][16][16], const uint8_t * a_u8, const int8_t * b_amx, size_t cnt) {
+PTLF_FINLINE int ptlf_isa_amx_gemm_16x16_fast(
+    int32_t out_hsum[16][16],
+    const uint8_t * a_u8_panel, const int16_t * a_rel_panel,
+    const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+    size_t nb, int sh_chunk) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   if (ptlf_isa_amx_available()) {
-    ptlf_isa_amx_tdpbusd_chunk_hw(dot_tiles, a_u8, b_amx, cnt);
-    return;
+    ptlf_isa_amx_gemm_16x16_hw(out_hsum, a_u8_panel, a_rel_panel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk);
+    return 1;
   }
 #endif
+  ((void)out_hsum); ((void)a_u8_panel); ((void)a_rel_panel);
+  ((void)b_amx_panel); ((void)b_wsum128_panel); ((void)b_rel_panel);
+  ((void)nb); ((void)sh_chunk);
+  return 0;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static __attribute__((unused, target(\"avx512f,avx512bw,avx512vl,avx512vnni\")))
+void ptlf_isa_amx_gemv_16x1_hw(
+    int32_t out_hsum[16],
+    const uint8_t * a_u8, const int16_t * a_rel,
+    const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+    size_t nb, int sh_chunk) {
+  __m512i tot = _mm512_setzero_si512();
+  const __m128i vsh = _mm_cvtsi32_si128(sh_chunk <= 0 ? 0 : (sh_chunk >= 31 ? 31 : sh_chunk));
+  for (size_t b0 = 0; b0 < nb; b0 += 16) {
+    const size_t bend = (b0 + 16 < nb) ? (b0 + 16) : nb;
+    __m512i c = _mm512_setzero_si512();
+    for (size_t b = b0; b < bend; ++b) {
+      const uint8_t * ablk = a_u8 + b * 32;
+      const int8_t  * bblk = b_amx_panel + b * 512;
+      __m512i vdot = _mm512_setzero_si512();
+      for (int kd = 0; kd < 8; ++kd) {
+        int32_t a4;
+        ptlf_isa_memcpy(&a4, ablk + kd * 4, 4);
+        vdot = _mm512_dpbusd_epi32(vdot, _mm512_set1_epi32(a4), _mm512_loadu_si512((const void *)(bblk + kd * 64)));
+      }
+      const __m512i vwsum = _mm512_loadu_si512((const void *)(b_wsum128_panel + b * 16));
+      const __m256i vwrel = _mm256_loadu_si256((const __m256i *)(b_rel_panel + b * 16));
+      const __m512i vsc   = _mm512_cvtepi16_epi32(_mm256_mulhrs_epi16(vwrel, _mm256_set1_epi16(a_rel[b])));
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+      c = ptlf_ext_isa_amx_epilogue_v32(c, vdot, vwsum, vsc);
+#else
+      c = _mm512_add_epi32(c, _mm512_srai_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(vdot, vwsum), vsc), 3));
+#endif
+    }
+    tot = _mm512_add_epi32(tot, _mm512_sra_epi32(c, vsh));
+  }
+  _mm512_storeu_si512((void *)out_hsum, tot);
+}
+#endif
+
+PTLF_FINLINE int ptlf_isa_amx_gemv_16x1_fast(
+    int32_t out_hsum[16],
+    const uint8_t * a_u8, const int16_t * a_rel,
+    const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+    size_t nb, int sh_chunk) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (ptlf_isa_x86_caps() & 2) {
+    ptlf_isa_amx_gemv_16x1_hw(out_hsum, a_u8, a_rel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk);
+    return 1;
+  }
+#endif
+  ((void)out_hsum); ((void)a_u8); ((void)a_rel);
+  ((void)b_amx_panel); ((void)b_wsum128_panel); ((void)b_rel_panel);
+  ((void)nb); ((void)sh_chunk);
+  return 0;
+}
+
+PTLF_FINLINE void ptlf_isa_amx_tdpbusd_chunk(int32_t dot_tiles[][16][16], const uint8_t * a_u8, const int8_t * b_amx, size_t cnt) {
   for (size_t k = 0; k < cnt; ++k) {
     const uint8_t * ablk = a_u8  + k * 512;
     const int8_t  * bblk = b_amx + k * 512;

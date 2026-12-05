@@ -1483,6 +1483,9 @@ static inline void ptlf_isa_amx_gemm_16x16(
         const uint8_t * a_u8_panel, const int16_t * a_rel_panel,
         const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
         size_t nb, int sh_chunk) {
+    if (ptlf_isa_amx_gemm_16x16_fast(out_hsum, a_u8_panel, a_rel_panel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot_lo[16], tot_hi[16];
     for (int m = 0; m < 16; ++m) {
         tot_lo[m] = ptlf_isa_b8_set1(0);
@@ -1519,6 +1522,51 @@ static inline void ptlf_isa_amx_gemm_16x16(
         ptlf_isa_b8_storeu_i32(out_hsum[m],     tot_lo[m]);
         ptlf_isa_b8_storeu_i32(out_hsum[m] + 8, tot_hi[m]);
     }
+}
+
+static inline void ptlf_isa_amx_gemv_16x1(
+        int32_t out_hsum[16],
+        const uint8_t * a_u8, const int16_t * a_rel,
+        const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+        size_t nb, int sh_chunk) {
+    if (ptlf_isa_amx_gemv_16x1_fast(out_hsum, a_u8, a_rel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk)) {
+        return;
+    }
+    ptlf_isa_b8_t tot_lo = ptlf_isa_b8_set1(0);
+    ptlf_isa_b8_t tot_hi = ptlf_isa_b8_set1(0);
+    for (size_t b0 = 0; b0 < nb; b0 += 16) {
+        const size_t bend = (b0 + 16 < nb) ? (b0 + 16) : nb;
+        ptlf_isa_b8_t c_lo = ptlf_isa_b8_set1(0);
+        ptlf_isa_b8_t c_hi = ptlf_isa_b8_set1(0);
+        for (size_t b = b0; b < bend; ++b) {
+            const uint8_t * ablk = a_u8 + b * 32;
+            const int8_t  * bblk = b_amx_panel + b * 512;
+            int32_t dot16[16];
+            for (int n = 0; n < 16; ++n) {
+                int32_t ud = 0;
+                for (int kd = 0; kd < 8; ++kd) {
+                    for (int j = 0; j < 4; ++j) {
+                        ud += (int32_t)ablk[kd * 4 + j] * (int32_t)bblk[ptlf_ext_amx_vnni_off(kd, n, j)];
+                    }
+                }
+                dot16[n] = ud;
+            }
+            const ptlf_isa_b8_t ws_lo = ptlf_isa_b8_loadu_i32(b_wsum128_panel + b * 16 + 0);
+            const ptlf_isa_b8_t ws_hi = ptlf_isa_b8_loadu_i32(b_wsum128_panel + b * 16 + 8);
+            const int16_t * brel = b_rel_panel + b * 16;
+            int32_t sc16[16];
+            ptlf_isa_mulhrs4(sc16 +  0, brel +  0, a_rel[b]);
+            ptlf_isa_mulhrs4(sc16 +  4, brel +  4, a_rel[b]);
+            ptlf_isa_mulhrs4(sc16 +  8, brel +  8, a_rel[b]);
+            ptlf_isa_mulhrs4(sc16 + 12, brel + 12, a_rel[b]);
+            c_lo = ptlf_ext_isa_amx_epilogue_b8(c_lo, ptlf_isa_b8_loadu_i32(dot16 + 0), ws_lo, ptlf_isa_b8_loadu_i32(sc16 + 0));
+            c_hi = ptlf_ext_isa_amx_epilogue_b8(c_hi, ptlf_isa_b8_loadu_i32(dot16 + 8), ws_hi, ptlf_isa_b8_loadu_i32(sc16 + 8));
+        }
+        tot_lo = ptlf_ext_isa_chunk_acc_b8(tot_lo, c_lo, sh_chunk);
+        tot_hi = ptlf_ext_isa_chunk_acc_b8(tot_hi, c_hi, sh_chunk);
+    }
+    ptlf_isa_b8_storeu_i32(out_hsum + 0, tot_lo);
+    ptlf_isa_b8_storeu_i32(out_hsum + 8, tot_hi);
 }
 
 /* Parseval RMS scale & Polynomial-packed m9 KV Attention Kernels */
@@ -1572,6 +1620,28 @@ static inline void ptlf_m9_wsum_v_poly_chunk_simd(
             if (!vp || pr == 0) continue;
             acc = ptlf_ext_isa_wsum_v_m9_mac_b32(
                 acc, ptlf_isa_b8_loadu_u32(vp), ptlf_isa_b8_load_m9_tail(vp), pr);
+        }
+        tot = ptlf_ext_isa_sra_add_b32(tot, acc, sh_v);
+    }
+    ptlf_isa_b32_i32_storeu(va_tot, tot);
+}
+
+/* Vectorized 32-lane probs * V weighted sum directly over unpacked m9 int16_t[32] */
+static inline void ptlf_m9_wsum_v_i16_chunk_simd(
+        int32_t va_tot[32], const int16_t * const * v_ptrs,
+        const int16_t * pv_rel, size_t n_ctx, int sh_v) {
+    ptlf_isa_b32_i32_t tot = ptlf_isa_b32_i32_loadu(va_tot);
+    for (size_t c0 = 0; c0 < n_ctx; c0 += 16) {
+        const size_t cend = (c0 + 16 < n_ctx) ? (c0 + 16) : n_ctx;
+        ptlf_isa_b32_i32_t acc = {
+            ptlf_isa_b8_set1(0), ptlf_isa_b8_set1(0),
+            ptlf_isa_b8_set1(0), ptlf_isa_b8_set1(0)
+        };
+        for (size_t c = c0; c < cend; ++c) {
+            const int32_t pr = pv_rel[c];
+            const int16_t * vp = v_ptrs[c];
+            if (!vp || pr == 0) continue;
+            acc = ptlf_ext_isa_wsum_v_i16_mac_b32(acc, ptlf_isa_b32_i16_loadu(vp), pr);
         }
         tot = ptlf_ext_isa_sra_add_b32(tot, acc, sh_v);
     }

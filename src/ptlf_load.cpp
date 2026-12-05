@@ -134,12 +134,23 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             {
                 const int half = pm->n_rot / 2;
                 const ggml_tensor * rf_t = (first_attn_l < (int) model.layers.size()) ? model.layers[first_attn_l].rope_freqs : nullptr;
-                const float * rf = (rf_t && rf_t->type == GGML_TYPE_F32) ? (const float *) rf_t->data : nullptr;
+                const float * rf_f32 = (rf_t && rf_t->type == GGML_TYPE_F32) ? (const float *) rf_t->data : nullptr;
+                const uint16_t * rf_p16 = (rf_t && rf_t->type == GGML_TYPE_PTLF16) ? (const uint16_t *) rf_t->data : nullptr;
                 pm->rope_step = (uint32_t *) calloc((size_t)(half > 0 ? half : 1), sizeof(uint32_t));
                 const double bam_per_rad = 4294967296.0 / (2.0 * 3.14159265358979323846);
                 for (int j = 0; j < half; ++j) {
                     double omega = pow((double) model.hparams.rope_freq_base_train, -(double)(2 * j) / (double) pm->n_rot);
-                    if (rf && rf[j] != 0.0f) omega /= (double) rf[j];
+                    if (rf_f32 && rf_f32[j] != 0.0f) {
+                        omega /= (double) rf_f32[j];
+                    } else if (rf_p16) {
+                        const uint16_t c = rf_p16[j];
+                        const int32_t r = (int32_t)(c & 0x7FFFu);
+                        if (r != 0) {
+                            double v = pow(1.8392867552141612, (double)(r - PTLF_BIAS16) / 256.0);
+                            if (c & 0x8000u) v = -v;
+                            omega /= v;
+                        }
+                    }
                     double scaled = fmod(omega * bam_per_rad, 4294967296.0);
                     if (scaled < 0.0) scaled += 4294967296.0;
                     pm->rope_step[j] = (uint32_t) llround(scaled);
