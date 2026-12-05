@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_lmhead_tg.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train.
 
 Extraction Language OCaml.
 
@@ -28,7 +28,9 @@ Extraction NoInline
   b8_hsum b8_hmax
   b16_pack_s32 b8_lo_s16 b8_hi_s16 b16_m9_to_i8
   b32_pack_s16 b32_pack2_m3
-  b8_mac_i8 b8_mac_m9 b8_dot_i16_i8 b8_dot_i16.
+  b8_mac_i8 b8_mac2x2_i8 b8_mac4x2_dot32 b8_mac_m9 b8_dot_i16_i8 b8_dot_i16
+  b32_u8_bias128 b32_sad_u8 b8_dpbusd b8_dpwssd b32_set1_i8
+  b32_zip_lo_i8 b32_zip_hi_i8 b8_smmla2 b8_zip64_2x2 b8_combine_lo4 b8_sdot_i8.
 
 Extract Inlined Constant Z.shiftr => "(asr)".
 Extract Inlined Constant Z.shiftl => "(lsl)".
@@ -154,6 +156,20 @@ Extraction "ptlf_extracted.ml"
   M9_WORDS_PER_BLK
   repack_blk_idx
   select_corr_k
+  (* Pure-PTLF16 training & polynomial-m7 optimizer state primitives *)
+  P16_PI
+  P16_TWOPI
+  P16_INV_2PI
+  P16_HALF
+  P16_INV_6
+  P16_INV_24
+  P16_INV_120
+  P16_ADAM_B1
+  P16_ADAM_B2
+  P16_ADAM_EPS
+  p16_sq_prim_z
+  m7_opt_quant_signed
+  m7_opt_dequant_signed
   (* Static SIMD instruction-cost model *)
   simd_total_insns
   cost_ggml_q8_0_block
@@ -273,4 +289,19 @@ Extraction "ptlf_extracted.ml"
   isa_chunk_acc_b8
   isa_hsum8_shr3_b8
   isa_dot32_i16_i8_b32
-  isa_dot32_i16_b32.
+  isa_dot32_i16_b32
+  isa_mac2x2_i8_b8
+  isa_mac4x2_dot32_b8
+  (* Proved AMX / VNNI / ARMv8.6 NEON i8mm & dotprod ISA kernels *)
+  amx_vnni_off
+  amx_wsum128_from_sad
+  isa_neon_trib_bidx_v16
+  isa_amx_u8_bias_b32
+  isa_amx_wsum128_b32
+  isa_amx_epilogue_b8
+  isa_vnni_mac_i8_b8
+  isa_vnni_mac2x2_i8_b8
+  isa_vnni_dot_i16_b8
+  isa_neon_i8mm_mac4x2_b8
+  isa_neon_sdot_mac_i8_b8
+  isa_neon_sdot_mac2x2_i8_b8.

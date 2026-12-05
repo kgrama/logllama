@@ -311,7 +311,7 @@ int main(int argc, char ** argv) {
     };
 
     std::vector<size_t> batch_offs;
-    const size_t n_batches_avail = (n_tok > (size_t) seq_len + 1) ? ((n_tok - 1) / (size_t) seq_len) : 1;
+    const size_t n_batches_avail = ((size_t) n_tok > (size_t) seq_len + 1) ? (((size_t) n_tok - 1) / (size_t) seq_len) : 1;
     batch_offs.reserve(n_batches_avail);
     for (size_t bi = 0; bi < n_batches_avail; ++bi) {
         batch_offs.push_back(bi * (size_t) seq_len);

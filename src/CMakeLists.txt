@@ -79,6 +79,8 @@ if (OpenMP_CXX_FOUND)
 endif()
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     set_source_files_properties(ptlf_load.cpp PROPERTIES COMPILE_OPTIONS "-march=native")
+elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    set_source_files_properties(ptlf_load.cpp PROPERTIES COMPILE_OPTIONS "-mcpu=native")
 endif()
 
 if (GGML_CUDA)

@@ -6,7 +6,8 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import List ZArith Reals Lia Lra.
-From PTLF Require Import ptlf_trib ptlf16 ptlf_shannon ptlf_hadamard.
+From PTLF Require Import ptlf_trib ptlf16 ptlf_mformats ptlf_shannon ptlf_hadamard ptlf_pure_log.
+Import ListNotations.
 
 Open Scope Z_scope.
 
@@ -24,6 +25,55 @@ Definition P16_ADAM_EPS : Z := 10580.
 
 (* Log-domain square via p16_mul (g * g). *)
 Definition p16_sq_prim (c : Z) : Z := p16_mul c c.
+Definition p16_sq_prim_z (c : Z) : Z := p16_mul_z c c.
+
+(* Signed [-127..127] m7 log-domain optimizer state quantizer & dequantizer
+   for polynomial-packed uint32_t[8] AdamW / SGD moment blocks. *)
+Definition m7_opt_quant_signed (s_B c : Z) : Z :=
+  let q := m32_quant_elem 7 s_B c in
+  if m32_neg q then - (m32_mag q) else m32_mag q.
+
+Definition m7_opt_dequant_signed (s_B d : Z) : Z :=
+  if orb (s_B <=? 0) (d =? 0) then 0
+  else m32_dequant_elem 7 s_B (mk_m32_elem (d <? 0) (Z.abs d)).
+
+Theorem m7_opt_quant_signed_bounds : forall s_B c,
+  -127 <= m7_opt_quant_signed s_B c <= 127.
+Proof.
+  intros s_B c. unfold m7_opt_quant_signed.
+  assert (HB : valid_bpw 7) by (unfold valid_bpw; lia).
+  pose proof (m32_quant_elem_bounds 7 s_B c HB) as Hbnd.
+  change (m32_levels 7) with 127 in Hbnd.
+  destruct (m32_neg (m32_quant_elem 7 s_B c)); lia.
+Qed.
+
+Theorem m7_opt_signed_dequant_equiv : forall s_B c,
+  m7_opt_dequant_signed s_B (m7_opt_quant_signed s_B c) =
+  m32_dequant_elem 7 s_B (m32_quant_elem 7 s_B c).
+Proof.
+  intros s_B c. unfold m7_opt_dequant_signed, m7_opt_quant_signed.
+  assert (HB : valid_bpw 7) by (unfold valid_bpw; lia).
+  pose proof (m32_quant_elem_bounds 7 s_B c HB) as Hbnd.
+  change (m32_levels 7) with 127 in Hbnd.
+  set (q := m32_quant_elem 7 s_B c) in *.
+  destruct (Z.leb_spec s_B 0) as [Hs | Hs].
+  - simpl. unfold m32_dequant_elem.
+    destruct (Z.leb_spec s_B 0); [reflexivity | lia].
+  - simpl. destruct (Z.eq_dec (m32_mag q) 0) as [Hz | Hnz].
+    + rewrite Hz. destruct (m32_neg q); simpl;
+      unfold m32_dequant_elem; rewrite Hz;
+      destruct (Z.leb_spec s_B 0); reflexivity.
+    + assert (Hpos : 0 < m32_mag q) by lia.
+      destruct (m32_neg q) eqn:Hneg.
+      * destruct (Z.eqb_spec (- m32_mag q) 0); [lia |].
+        destruct (Z.ltb_spec (- m32_mag q) 0); [| lia].
+        replace (Z.abs (- m32_mag q)) with (m32_mag q) by lia.
+        destruct q as [qn qm]; simpl in *; subst; reflexivity.
+      * destruct (Z.eqb_spec (m32_mag q) 0); [lia |].
+        destruct (Z.ltb_spec (m32_mag q) 0); [lia |].
+        replace (Z.abs (m32_mag q)) with (m32_mag q) by lia.
+        destruct q as [qn qm]; simpl in *; subst; reflexivity.
+Qed.
 
 Theorem p16_shannon_train_floor_valid :
   0 < sh_exp_eloss_q30 shannon_ptlf16 /\
@@ -97,5 +147,37 @@ Theorem train_had_embd_roundtrip : forall k s e,
   length s = (2 ^ k)%nat -> length e = (2 ^ k)%nat ->
   sign_diag s (rot k (srot k s e)) = e.
 Proof. intros. apply srot_inverse; assumption. Qed.
+
+(* 7. Zero-padded 2^k Hadamard inner-product invariance for tail blocks
+      (e.g. K = n_tokens < 32 in bwd_w or non-multiple-of-32 dims). *)
+Lemma vdot_repeat_zero : forall n,
+  vdot (repeat 0 n) (repeat 0 n) = 0.
+Proof.
+  induction n as [| n' IH]; simpl; [lra | rewrite IH; lra].
+Qed.
+
+Lemma vdot_app_eq : forall u1 u2 w1 w2,
+  length u1 = length w1 ->
+  vdot (u1 ++ u2) (w1 ++ w2) = vdot u1 w1 + vdot u2 w2.
+Proof.
+  induction u1 as [| a u1' IH]; intros u2 [| b w1'] w2 Hlen; simpl in *; try discriminate.
+  - lra.
+  - injection Hlen as Hlen'. rewrite (IH u2 w1' w2 Hlen'). lra.
+Qed.
+
+Theorem train_zpad_srot_vdot : forall k s u w n,
+  length s = (2 ^ k)%nat ->
+  length u = length w ->
+  (length u + n = 2 ^ k)%nat ->
+  vdot (srot k s (u ++ repeat 0 n)) (srot k s (w ++ repeat 0 n)) = vdot u w.
+Proof.
+  intros k s u w n Hs Huw Htot.
+  rewrite srot_vdot.
+  - rewrite vdot_app_eq by exact Huw.
+    rewrite vdot_repeat_zero. lra.
+  - exact Hs.
+  - rewrite length_app, repeat_length. exact Htot.
+  - rewrite length_app, repeat_length. lia.
+Qed.
 
 End HadamardTrain.

@@ -114,9 +114,6 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
         if (it == reg.end() || it->second->tok_embd == nullptr) {
             (void) p16_mant_table();
             (void) p16_inv_q_table();
-#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && defined(__linux__)
-            (void) ptlf_amx_enable_once();
-#endif
             pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
             const char * bpw_env = std::getenv("PTLF_BPW");
             pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 7;

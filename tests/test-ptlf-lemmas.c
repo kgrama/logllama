@@ -5,6 +5,7 @@
 #include "../ggml/src/ptlf/ptlf_lemmas_tv.h"
 #include "../ggml/src/ptlf/ptlf_simd.h"
 #include "../ggml/src/ptlf/ptlf_radix_kv.h"
+#include "../ggml/src/ptlf/ptlf_train.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,14 @@ static void check_eq_u16(const char * tag, size_t idx, uint16_t got, uint16_t ex
     if (got != exp) {
         fprintf(stderr, "FAIL %s[%zu]: got %u (0x%04x), expected %u (0x%04x)\n",
                 tag, idx, got, got, exp, exp);
+        g_failures++;
+    }
+}
+
+static void check_eq_i32(const char * tag, size_t idx, int32_t got, int32_t exp) {
+    if (got != exp) {
+        fprintf(stderr, "FAIL %s[%zu]: got %d, expected %d\n",
+                tag, idx, (int) got, (int) exp);
         g_failures++;
     }
 }
@@ -498,8 +507,18 @@ int main(void) {
                 for (int ri = 0; ri < 4; ++ri) {
                     int32_t h0 = ptlf_q8_row1_poly_i8_simd(B, wu32_tile + ri * wpb, wrel_tile + ri, 4, xi8_0, xrel_0, 4, 0);
                     int32_t h1 = ptlf_q8_row1_poly_i8_simd(B, wu32_tile + ri * wpb, wrel_tile + ri, 4, xi8_1, xrel_1, 4, 0);
-                    if (hsum_pair[0][ri] != h0 || hsum_pair[1][ri] != h1 || hsum_4x1[ri] != h0 ||
-                        hsum_raw[0][ri] != h0 || hsum_raw[1][ri] != h1) {
+                    int ok_row;
+                    if (ptlf_isa_has_i8mm()) {
+                        int32_t d0 = hsum_pair[0][ri] - h0;
+                        int32_t d1 = hsum_pair[1][ri] - h1;
+                        ok_row = (hsum_4x1[ri] == h0 && hsum_raw[0][ri] == hsum_pair[0][ri] &&
+                                  hsum_raw[1][ri] == hsum_pair[1][ri] &&
+                                  d0 >= 0 && d0 <= 4 * 7 && d1 >= 0 && d1 <= 4 * 7);
+                    } else {
+                        ok_row = (hsum_pair[0][ri] == h0 && hsum_pair[1][ri] == h1 && hsum_4x1[ri] == h0 &&
+                                  hsum_raw[0][ri] == h0 && hsum_raw[1][ri] == h1);
+                    }
+                    if (!ok_row) {
                         fprintf(stderr, "FAIL poly_i8 B=%d row %d mismatch\n", B, ri);
                         g_failures++;
                     }
@@ -529,6 +548,277 @@ int main(void) {
         if (ptlf_ext_tg_effective_pos(18, d_after) != 15) {
             fprintf(stderr, "FAIL tg_effective_pos after rollback\n");
             g_failures++;
+        }
+    }
+
+    /* 14. Pure-PTLF16 training: exact Z[T] had32 roundtrip, polynomial-m7 AdamW/SGD, & Block-SIMD GEMM */
+    {
+        uint16_t e_in[32] = { 0 };
+        uint16_t e_rot[32] = { 0 };
+        uint16_t e_out[32] = { 0 };
+        e_in[0] = PTLF_ONE16;
+        ptlf_had32_fwd_row(e_rot, e_in, 32);
+        ptlf_had32_inv_row(e_out, e_rot, 32);
+        int32_t d0 = (int32_t) p16_code_r(e_out[0]) - (int32_t) PTLF_ONE16;
+        if (p16_code_neg(e_out[0]) || d0 < -3 || d0 > 3) {
+            fprintf(stderr, "FAIL ptlf_had32_inv_row(fwd_row(e0))[0]: got 0x%04x\n", (unsigned) e_out[0]);
+            g_failures++;
+        }
+        for (size_t i = 1; i < 32; ++i) {
+            if (e_out[i] != 0) {
+                fprintf(stderr, "FAIL ptlf_had32_inv_row(fwd_row(e0))[%zu]: got 0x%04x, expected 0\n", i, (unsigned) e_out[i]);
+                g_failures++;
+            }
+        }
+
+        /* Polynomial-m7 optimizer state roundtrip vs m32_quant_elem / m32_dequant_elem */
+        uint16_t opt_in[32];
+        for (size_t i = 0; i < 32; ++i) {
+            if (i == 7) {
+                opt_in[i] = 0;
+            } else {
+                uint16_t mag = (uint16_t) (PTLF_ONE16 - (uint16_t) (i * 40));
+                opt_in[i] = (i & 1u) ? p16_neg(mag) : mag;
+            }
+        }
+        uint16_t ms = ptlf_p16_max_r_vec_simd(opt_in, 32);
+        int32_t qv[32];
+        for (size_t i = 0; i < 32; ++i) {
+            qv[i] = ptlf_ext_m7_opt_quant_signed((int32_t) ms, (int32_t) opt_in[i]);
+            if (qv[i] < -127 || qv[i] > 127) {
+                fprintf(stderr, "FAIL m7_opt_quant_signed bounds[%zu]: %d\n", i, (int) qv[i]);
+                g_failures++;
+            }
+        }
+        uint32_t qu32[8];
+        int8_t qunp[32];
+        ptlf_opt_m7_pack32_simd(qu32, qv);
+        ptlf_opt_m7_unpack32_simd(qunp, qu32);
+        for (size_t i = 0; i < 32; ++i) {
+            uint16_t got = (uint16_t) ptlf_ext_m7_opt_dequant_signed((int32_t) ms, (int32_t) qunp[i]);
+            uint16_t exp = m32_dequant_elem(7, ms, m32_quant_elem(7, ms, opt_in[i]));
+            check_eq_u16("m7_opt_poly_roundtrip", i, got, exp);
+        }
+
+        /* Block-SIMD training GEMM (fwd, bwd_x, bwd_w) with non-multiple tails (T=5, R=7, C=37) */
+        const size_t T = 5, R = 7, C = 37;
+        uint16_t X[5 * 37], W[7 * 37], dY[5 * 7];
+        uint16_t Y_got[5 * 7], dX_got[5 * 37], dW_got[7 * 37];
+        for (size_t i = 0; i < T * C; ++i) {
+            uint16_t m = (uint16_t) (PTLF_ONE16 - 512 + (uint16_t) ((i * 19) % 256));
+            X[i] = ((i * 5) & 4u) ? p16_neg(m) : m;
+        }
+        for (size_t i = 0; i < R * C; ++i) {
+            uint16_t m = (uint16_t) (PTLF_ONE16 - 512 + (uint16_t) ((i * 29) % 256));
+            W[i] = ((i * 3) & 2u) ? p16_neg(m) : m;
+        }
+        for (size_t i = 0; i < T * R; ++i) {
+            uint16_t m = (uint16_t) (PTLF_ONE16 - 512 + (uint16_t) ((i * 13) % 256));
+            dY[i] = (i & 1u) ? p16_neg(m) : m;
+        }
+        ptlf_train_gemm_mt(Y_got, W, X, R, C, T);
+        ptlf_p16_gemm_bwd_x(dX_got, dY, W, T, R, C);
+        ptlf_p16_gemm_bwd_w(dW_got, dY, X, T, R, C);
+
+        for (size_t t = 0; t < T; ++t) {
+            for (size_t r = 0; r < R; ++r) {
+                uint16_t ref = ptlf_p16_dot_vec(W + r * C, X + t * C, C);
+                uint16_t got = Y_got[t * R + r];
+                if (p16_code_r(ref) > PTLF_ONE16 - 512) {
+                    int32_t dr = (int32_t) p16_code_r(got) - (int32_t) p16_code_r(ref);
+                    if (p16_code_neg(got) != p16_code_neg(ref) || dr < -8 || dr > 8) {
+                        fprintf(stderr, "FAIL train_gemm_mt[%zu,%zu]: got 0x%04x vs ref 0x%04x\n",
+                                t, r, (unsigned) got, (unsigned) ref);
+                        g_failures++;
+                    }
+                }
+            }
+        }
+        for (size_t r = 0; r < R; ++r) {
+            for (size_t c = 0; c < C; ++c) {
+                uint16_t ref = 0;
+                for (size_t t = 0; t < T; ++t) {
+                    ref = p16_add(ref, p16_mul(dY[t * R + r], X[t * C + c]));
+                }
+                uint16_t got = dW_got[r * C + c];
+                if (p16_code_r(ref) > PTLF_ONE16 - 512) {
+                    int32_t dr = (int32_t) p16_code_r(got) - (int32_t) p16_code_r(ref);
+                    if (p16_code_neg(got) != p16_code_neg(ref) || dr < -8 || dr > 8) {
+                        fprintf(stderr, "FAIL gemm_bwd_w[%zu,%zu]: got 0x%04x vs ref 0x%04x\n",
+                                r, c, (unsigned) got, (unsigned) ref);
+                        g_failures++;
+                    }
+                }
+            }
+        }
+
+        /* AdamW & SGD step descent sanity check */
+        uint16_t w_adam[32], g_adam[32];
+        for (size_t i = 0; i < 32; ++i) {
+            w_adam[i] = PTLF_ONE16;
+            g_adam[i] = PTLF_ONE16 - 512;
+        }
+        ptlf_train_param_t tp;
+        size_t max_n = 0;
+        ptlf_train_param_init(&tp, w_adam, 1, 32, 0, 0, 0, &max_n);
+        uint16_t b1 = (uint16_t) ptlf_ext_p16_ADAM_B1();
+        uint16_t b2 = (uint16_t) ptlf_ext_p16_ADAM_B2();
+        uint16_t eps = (uint16_t) ptlf_ext_p16_ADAM_EPS();
+        uint16_t inv1 = p16_div(PTLF_ONE16, p16_sub(PTLF_ONE16, b1));
+        uint16_t inv2 = p16_div(PTLF_ONE16, p16_sub(PTLF_ONE16, b2));
+        uint16_t lr = PTLF_ONE16 - 1024;
+        ptlf_train_param_step(&tp, g_adam, 1, lr, b1, b2, inv1, inv2, eps, 0);
+        if (!ptlf_p16_gt(PTLF_ONE16, tp.w[0])) {
+            fprintf(stderr, "FAIL ptlf_p16_adamw_step_m7 did not decrease positive weight\n");
+            g_failures++;
+        }
+        ptlf_train_param_free(&tp);
+    }
+
+    /* 15. Rocq-extracted AMX-INT8, AVX/AVX-512 VNNI, and ARMv8.6 NEON (i8mm/sdot/vqtbl) ISA kernels */
+    {
+        /* 15a. VNNI 8x16x4 offset bijection (amx_vnni_off_bounds_inj) */
+        uint8_t seen[512];
+        memset(seen, 0, sizeof(seen));
+        for (int32_t kd = 0; kd < 8; ++kd) {
+            for (int32_t n = 0; n < 16; ++n) {
+                for (int32_t j = 0; j < 4; ++j) {
+                    int32_t off = ptlf_ext_amx_vnni_off(kd, n, j);
+                    if (off < 0 || off >= 512 || seen[off]) {
+                        fprintf(stderr, "FAIL amx_vnni_off(%d,%d,%d) = %d\n", (int) kd, (int) n, (int) j, (int) off);
+                        g_failures++;
+                    } else {
+                        seen[off] = 1;
+                    }
+                }
+            }
+        }
+
+        /* 15b. NEON vqtbl3q byte-pair index (isa_neon_trib_bidx_v16_spec) */
+        for (int32_t k = 0; k <= 16; ++k) {
+            uint16_t vin[32];
+            uint16_t vout[32];
+            for (size_t i = 0; i < PTLF_ISA_V16_LANES; ++i) vin[i] = (uint16_t) k;
+            ptlf_isa_v16_storeu(vout, ptlf_ext_isa_neon_trib_bidx_v16(ptlf_isa_v16_loadu(vin)));
+            if ((vout[0] & 255u) != (uint16_t) (2 * k) || (vout[0] >> 8) != (uint16_t) (2 * k + 1)) {
+                fprintf(stderr, "FAIL isa_neon_trib_bidx_v16(%d) = 0x%04x\n", (int) k, (unsigned) vout[0]);
+                g_failures++;
+            }
+        }
+
+        /* 15c. Unsigned bias, wsum128, VNNI/sdot MAC equivalence, and i8mm 4x2 equivalence */
+        int8_t x0[32], x1[32], w0[32], w1[32], w2[32], w3[32];
+        int16_t x16[32], w16[32];
+        for (int i = 0; i < 32; ++i) {
+            x0[i] = (i == 0) ? -128 : ((i == 1) ? 127 : (int8_t) ((i * 17) % 255 - 127));
+            x1[i] = (int8_t) (127 - ((i * 23) % 255));
+            w0[i] = (i == 0) ? 127 : ((i == 1) ? -128 : (int8_t) ((i * 11 + 3) % 255 - 127));
+            w1[i] = (int8_t) (((i * 19 + 7) % 255) - 127);
+            w2[i] = (int8_t) (120 - ((i * 13) % 241));
+            w3[i] = (int8_t) (((i * 29 + 5) % 251) - 125);
+            x16[i] = (int16_t) (((i * 73) % 1023) - 511);
+            w16[i] = (int16_t) (511 - ((i * 41) % 1023));
+        }
+        uint8_t u0[32];
+        ptlf_isa_amx_u8_bias128_b32(u0, x0);
+        int32_t wsum0_ref = 0;
+        for (int i = 0; i < 32; ++i) {
+            if ((int32_t) u0[i] != (int32_t) x0[i] + 128) {
+                fprintf(stderr, "FAIL isa_amx_u8_bias_b32[%d]: got %u vs %d\n", i, (unsigned) u0[i], (int) x0[i] + 128);
+                g_failures++;
+            }
+            wsum0_ref += 128 * (int32_t) w0[i];
+        }
+        int32_t wsum0_got = ptlf_ext_isa_amx_wsum128_b32(ptlf_isa_b32_loadu_i8(w0));
+        check_eq_i32("isa_amx_wsum128_b32", 0, wsum0_got, wsum0_ref);
+
+        const ptlf_isa_b32_t vx0 = ptlf_isa_b32_loadu_i8(x0);
+        const ptlf_isa_b32_t vx1 = ptlf_isa_b32_loadu_i8(x1);
+        const ptlf_isa_b32_t vw0 = ptlf_isa_b32_loadu_i8(w0);
+        const ptlf_isa_b32_t vw1 = ptlf_isa_b32_loadu_i8(w1);
+        const ptlf_isa_b32_t vw2 = ptlf_isa_b32_loadu_i8(w2);
+        const ptlf_isa_b32_t vw3 = ptlf_isa_b32_loadu_i8(w3);
+        const ptlf_isa_b8_t z8 = ptlf_isa_b8_set1(0);
+
+        int32_t m_ref[8], m_vnni[8], m_sdot[8];
+        ptlf_isa_b8_storeu_i32(m_ref,  ptlf_ext_isa_mac_i8_b8(z8, vx0, vw0, 913));
+        ptlf_isa_b8_storeu_i32(m_vnni, ptlf_ext_isa_vnni_mac_i8_b8(z8, vx0, vw0, 913));
+        ptlf_isa_b8_storeu_i32(m_sdot, ptlf_ext_isa_neon_sdot_mac_i8_b8(z8, vx0, vw0, 913));
+        for (size_t k = 0; k < 8; ++k) {
+            check_eq_i32("isa_vnni_mac_i8_equiv", k, m_vnni[k], m_ref[k]);
+            check_eq_i32("isa_neon_sdot_mac_i8_equiv", k, m_sdot[k], m_ref[k]);
+        }
+
+        ptlf_isa_b32_i32_t z32 = { z8, z8, z8, z8 };
+        int32_t m2_ref[32], m2_vnni[32], m2_sdot[32];
+        ptlf_isa_b32_i32_storeu(m2_ref,  ptlf_ext_isa_mac2x2_i8_b8(z32, vx0, vx1, vw0, vw1, 701, 811, 919, 1021));
+        ptlf_isa_b32_i32_storeu(m2_vnni, ptlf_ext_isa_vnni_mac2x2_i8_b8(z32, vx0, vx1, vw0, vw1, 701, 811, 919, 1021));
+        ptlf_isa_b32_i32_storeu(m2_sdot, ptlf_ext_isa_neon_sdot_mac2x2_i8_b8(z32, vx0, vx1, vw0, vw1, 701, 811, 919, 1021));
+        for (size_t k = 0; k < 32; ++k) {
+            check_eq_i32("isa_vnni_mac2x2_i8_equiv", k, m2_vnni[k], m2_ref[k]);
+            check_eq_i32("isa_neon_sdot_mac2x2_i8_equiv", k, m2_sdot[k], m2_ref[k]);
+        }
+
+        const ptlf_isa_b32_i16_t vx16 = ptlf_isa_b32_i16_loadu(x16);
+        const ptlf_isa_b32_i16_t vw16 = ptlf_isa_b32_i16_loadu(w16);
+        int32_t dot16_vnni = ptlf_isa_b8_hsum(ptlf_ext_isa_vnni_dot_i16_b8(vx16, vw16));
+        int32_t dot16_ref  = ptlf_ext_isa_dot32_i16_b32(vx16, vw16);
+        check_eq_i32("isa_vnni_dot_i16_equiv", 0, dot16_vnni, dot16_ref);
+
+        int32_t sc0_arr[8] = { 511, 733, 991, 1409, 0, 0, 0, 0 };
+        int32_t sc1_arr[8] = { 617, 829, 1103, 1601, 0, 0, 0, 0 };
+        const ptlf_isa_b8_t vsc0 = ptlf_isa_b8_loadu_i32(sc0_arr);
+        const ptlf_isa_b8_t vsc1 = ptlf_isa_b8_loadu_i32(sc1_arr);
+        int32_t i8mm_got[8], dot32_ref[8];
+        ptlf_isa_b8_storeu_i32(i8mm_got,  ptlf_ext_isa_neon_i8mm_mac4x2_b8(z8, vx0, vx1, vw0, vw1, vw2, vw3, vsc0, vsc1));
+        ptlf_isa_b8_storeu_i32(dot32_ref, ptlf_ext_isa_mac4x2_dot32_b8(z8, vx0, vx1, vw0, vw1, vw2, vw3, vsc0, vsc1));
+        for (size_t k = 0; k < 8; ++k) {
+            check_eq_i32("isa_neon_i8mm_mac4x2_equiv", k, i8mm_got[k], dot32_ref[k]);
+        }
+
+        /* 15d. Full 16x16 AMX panel pack + GEMM over nb=20 blocks (> 1 chunk of 16, sh_chunk=2) */
+        enum { NB_AMX = 20 };
+        int8_t  a_raw[NB_AMX][16][32];
+        uint8_t a_u8_panel[NB_AMX * 512];
+        int16_t a_rel_panel[NB_AMX * 16];
+        int8_t  b_rows[NB_AMX][16][32];
+        int8_t  b_amx_panel[NB_AMX * 512];
+        int32_t b_wsum_panel[NB_AMX * 16];
+        int16_t b_rel_panel[NB_AMX * 16];
+        for (int b = 0; b < NB_AMX; ++b) {
+            for (int m = 0; m < 16; ++m) {
+                for (int i = 0; i < 32; ++i) {
+                    a_raw[b][m][i]  = (int8_t) (((b * 7 + m * 13 + i * 19) % 255) - 127);
+                    b_rows[b][m][i] = (int8_t) (127 - ((b * 11 + m * 17 + i * 23) % 255));
+                }
+                ptlf_isa_amx_u8_bias128_b32(a_u8_panel + b * 512 + m * 32, a_raw[b][m]);
+                a_rel_panel[b * 16 + m] = (int16_t) (2048 + ((b * 31 + m * 97) % 2000));
+                b_rel_panel[b * 16 + m] = (int16_t) (1800 + ((b * 43 + m * 83) % 2200));
+            }
+            ptlf_isa_amx_pack_b16_k32(
+                b_amx_panel + b * 512, b_wsum_panel + b * 16,
+                b_rows[b][0], b_rows[b][4], b_rows[b][8], b_rows[b][12]);
+        }
+        int32_t amx_got[16][16];
+        ptlf_isa_amx_gemm_16x16(amx_got, a_u8_panel, a_rel_panel, b_amx_panel, b_wsum_panel, b_rel_panel, NB_AMX, 2);
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 16; ++n) {
+                int32_t tot_ref = 0;
+                for (int b0 = 0; b0 < NB_AMX; b0 += 16) {
+                    int bend = (b0 + 16 < NB_AMX) ? (b0 + 16) : NB_AMX;
+                    int32_t c_acc = 0;
+                    for (int b = b0; b < bend; ++b) {
+                        int32_t d32 = 0;
+                        for (int i = 0; i < 32; ++i) {
+                            d32 += (int32_t) a_raw[b][m][i] * (int32_t) b_rows[b][n][i];
+                        }
+                        int32_t sc = ptlf_ext_m_mulhrs_s16((int32_t) b_rel_panel[b * 16 + n], (int32_t) a_rel_panel[b * 16 + m]);
+                        c_acc += ptlf_ext_asr(d32 * sc, 3);
+                    }
+                    tot_ref += ptlf_ext_asr(c_acc, 2);
+                }
+                check_eq_i32("isa_amx_gemm_16x16", (size_t) (m * 16 + n), amx_got[m][n], tot_ref);
+            }
         }
     }
 

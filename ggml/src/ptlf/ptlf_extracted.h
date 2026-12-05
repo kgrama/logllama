@@ -117,7 +117,7 @@ static inline int32_t ptlf_ext_u32_mod(int32_t a, int32_t b) {
 
 #ifndef PTLF_FINLINE
 #if defined(__GNUC__) || defined(__clang__)
-#define PTLF_FINLINE static inline __attribute__((always_inline))
+#define PTLF_FINLINE static inline __attribute__((always_inline, unused))
 #elif defined(_MSC_VER)
 #define PTLF_FINLINE static __forceinline
 #else
@@ -1774,6 +1774,14 @@ PTLF_FINLINE int32_t ptlf_ext_cost_layer_chain_insns(ptlf_ext_simd_block_cost_t 
   return ((((((n_qkv_rows * nb_embd) + (n_wo_rows * nb_embd)) + (n_ffn_rows * nb_embd)) + (n_down_rows * nb_ff)) * c_blk) + (INT32_C(24) * ((INT32_C(2) * nb_embd) + nb_ff)));
 }
 
+PTLF_FINLINE int32_t ptlf_ext_amx_vnni_off(int32_t kd, int32_t n0, int32_t j) {
+  return (((kd * INT32_C(64)) + (n0 * INT32_C(4))) + j);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_amx_wsum128_from_sad(int32_t usum) {
+  return ((usum - INT32_C(4096)) * INT32_C(128));
+}
+
 PTLF_FINLINE int ptlf_ext_ptlf_tg_enable_m3_stage(void) {
   return 0;
 }
@@ -1860,6 +1868,68 @@ PTLF_FINLINE int32_t ptlf_ext_cost_lmhead_8tok_direct_m9_bytes(int32_t n_vocab, 
 
 PTLF_FINLINE int32_t ptlf_ext_cost_lmhead_8tok_staged_m3_m9_bytes(int32_t n_vocab, int32_t nb_embd) {
   return ((((INT32_C(7) * n_vocab) * nb_embd) * INT32_C(16)) + ((n_vocab * nb_embd) * INT32_C(44)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_PI(void) {
+  return INT32_C(16865);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_TWOPI(void) {
+  return INT32_C(17156);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_INV_2PI(void) {
+  return INT32_C(15612);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_HALF(void) {
+  return INT32_C(16093);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_INV_6(void) {
+  return INT32_C(15631);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_INV_24(void) {
+  return INT32_C(15049);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_INV_120(void) {
+  return INT32_C(14373);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_ADAM_B1(void) {
+  return INT32_C(16340);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_ADAM_B2(void) {
+  return INT32_C(16383);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_ADAM_EPS(void) {
+  return INT32_C(10580);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_sq_prim_z(int32_t c) {
+  return ptlf_ext_p16_mul_z(c, c);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m7_opt_quant_signed(int32_t s_B, int32_t c) {
+  const ptlf_ext_m32_elem_t q = ptlf_ext_m32_quant_elem(INT32_C(7), s_B, c);
+  if (q.m32_neg) {
+    return (-(q.m32_mag));
+  } else {
+    return q.m32_mag;
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m7_opt_dequant_signed(int32_t s_B, int32_t d) {
+  if ((s_B <= INT32_C(0)) || (d == INT32_C(0))) {
+    return INT32_C(0);
+  } else {
+    ptlf_ext_m32_elem_t _t0 = { (d < INT32_C(0)), ptlf_ext_abs(d) };
+    return ptlf_ext_m32_dequant_elem(INT32_C(7), s_B, _t0);
+  }
 }
 
 #endif /* PTLF_EXTRACTED_H */

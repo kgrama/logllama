@@ -1128,6 +1128,99 @@ static inline void ptlf_gemm_raw_buf_core(
         }
         ++r;
     }
+    if (ptlf_isa_amx_available() && W->bpw <= 7 && n_tokens >= 16 && r + 16u <= r1 && r + 16u <= W->n_rows4) {
+        const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
+        const int sh_tot = sh_chunk + 3;
+        int8_t  * w_tiles = (int8_t  *)malloc(4u * nb * 128u);
+        int8_t  * b_amx   = (int8_t  *)malloc(nb * 512u);
+        int32_t * b_wsum  = (int32_t *)malloc(nb * 16u * sizeof(int32_t));
+        int16_t * b_rel16 = (int16_t *)malloc(nb * 16u * sizeof(int16_t));
+        uint8_t * a_u8    = (uint8_t *)malloc(nb * 512u);
+        int16_t * a_rel16 = (int16_t *)malloc(nb * 16u * sizeof(int16_t));
+        if (w_tiles && b_amx && b_wsum && b_rel16 && a_u8 && a_rel16) {
+            for (; r + 16u <= r1 && r + 16u <= W->n_rows4; r += 16u) {
+                for (size_t tg = 0; tg < 4u; ++tg) {
+                    const size_t rt = r + tg * 4u;
+                    ptlf_unpack_tile4_poly_i8(w_tiles + tg * nb * 128u, W->q_u32 + (rt * nb) * wpb, nb, W->bpw);
+                }
+                for (size_t b = 0; b < nb; ++b) {
+                    ptlf_isa_amx_pack_b16_k32(
+                        b_amx + b * 512u, b_wsum + b * 16u,
+                        w_tiles + 0u * nb * 128u + b * 128u,
+                        w_tiles + 1u * nb * 128u + b * 128u,
+                        w_tiles + 2u * nb * 128u + b * 128u,
+                        w_tiles + 3u * nb * 128u + b * 128u);
+                    for (size_t tg = 0; tg < 4u; ++tg) {
+                        memcpy(b_rel16 + b * 16u + tg * 4u, W->w_rel + (r + tg * 4u) * nb + b * 4u, 4u * sizeof(int16_t));
+                    }
+                }
+                int64_t t = 0;
+                for (; t + 16 <= n_tokens; t += 16) {
+                    uint16_t t_nz[16];
+                    int32_t  t_off[16];
+                    for (int m = 0; m < 16; ++m) {
+                        const uint8_t * base_m = x_buf + (size_t)(t + m) * stride;
+                        const uint16_t rsm = has_srms ? p16_code_r(s_rms[t + m]) : PTLF_ONE16;
+                        t_nz[m] = (r_sT != 0 && (!has_srms || rsm != 0)) ? ptlf_m8_tok_nz_c(base_m, nb) : 0;
+                        t_off[m] = r_sT_off + ((int32_t)rsm - PTLF_BIAS16) + ((int32_t)ptlf_m8_tok_q_c(base_m, nb)) * 256;
+                        const int8_t  * xm_i8  = ptlf_m8_tok_i8_c(base_m, nb);
+                        const int16_t * xm_rel = ptlf_m8_tok_rel_c(base_m, nb);
+                        for (size_t b = 0; b < nb; ++b) {
+                            ptlf_isa_amx_u8_bias128_b32(a_u8 + b * 512u + (size_t)m * 32u, xm_i8 + b * 32u);
+                            a_rel16[b * 16u + (size_t)m] = t_nz[m] ? xm_rel[b] : 0;
+                        }
+                    }
+                    int32_t hsum16[16][16];
+                    ptlf_isa_amx_gemm_16x16(hsum16, a_u8, a_rel16, b_amx, b_wsum, b_rel16, nb, sh_chunk);
+                    for (int m = 0; m < 16; ++m) {
+                        uint16_t * dst_m = dst_p16 + (size_t)(t + m) * n_rows + r;
+                        if (!t_nz[m]) {
+                            memset(dst_m, 0, 16u * sizeof(uint16_t));
+                            continue;
+                        }
+                        const uint8_t * base_m = x_buf + (size_t)(t + m) * stride;
+                        const int32_t rsm_off = has_srms ? ((int32_t)p16_code_r(s_rms[t + m]) - PTLF_BIAS16) : (PTLF_ONE16 - PTLF_BIAS16);
+                        const int16_t * hxi = W->corr_i8 ? ptlf_m8_tok_hxi16_c(base_m, nb) : NULL;
+                        const uint16_t * hxs = W->corr_i8 ? ptlf_m8_tok_hxscales_c(base_m, nb, nb_pow2) : NULL;
+                        for (int n = 0; n < 16; ++n) {
+                            const size_t rr = r + (size_t)n;
+                            uint16_t v = ptlf_m_q8_encode_hsum(hsum16[m][n], W->row_r_bias[rr] + t_off[m], sh_tot);
+                            if (W->corr_i8 != NULL) {
+                                v = p16_add(v, ptlf_corr_row_p16(W, rr, r_sT_off, rsm_off, hxi, hxs));
+                            }
+                            dst_m[n] = v;
+                        }
+                    }
+                }
+                for (size_t tg = 0; tg < 4u; ++tg) {
+                    const size_t rt = r + tg * 4u;
+                    const int8_t * wt = w_tiles + tg * nb * 128u;
+                    int64_t tt = t;
+                    for (; tt + 2 <= n_tokens; tt += 2) {
+                        const uint16_t rs0 = has_srms ? p16_code_r(s_rms[tt])     : PTLF_ONE16;
+                        const uint16_t rs1 = has_srms ? p16_code_r(s_rms[tt + 1]) : PTLF_ONE16;
+                        uint16_t out_pair[2][4];
+                        ptlf_gemm_tile4x2_raw_q8(
+                            out_pair, W, rt, wt, sh_chunk, r_sT, r_sT_off,
+                            has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16, rs1, (int32_t)rs1 - PTLF_BIAS16,
+                            x_buf + (size_t)tt * stride, x_buf + (size_t)(tt + 1) * stride, nb, nb_pow2);
+                        memcpy(dst_p16 + (size_t)tt * n_rows + rt,       out_pair[0], 4 * sizeof(uint16_t));
+                        memcpy(dst_p16 + (size_t)(tt + 1) * n_rows + rt, out_pair[1], 4 * sizeof(uint16_t));
+                    }
+                    for (; tt < n_tokens; ++tt) {
+                        const uint16_t rs0 = has_srms ? p16_code_r(s_rms[tt]) : PTLF_ONE16;
+                        uint16_t out4[4];
+                        ptlf_gemm_tile4x1_raw_q8(
+                            out4, W, rt, wt, sh_chunk, r_sT, r_sT_off,
+                            has_srms, rs0, (int32_t)rs0 - PTLF_BIAS16,
+                            x_buf + (size_t)tt * stride, nb, nb_pow2);
+                        memcpy(dst_p16 + (size_t)tt * n_rows + rt, out4, 4 * sizeof(uint16_t));
+                    }
+                }
+            }
+        }
+        free(a_rel16); free(a_u8); free(b_rel16); free(b_wsum); free(b_amx); free(w_tiles);
+    }
     if (n_tokens > 2 && r + 4u <= r1 && r + 4u <= W->n_rows4) {
         const size_t elem_sz = (W->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
         const size_t unp_bytes = nb * 128u * elem_sz;

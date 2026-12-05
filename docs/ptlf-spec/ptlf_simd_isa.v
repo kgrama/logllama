@@ -1086,6 +1086,26 @@ Definition b8_dot_i16_i8 (x : b32_i16_t) (w : b32_t) : b8_t :=
 Definition b8_dot_i16 (x w : b32_i16_t) : b8_t :=
   b8_dot_i16_quads x w.
 
+Definition dot32_q8_term (vx w : b32_t) (sc : Z) : Z :=
+  Z.shiftr (b8_hsum (b8_dot_i8_quads vx w) * sc) 3.
+
+Definition b8_mac2x2_i8 (acc : b32_i32_t) (vx0 vx1 wa wb : b32_t) (sc0a sc0b sc1a sc1b : Z) : b32_i32_t :=
+  mk_b32_i32 (b8_mac_i8 (b32_i32_0 acc) vx0 wa sc0a)
+             (b8_mac_i8 (b32_i32_1 acc) vx0 wb sc0b)
+             (b8_mac_i8 (b32_i32_2 acc) vx1 wa sc1a)
+             (b8_mac_i8 (b32_i32_3 acc) vx1 wb sc1b).
+
+Definition b8_mac4x2_dot32 (acc : b8_t) (vx0 vx1 w0 w1 w2 w3 : b32_t) (sc0 sc1 : b8_t) : b8_t :=
+  b8_add acc
+    (mk_b8 (dot32_q8_term vx0 w0 (b8_0 sc0))
+           (dot32_q8_term vx0 w1 (b8_1 sc0))
+           (dot32_q8_term vx0 w2 (b8_2 sc0))
+           (dot32_q8_term vx0 w3 (b8_3 sc0))
+           (dot32_q8_term vx1 w0 (b8_0 sc1))
+           (dot32_q8_term vx1 w1 (b8_1 sc1))
+           (dot32_q8_term vx1 w2 (b8_2 sc1))
+           (dot32_q8_term vx1 w3 (b8_3 sc1))).
+
 (* --- Composed Proved Block-SIMD Kernels (emitted to ptlf_extracted_simd.h) --- *)
 
 (* 1. Mersenne Horner b8 helpers & full 32-element polynomial unpackers *)
@@ -1409,6 +1429,12 @@ Definition isa_dot32_i16_i8_b32 (x : b32_i16_t) (w : b32_t) : Z :=
 Definition isa_dot32_i16_b32 (x w : b32_i16_t) : Z :=
   b8_hsum (b8_dot_i16 x w).
 
+Definition isa_mac2x2_i8_b8 (acc : b32_i32_t) (vx0 vx1 wa wb : b32_t) (sc0a sc0b sc1a sc1b : Z) : b32_i32_t :=
+  b8_mac2x2_i8 acc vx0 vx1 wa wb sc0a sc0b sc1a sc1b.
+
+Definition isa_mac4x2_dot32_b8 (acc : b8_t) (vx0 vx1 w0 w1 w2 w3 : b32_t) (sc0 sc1 : b8_t) : b8_t :=
+  b8_mac4x2_dot32 acc vx0 vx1 w0 w1 w2 w3 sc0 sc1.
+
 (* --- Formal Equivalence & Safety Proofs for Block-SIMD Kernels --- *)
 
 Lemma b8_0_set1    : forall x, b8_0 (b8_set1 x) = x. Proof. reflexivity. Qed.
@@ -1690,5 +1716,55 @@ Proof.
   rewrite !b8_fwht8_inv.
   Transparent b8_add b8_sub b8_mullo b8_set1 b8_fwht8.
   exact (b8_fwht4_inv r0 r1 r2 r3).
+Qed.
+
+Theorem dot32_q8_no_overflow : forall dot32 sc,
+  -516128 <= dot32 <= 516128 ->
+  0 <= sc <= 1732 ->
+  -893933696 <= dot32 * sc <= 893933696 /\
+  -111741712 <= Z.shiftr (dot32 * sc) 3 <= 111741712 /\
+  16 * 111741712 <= 2147483647.
+Proof.
+  intros dot32 sc Hd Hsc.
+  assert (Hp : -893933696 <= dot32 * sc <= 893933696) by nia.
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 3) with 8.
+  pose proof (Z.div_mod (dot32 * sc) 8 ltac:(lia)) as Hdm.
+  pose proof (Z.mod_pos_bound (dot32 * sc) 8 ltac:(lia)) as Hrm.
+  lia.
+Qed.
+
+Theorem b8_shr3_sum_vs_sum_shr3 : forall x : b8_t,
+  0 <= Z.shiftr (b8_hsum x) 3 - b8_hsum (b8_srai x 3) <= 7.
+Proof.
+  intros [x0 x1 x2 x3 x4 x5 x6 x7].
+  unfold b8_hsum, b8_srai, b8_map1; cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7].
+  rewrite !Z.shiftr_div_pow2 by lia. change (2 ^ 3) with 8.
+  pose proof (Z.div_mod x0 8 ltac:(lia)); pose proof (Z.mod_pos_bound x0 8 ltac:(lia)).
+  pose proof (Z.div_mod x1 8 ltac:(lia)); pose proof (Z.mod_pos_bound x1 8 ltac:(lia)).
+  pose proof (Z.div_mod x2 8 ltac:(lia)); pose proof (Z.mod_pos_bound x2 8 ltac:(lia)).
+  pose proof (Z.div_mod x3 8 ltac:(lia)); pose proof (Z.mod_pos_bound x3 8 ltac:(lia)).
+  pose proof (Z.div_mod x4 8 ltac:(lia)); pose proof (Z.mod_pos_bound x4 8 ltac:(lia)).
+  pose proof (Z.div_mod x5 8 ltac:(lia)); pose proof (Z.mod_pos_bound x5 8 ltac:(lia)).
+  pose proof (Z.div_mod x6 8 ltac:(lia)); pose proof (Z.mod_pos_bound x6 8 ltac:(lia)).
+  pose proof (Z.div_mod x7 8 ltac:(lia)); pose proof (Z.mod_pos_bound x7 8 ltac:(lia)).
+  pose proof (Z.div_mod (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) 8 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) 8 ltac:(lia)).
+  lia.
+Qed.
+
+Corollary dot32_q8_vs_quad4_err_bound : forall vx w sc,
+  0 <= dot32_q8_term vx w sc - b8_hsum (b8_srai (b8_mac_i8 (b8_set1 0) vx w sc) 3) <= 7.
+Proof.
+  intros vx w sc.
+  unfold dot32_q8_term, b8_mac_i8.
+  set (q := b8_dot_i8_quads vx w).
+  assert (Hm : b8_add (b8_set1 0) (b8_mullo q (b8_set1 sc)) = b8_mullo q (b8_set1 sc)).
+  { destruct q; unfold b8_add, b8_mullo, b8_set1, b8_map2;
+      cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; f_equal; lia. }
+  assert (Hs : b8_hsum q * sc = b8_hsum (b8_mullo q (b8_set1 sc))).
+  { destruct q; unfold b8_hsum, b8_mullo, b8_set1, b8_map2;
+      cbn [b8_0 b8_1 b8_2 b8_3 b8_4 b8_5 b8_6 b8_7]; nia. }
+  rewrite Hm, Hs.
+  apply b8_shr3_sum_vs_sum_shr3.
 Qed.
 
