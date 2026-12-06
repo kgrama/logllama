@@ -108,6 +108,8 @@ If you leave an option out, the trainer uses these values:
 
 On a CPU with AMX, set `-t` to the number of physical cores. The trainer uses AMX when the processor has it.
 
+On other processors, the trainer uses AVX-512, AVX2 or NEON kernels. It checks which instructions the processor has when it runs.
+
 To train on an NVIDIA graphics card, build with CUDA and set `PTLF_CUDA=1`. Read [how to use an NVIDIA graphics card](usage.md#use-an-nvidia-graphics-card).
 
 ### Check that the model fits in memory

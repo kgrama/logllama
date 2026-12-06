@@ -112,6 +112,63 @@ The proofs cover these areas:
 | Packed multiply kernels with guard bits | [ptlf_swar_guard.v](../ptlf-spec/ptlf_swar_guard.v) |
 | The `m2` bit-plane kernel | [ptlf_isa_m2_bitnet.v](../ptlf-spec/ptlf_isa_m2_bitnet.v) |
 | The key-value cache and its link to AltUp | [ptlf_radix_kv_altup.v](../ptlf-spec/ptlf_radix_kv_altup.v) |
+| Combined feed-forward and residual operations | [ptlf_graph_ffn.v](../ptlf-spec/ptlf_graph_ffn.v) |
+| The cost model for inference | [ptlf_infer_cost.v](../ptlf-spec/ptlf_infer_cost.v) |
+| The cost model for training | [ptlf_train_cost.v](../ptlf-spec/ptlf_train_cost.v) |
+
+### Cost models
+
+The specification has a cost model for inference and one for training. Each model gives every operation 2 counts:
+
+- the number of instructions
+- the number of bytes read and written
+
+The models do not measure time. The counts are constants in the specification, not measurements from a processor.
+
+The specification also defines rules that replace 2 or 3 operations with one combined operation. The theorems about these rules compare counts in the model. They are:
+
+| Theorem | What it states |
+| :--- | :--- |
+| `qwen05b_simplify_pp128_strict_reduction` | For `Qwen2.5-0.5B` at `m7` on AVX2 with 128 prompt tokens, the combined plan has lower counts than the plan before |
+| `qwen05b_simplify_tg1_strict_reduction` | The same, for generating 1 token with 128 tokens in the cache |
+| `qwen05b_train_t45_strict_all_isas` | For one training step of `Qwen2.5-0.5B` with 128 tokens and AdamW, the combined plan has lower counts on 6 instruction sets |
+| `train_m7_gemm_le_m9` | A blocked `m7` matrix product has no more instructions and fewer bytes than a blocked `m9` one |
+
+The first 3 theorems are about one model configuration. The specification has no theorem that states the result for every model.
+
+The code uses the model to make decisions when it runs. The functions that choose block sizes and choose whether to combine operations are translated from the specification to C.
+
+### Combined operations in the inference graph
+
+The graph builder replaces some groups of operations with one operation. Each combined operation needs one pass over the data and no buffer between the steps.
+
+| Rule | What it combines | When the code uses it |
+| :--- | :--- | :--- |
+| Rule 2 | The gate and up matrix products, the SwiGLU or GeGLU activation, and the `m7` pack | 8 tokens or more, no AMX panels, no CUDA, and a feed-forward width that is a multiple of 32 |
+| Rule 3 | A matrix product and the residual add that follows it | 8 tokens or more, no AMX panels, and a layer with no post-norm, Laurel, AltUp or bias |
+| Rule G4 | The RMS scale and the matrix product that follows it | 1 to 4 tokens, no Laurel and no CUDA |
+| Rule G5 | The position embeddings for the query and the key | The combined query, key and value product is in use, and the layer has no query norm, key norm, query gate or shared cache |
+
+Rule 3 applies to the attention output and to the feed-forward down projection. The down projection also needs a model with no per-layer embeddings.
+
+The theorem `ffn_glu_pack_fused_eq` states that the Rule 2 operation gives the same result as the separate steps. The theorem `gemm_res_add_fused_has_dim` states that the Rule 3 result has the expected dimension.
+
+The graph builder also schedules work in 2 ways:
+
+- attention shares head and token pairs between threads in turn (Rule G1)
+- matrix products work through the weights and tokens in blocks
+
+Under Rule G1, thread `i` of `n` takes pairs `i`, `i + n`, `i + 2n` and so on.
+
+The theorem `ptlf_attn_strided_covers_all` states that every pair belongs to a thread.
+
+The block sizes for inference come from `ptlf_infer_block_m` and `ptlf_infer_block_n`:
+
+| Instruction set | Tokens in a block | Rows in a block, `m7` or smaller | Rows in a block, `m9` |
+| :--- | ---: | ---: | ---: |
+| AMX, AVX-512, VNNI | 128 | 64 | 32 |
+| AVX2, NEON | 128 | 32 | 16 |
+| None of these | 64 | 16 | 16 |
 
 ### CPU kernels
 
@@ -171,12 +228,17 @@ Some models do not yet run correctly. Read the [limits of these measurements](be
 
 [ptlf-train](../../tools/ptlf-train/ptlf-train.cpp) trains every weight in a model. It includes:
 
-- forward and backward passes with the AMX or CUDA kernels
+- forward and backward passes with the CPU kernels or the CUDA kernels
+- matrix products on signed 8-bit values, worked through in blocks
 - AdamW, and SGD with momentum
 - optimizer state stored in `m7`
 - evaluation on held-out text
 - a loss target that stops training
 - `:::MLLOG` log lines in the MLPerf style
+
+The trainer keeps every weight as a 16-bit `PTLF16` code. For each matrix product, it converts both inputs to signed 8-bit values in temporary buffers. It does this when each matrix has 4 rows or more and the shared dimension is 32 or more. Smaller products use 16-bit values.
+
+The trainer works through each matrix product in blocks of 64 by 64. With no vector instructions, the blocks are 32 by 32. The rule is `ptlf_train_gemm_bpw` in [ptlf_train_cost.v](../ptlf-spec/ptlf_train_cost.v).
 
 The trainer works on weights in the transformed basis. It does not apply the inverse transform to weights or gradients during training. It applies it once when it saves the file.
 
