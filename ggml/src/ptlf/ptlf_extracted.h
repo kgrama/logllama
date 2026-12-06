@@ -2094,6 +2094,10 @@ PTLF_FINLINE int32_t ptlf_ext_iSA_SCALAR(void) {
   return INT32_C(0);
 }
 
+PTLF_FINLINE int32_t ptlf_ext_iSA_AVX2(void) {
+  return INT32_C(1);
+}
+
 PTLF_FINLINE int32_t ptlf_ext_iSA_AVX512(void) {
   return INT32_C(2);
 }
@@ -2386,6 +2390,38 @@ PTLF_FINLINE int32_t ptlf_ext_cost_pp_simplified_kbytes(int32_t n_layer, int32_t
   const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_simplified_bytes_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, nt, avg_kv), INT32_C(1000)));
   const int32_t tail = ptlf_ext_zdiv((((((nb_e * INT32_C(4)) + INT32_C(2)) + ptlf_ext_zdiv(ptlf_ext_cost_lmhead_8tok_staged_m3_m9_bytes(nv, nb_e), INT32_C(8))) + (nb_e * INT32_C(66))) + (nv * INT32_C(8))), INT32_C(1000));
   return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_isa_tok_tile(int32_t b, int32_t isa) {
+  if ((isa == ptlf_ext_iSA_AMX()) && (b == INT32_C(7))) {
+    return INT32_C(16);
+  } else {
+    if ((isa == ptlf_ext_iSA_AVX512()) || ((isa == ptlf_ext_iSA_VNNI()) || ((isa == ptlf_ext_iSA_NEON()) || (isa == ptlf_ext_iSA_I8MM())))) {
+      return INT32_C(4);
+    } else {
+      if (isa == ptlf_ext_iSA_AVX2()) {
+        return INT32_C(2);
+      } else {
+        return INT32_C(1);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_should_fuse_glu_pack(int32_t n_ff, int32_t has_cuda) {
+  if ((has_cuda == INT32_C(0)) && ((INT32_C(0) < n_ff) && (ptlf_ext_zmod(n_ff, INT32_C(32)) == INT32_C(0)))) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_should_fuse_gemm_res(int32_t has_post_norm, int32_t has_laurel, int32_t has_altup, int32_t has_bias, int32_t has_x_p16) {
+  if ((has_post_norm == INT32_C(0)) && ((has_laurel == INT32_C(0)) && ((has_altup == INT32_C(0)) && ((has_bias == INT32_C(0)) && (has_x_p16 == INT32_C(0)))))) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
 }
 
 #endif /* PTLF_EXTRACTED_H */

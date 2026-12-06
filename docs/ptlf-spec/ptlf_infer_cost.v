@@ -937,3 +937,33 @@ Definition cost_pp_simplified_kbytes (n_layer n_embd n_head n_head_kv head_dim n
   let lay    := Z.max 0 n_layer * (dense_layer_simplified_bytes_z n_embd n_head n_head_kv head_dim n_ff B nt avg_kv / 1000) in
   let tail   := (nb_e * 4 + 2 + cost_lmhead_8tok_staged_m3_m9_bytes nv nb_e / 8 + nb_e * 66 + nv * 8) / 1000 in
   emb + lay + tail.
+
+(* Coq-proved ISA register-capacity token tile selector and Rule 2 / Rule 3 fusion gates:
+   - AMX (8 16x16 tiles): 16 tokens
+   - AVX-512 / VNNI / NEON / i8mm (32 SIMD regs): 4 tokens (zero spill)
+   - AVX2 (16 YMM regs): 2 tokens (zero spill)
+   - Scalar: 1 token *)
+Definition ptlf_isa_tok_tile (B isa : Z) : Z :=
+  if andb (isa =? ISA_AMX) (B =? 7) then 16
+  else if orb (isa =? ISA_AVX512) (orb (isa =? ISA_VNNI) (orb (isa =? ISA_NEON) (isa =? ISA_I8MM))) then 4
+  else if isa =? ISA_AVX2 then 2
+  else 1.
+
+Definition ptlf_should_fuse_glu_pack (n_ff has_cuda : Z) : Z :=
+  if andb (has_cuda =? 0) (andb (0 <? n_ff) (n_ff mod 32 =? 0)) then 1 else 0.
+
+Definition ptlf_should_fuse_gemm_res (has_post_norm has_laurel has_altup has_bias has_x_p16 : Z) : Z :=
+  if andb (has_post_norm =? 0)
+     (andb (has_laurel =? 0)
+     (andb (has_altup =? 0)
+     (andb (has_bias =? 0) (has_x_p16 =? 0))))
+  then 1 else 0.
+
+Theorem ptlf_isa_tok_tile_bounds : forall B isa,
+  1 <= ptlf_isa_tok_tile B isa <= 16.
+Proof.
+  intros B isa. unfold ptlf_isa_tok_tile.
+  destruct (andb _ _); [lia |].
+  destruct (orb _ _); [lia |].
+  destruct (isa =? ISA_AVX2); lia.
+Qed.

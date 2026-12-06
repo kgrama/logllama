@@ -354,3 +354,36 @@ Proof.
   unfold ffn_glu_fused_tile4, ffn_glu_fused.
   apply ffn_glu_tile4_pairs_eq.
 Qed.
+
+(* Rule 2: Fused Gate + Up + SwiGLU/GeGLU + m7 pack (eliminates intermediate n_ff buffer) *)
+Definition ffn_glu_pack_fused (f : Z -> Z -> Z) (s : Z)
+    (Wg Wu : ptlf_quant_tensor) (x : ptlf_quant_act) : ptlf_quant_act :=
+  m7_pack (ffn_glu_fused_tile4 f s Wg Wu x).
+
+Theorem ffn_glu_pack_fused_eq : forall f s Wg Wu x,
+  ffn_glu_pack_fused f s Wg Wu x =
+  m7_pack (p16_vzip f (p16_scaled_mulmat s Wg x) (p16_scaled_mulmat s Wu x)).
+Proof.
+  intros f s Wg Wu x.
+  unfold ffn_glu_pack_fused.
+  rewrite ffn_glu_fused_tile4_eq, <- ffn_glu_fused_eq.
+  reflexivity.
+Qed.
+
+(* Rule 3: Fused GEMM + rotated residual add (eliminates delta_p16 buffer write/read) *)
+Definition gemm_res_add_fused (W : ptlf_quant_tensor) (x_in x_res : ptlf_quant_act) : ptlf_quant_act :=
+  m7_add x_res (m7_pack (ptlf_mulmat W x_in)).
+
+Theorem gemm_res_add_fused_has_dim : forall d W x_in x_res,
+  m7_has_dim d x_res ->
+  length (qten_rows W) = d ->
+  m7_has_dim d (gemm_res_add_fused W x_in x_res).
+Proof.
+  intros d W x_in x_res Hres Hlen.
+  unfold gemm_res_add_fused.
+  apply m7_add_has_dim; [exact Hres |].
+  rewrite <- Hlen.
+  unfold ptlf_mulmat.
+  rewrite <- (length_map (fun r => ptlf_mulmat_row (qten_bpw W) (qten_scale W) r x_in) (qten_rows W)).
+  apply m7_pack_has_dim.
+Qed.

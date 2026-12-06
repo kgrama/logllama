@@ -351,4 +351,7 @@ Extraction "ptlf_extracted.ml"
   cost_tg_simplified_kinsns
   cost_tg_simplified_kbytes
   cost_pp_simplified_kinsns
-  cost_pp_simplified_kbytes.
+  cost_pp_simplified_kbytes
+  ptlf_isa_tok_tile
+  ptlf_should_fuse_glu_pack
+  ptlf_should_fuse_gemm_res.
