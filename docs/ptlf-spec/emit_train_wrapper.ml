@@ -1075,51 +1075,78 @@ static inline void ptlf_p16_swiglu_bwd(
     }
 }
 
-/* Causal GQA attention forward saving probs[n_head, n_tokens, n_tokens] */
-static inline void ptlf_p16_causal_attn_fwd(
-        uint16_t * out, uint16_t * probs_out, const uint16_t * q, const uint16_t * k, const uint16_t * v,
+/* Causal GQA attention forward with Coq-proved sliding window + stop-grad Radix KV prefix */
+static inline void ptlf_p16_causal_attn_fwd_sw(
+        uint16_t * out, uint16_t * probs_out, size_t probs_stride,
+        const uint16_t * q, const uint16_t * k, const uint16_t * v,
+        const uint16_t * radix_k, const uint16_t * radix_v, size_t radix_len,
+        size_t attn_window,
         int n_head, int n_head_kv, int head_dim, uint16_t attn_scale, size_t n_tokens) {
     const int q_dim = n_head * head_dim;
     const int kv_dim = n_head_kv * head_dim;
     const int n_rep = n_head / n_head_kv;
-    memset(probs_out, 0, (size_t)n_head * n_tokens * n_tokens * sizeof(uint16_t));
+    const size_t r_len = (radix_k && radix_v && attn_window > 0) ? radix_len : 0;
+    memset(probs_out, 0, (size_t)n_head * n_tokens * probs_stride * sizeof(uint16_t));
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static)
 #endif
     for (int h = 0; h < n_head; ++h) {
         const int h_kv = h / n_rep;
-        uint16_t * ph_base = probs_out + (size_t)h * n_tokens * n_tokens;
-        uint16_t * tmp_c = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
+        uint16_t * ph_base = probs_out + (size_t)h * n_tokens * probs_stride;
+        uint16_t * tmp_c = (uint16_t *)malloc(probs_stride * sizeof(uint16_t));
         for (size_t t = 0; t < n_tokens; ++t) {
             const uint16_t * qt = q + t * (size_t)q_dim + (size_t)h * (size_t)head_dim;
-            uint16_t * pt = ph_base + t * n_tokens;
-            size_t len = t + 1;
-            for (size_t s = 0; s < len; ++s) {
-                const uint16_t * ks = k + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
-                pt[s] = p16_mul(attn_scale, ptlf_p16_dot_vec(qt, ks, (size_t)head_dim));
+            uint16_t * pt = ph_base + t * probs_stride;
+            const size_t sw_start = (size_t)ptlf_ext_ptlf_train_sw_start((int32_t)t, (int32_t)attn_window);
+            const size_t sw_len   = (size_t)ptlf_ext_ptlf_train_sw_len((int32_t)t, (int32_t)attn_window);
+            const size_t pfx_use  = (size_t)ptlf_ext_ptlf_train_radix_prefix_use((int32_t)t, (int32_t)attn_window, (int32_t)r_len);
+            const size_t tot_len  = pfx_use + sw_len;
+            const size_t r_off    = r_len - pfx_use;
+            for (size_t p = 0; p < pfx_use; ++p) {
+                const uint16_t * ks = radix_k + (r_off + p) * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
+                pt[p] = p16_mul(attn_scale, ptlf_p16_dot_vec(qt, ks, (size_t)head_dim));
             }
-            vk_softmax(pt, pt, len);
+            for (size_t j = 0; j < sw_len; ++j) {
+                const size_t s = sw_start + j;
+                const uint16_t * ks = k + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
+                pt[pfx_use + j] = p16_mul(attn_scale, ptlf_p16_dot_vec(qt, ks, (size_t)head_dim));
+            }
+            vk_softmax(pt, pt, tot_len);
             uint16_t * oh = out + t * (size_t)q_dim + (size_t)h * (size_t)head_dim;
             for (int i = 0; i < head_dim; ++i) {
-                for (size_t s = 0; s < len; ++s) {
-                    const uint16_t * vs = v + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
-                    tmp_c[s] = p16_mul(pt[s], vs[i]);
+                for (size_t p = 0; p < pfx_use; ++p) {
+                    const uint16_t * vs = radix_v + (r_off + p) * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
+                    tmp_c[p] = p16_mul(pt[p], vs[i]);
                 }
-                oh[i] = p16_sum_n(tmp_c, len);
+                for (size_t j = 0; j < sw_len; ++j) {
+                    const size_t s = sw_start + j;
+                    const uint16_t * vs = v + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
+                    tmp_c[pfx_use + j] = p16_mul(pt[pfx_use + j], vs[i]);
+                }
+                oh[i] = p16_sum_n(tmp_c, tot_len);
             }
         }
         free(tmp_c);
     }
 }
 
-/* Causal GQA attention backward (parallel over independent KV heads: zero race on dk/dv/dq) */
-static inline void ptlf_p16_causal_attn_bwd(
+static inline void ptlf_p16_causal_attn_fwd(
+        uint16_t * out, uint16_t * probs_out, const uint16_t * q, const uint16_t * k, const uint16_t * v,
+        int n_head, int n_head_kv, int head_dim, uint16_t attn_scale, size_t n_tokens) {
+    ptlf_p16_causal_attn_fwd_sw(out, probs_out, n_tokens, q, k, v, NULL, NULL, 0, 0, n_head, n_head_kv, head_dim, attn_scale, n_tokens);
+}
+
+/* Causal GQA attention backward with Coq-proved sliding window + stop-grad Radix KV prefix */
+static inline void ptlf_p16_causal_attn_bwd_sw(
         uint16_t * dq, uint16_t * dk, uint16_t * dv, const uint16_t * dout,
-        const uint16_t * q, const uint16_t * k, const uint16_t * v, const uint16_t * probs,
+        const uint16_t * q, const uint16_t * k, const uint16_t * v,
+        const uint16_t * radix_k, const uint16_t * radix_v, size_t radix_len,
+        const uint16_t * probs, size_t probs_stride, size_t attn_window,
         int n_head, int n_head_kv, int head_dim, uint16_t attn_scale, size_t n_tokens) {
     const int q_dim = n_head * head_dim;
     const int kv_dim = n_head_kv * head_dim;
     const int n_rep = n_head / n_head_kv;
+    const size_t r_len = (radix_k && radix_v && attn_window > 0) ? radix_len : 0;
     memset(dq, 0, n_tokens * (size_t)q_dim * sizeof(uint16_t));
     memset(dk, 0, n_tokens * (size_t)kv_dim * sizeof(uint16_t));
     memset(dv, 0, n_tokens * (size_t)kv_dim * sizeof(uint16_t));
@@ -1127,9 +1154,9 @@ static inline void ptlf_p16_causal_attn_bwd(
 #pragma omp parallel if(n_head_kv >= 2)
 #endif
     {
-    uint16_t * dprobs = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
-    uint16_t * dscore = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
-    uint16_t * tmp_pd = (uint16_t *)malloc(n_tokens * sizeof(uint16_t));
+    uint16_t * dprobs = (uint16_t *)malloc(probs_stride * sizeof(uint16_t));
+    uint16_t * dscore = (uint16_t *)malloc(probs_stride * sizeof(uint16_t));
+    uint16_t * tmp_pd = (uint16_t *)malloc(probs_stride * sizeof(uint16_t));
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
@@ -1137,30 +1164,48 @@ static inline void ptlf_p16_causal_attn_bwd(
         const int h_beg = h_kv * n_rep;
         const int h_end = (h_beg + n_rep < n_head) ? (h_beg + n_rep) : n_head;
         for (int h = h_beg; h < h_end; ++h) {
-            const uint16_t * ph_base = probs + (size_t)h * n_tokens * n_tokens;
+            const uint16_t * ph_base = probs + (size_t)h * n_tokens * probs_stride;
             for (size_t t = 0; t < n_tokens; ++t) {
                 const uint16_t * doh = dout + t * (size_t)q_dim + (size_t)h * (size_t)head_dim;
                 const uint16_t * qt  = q + t * (size_t)q_dim + (size_t)h * (size_t)head_dim;
-                const uint16_t * pt  = ph_base + t * n_tokens;
-                size_t len = t + 1;
-                for (size_t s = 0; s < len; ++s) {
+                const uint16_t * pt  = ph_base + t * probs_stride;
+                const size_t sw_start = (size_t)ptlf_ext_ptlf_train_sw_start((int32_t)t, (int32_t)attn_window);
+                const size_t sw_len   = (size_t)ptlf_ext_ptlf_train_sw_len((int32_t)t, (int32_t)attn_window);
+                const size_t pfx_use  = (size_t)ptlf_ext_ptlf_train_radix_prefix_use((int32_t)t, (int32_t)attn_window, (int32_t)r_len);
+                const size_t tot_len  = pfx_use + sw_len;
+                const size_t r_off    = r_len - pfx_use;
+                for (size_t p = 0; p < pfx_use; ++p) {
+                    const uint16_t * vs = radix_v + (r_off + p) * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
+                    dprobs[p] = ptlf_p16_dot_vec(doh, vs, (size_t)head_dim);
+                    tmp_pd[p] = p16_mul(pt[p], dprobs[p]);
+                }
+                for (size_t j = 0; j < sw_len; ++j) {
+                    const size_t s = sw_start + j;
                     const uint16_t * vs = v + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
                     uint16_t * dvs = dv + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
                     for (int i = 0; i < head_dim; ++i) {
-                        dvs[i] = p16_add(dvs[i], p16_mul(pt[s], doh[i]));
+                        dvs[i] = p16_add(dvs[i], p16_mul(pt[pfx_use + j], doh[i]));
                     }
-                    dprobs[s] = ptlf_p16_dot_vec(doh, vs, (size_t)head_dim);
-                    tmp_pd[s] = p16_mul(pt[s], dprobs[s]);
+                    dprobs[pfx_use + j] = ptlf_p16_dot_vec(doh, vs, (size_t)head_dim);
+                    tmp_pd[pfx_use + j] = p16_mul(pt[pfx_use + j], dprobs[pfx_use + j]);
                 }
-                uint16_t ds_t = p16_sum_n(tmp_pd, len);
-                for (size_t s = 0; s < len; ++s) {
-                    dscore[s] = p16_mul(attn_scale, p16_mul(pt[s], p16_sub(dprobs[s], ds_t)));
+                uint16_t ds_t = p16_sum_n(tmp_pd, tot_len);
+                for (size_t j = 0; j < tot_len; ++j) {
+                    dscore[j] = p16_mul(attn_scale, p16_mul(pt[j], p16_sub(dprobs[j], ds_t)));
                 }
                 uint16_t * dqt = dq + t * (size_t)q_dim + (size_t)h * (size_t)head_dim;
-                for (size_t s = 0; s < len; ++s) {
+                for (size_t p = 0; p < pfx_use; ++p) {
+                    const uint16_t * ks = radix_k + (r_off + p) * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
+                    uint16_t ds = dscore[p];
+                    for (int i = 0; i < head_dim; ++i) {
+                        dqt[i] = p16_add(dqt[i], p16_mul(ds, ks[i]));
+                    }
+                }
+                for (size_t j = 0; j < sw_len; ++j) {
+                    const size_t s = sw_start + j;
                     const uint16_t * ks = k + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
                     uint16_t * dks = dk + s * (size_t)kv_dim + (size_t)h_kv * (size_t)head_dim;
-                    uint16_t ds = dscore[s];
+                    uint16_t ds = dscore[pfx_use + j];
                     for (int i = 0; i < head_dim; ++i) {
                         dqt[i] = p16_add(dqt[i], p16_mul(ds, ks[i]));
                         dks[i] = p16_add(dks[i], p16_mul(ds, qt[i]));
@@ -1173,6 +1218,13 @@ static inline void ptlf_p16_causal_attn_bwd(
     free(dscore);
     free(tmp_pd);
     }
+}
+
+static inline void ptlf_p16_causal_attn_bwd(
+        uint16_t * dq, uint16_t * dk, uint16_t * dv, const uint16_t * dout,
+        const uint16_t * q, const uint16_t * k, const uint16_t * v, const uint16_t * probs,
+        int n_head, int n_head_kv, int head_dim, uint16_t attn_scale, size_t n_tokens) {
+    ptlf_p16_causal_attn_bwd_sw(dq, dk, dv, dout, q, k, v, NULL, NULL, 0, probs, n_tokens, 0, n_head, n_head_kv, head_dim, attn_scale, n_tokens);
 }
 
 /* Bias gradient: dbias[c] = sum_t dy[t, c] */
@@ -1756,6 +1808,10 @@ typedef struct {
     ptlf_train_param_t ssm_dt;
     ptlf_train_param_t ssm_a;
     ptlf_train_param_t ssm_norm;
+    uint16_t * radix_k;
+    uint16_t * radix_v;
+    size_t radix_len;
+    size_t radix_cap;
 } ptlf_train_layer_t;
 
 typedef struct {
@@ -1771,6 +1827,8 @@ typedef struct {
     uint16_t eps_p16;
     uint16_t attn_scale;
     int use_adamw;
+    size_t attn_window;
+    int use_radix_kv;
     int step;
     uint16_t b1_t;
     uint16_t b2_t;
@@ -2004,6 +2062,8 @@ static inline void ptlf_train_model_free(ptlf_train_model_t * tm) {
         ptlf_train_param_free(&d->ssm_dt);
         ptlf_train_param_free(&d->ssm_a);
         ptlf_train_param_free(&d->ssm_norm);
+        free(d->radix_k);
+        free(d->radix_v);
     }
     free(tm->layers);
     free(tm);
@@ -2256,9 +2316,17 @@ static inline uint16_t ptlf_train_step(
             ptlf_p16_rope_fwd_ex(ac->k_rope, k_pre, pos, tm->head_dim, tm->n_head_kv, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
             free(q_pre);
             free(k_pre);
-            ac->probs = (uint16_t *)malloc((size_t)tm->n_head * n_tokens * n_tokens * sizeof(uint16_t));
+            const size_t p_stride = (tm->attn_window > 0 && tm->attn_window < n_tokens) ? tm->attn_window : n_tokens;
+            ac->probs = (uint16_t *)malloc((size_t)tm->n_head * n_tokens * p_stride * sizeof(uint16_t));
             ac->attn_ctx = (uint16_t *)malloc(n_tokens * Q * sizeof(uint16_t));
-            ptlf_p16_causal_attn_fwd(ac->attn_ctx, ac->probs, ac->q_rope, ac->k_rope, ac->v, tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
+            ptlf_p16_causal_attn_fwd_sw(
+                ac->attn_ctx, ac->probs, p_stride,
+                ac->q_rope, ac->k_rope, ac->v,
+                (tm->use_radix_kv && lr != 0) ? ly->radix_k : NULL,
+                (tm->use_radix_kv && lr != 0) ? ly->radix_v : NULL,
+                (tm->use_radix_kv && lr != 0) ? ly->radix_len : 0,
+                tm->attn_window,
+                tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
             if (ly->wo.rotated) {
                 ptlf_had32_fwd_mat_inplace(ac->attn_ctx, n_tokens, Q);
             }
@@ -2713,7 +2781,31 @@ static inline uint16_t ptlf_train_step(
             }
             ptlf_p16_gemm_bwd_w(gbuf, dx, ac->attn_ctx, n_tokens, E, Q);
             ptlf_train_param_step(&ly->wo, gbuf, tm->use_adamw, lr, b1, b2, inv_1mb1t, inv_1mb2t, eps, wd);
-            ptlf_p16_causal_attn_bwd(d_qr, d_kr, d_v, d_ctx, ac->q_rope, ac->k_rope, ac->v, ac->probs, tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
+            const size_t p_stride_b = (tm->attn_window > 0 && tm->attn_window < n_tokens) ? tm->attn_window : n_tokens;
+            ptlf_p16_causal_attn_bwd_sw(
+                d_qr, d_kr, d_v, d_ctx, ac->q_rope, ac->k_rope, ac->v,
+                tm->use_radix_kv ? ly->radix_k : NULL,
+                tm->use_radix_kv ? ly->radix_v : NULL,
+                tm->use_radix_kv ? ly->radix_len : 0,
+                ac->probs, p_stride_b, tm->attn_window,
+                tm->n_head, tm->n_head_kv, tm->head_dim, tm->attn_scale, n_tokens);
+            if (tm->use_radix_kv && tm->attn_window > 0) {
+                const size_t carry = (size_t)ptlf_ext_ptlf_train_radix_carry_len((int32_t)n_tokens, (int32_t)tm->attn_window);
+                if (carry > 0) {
+                    if (carry > ly->radix_cap) {
+                        free(ly->radix_k);
+                        free(ly->radix_v);
+                        ly->radix_k = (uint16_t *)malloc(carry * KV * sizeof(uint16_t));
+                        ly->radix_v = (uint16_t *)malloc(carry * KV * sizeof(uint16_t));
+                        ly->radix_cap = (ly->radix_k && ly->radix_v) ? carry : 0;
+                    }
+                    if (ly->radix_cap >= carry) {
+                        memcpy(ly->radix_k, ac->k_rope + (n_tokens - carry) * KV, carry * KV * sizeof(uint16_t));
+                        memcpy(ly->radix_v, ac->v      + (n_tokens - carry) * KV, carry * KV * sizeof(uint16_t));
+                        ly->radix_len = carry;
+                    }
+                }
+            }
             ptlf_p16_rope_bwd_ex(d_q, d_qr, pos, tm->head_dim, tm->n_head, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
             ptlf_p16_rope_bwd_ex(d_k, d_kr, pos, tm->head_dim, tm->n_head_kv, tm->freq_base_p16, tm->rope_type, n_tokens, tm->rope_step, tm->sin_qtr);
             if (ly->attn_q_norm.w) {

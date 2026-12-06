@@ -370,5 +370,9 @@ Extraction "ptlf_extracted.ml"
   ptlf_train_block_m
   ptlf_train_block_n
   ptlf_train_gemm_bpw
+  ptlf_train_sw_start
+  ptlf_train_sw_len
+  ptlf_train_radix_carry_len
+  ptlf_train_radix_prefix_use
   cost_train_step_mins
   cost_train_step_mb.

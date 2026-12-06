@@ -83,7 +83,7 @@ static int ptlf_make_model_writable(const ptlf_packed_model_t * pm) {
 }
 
 static void print_usage(const char * prog) {
-    fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--save-out <out.gguf>] [--altup] [--altup-out <altup.gguf>] [--altup-streams N] [--mllog] [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
+    fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--save-out <out.gguf>] [--altup] [--altup-out <altup.gguf>] [--altup-streams N] [--window N] [--radix-kv] [--mllog] [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
 }
 
 static int ptlf_write_param_to_gguf(FILE * fp, struct gguf_context * gctx, size_t data_off, const char * name, const ptlf_train_param_t * p, std::vector<uint16_t> & row_buf) {
@@ -414,6 +414,8 @@ int main(int argc, char ** argv) {
     int eval_batches = 4;
     float target_loss = 0.0f;
     int use_mllog = 0;
+    int attn_window = 0;
+    int use_radix_kv = 0;
     uint64_t seed = 0;
     int has_seed = 0;
 
@@ -431,6 +433,8 @@ int main(int argc, char ** argv) {
         else if (arg == "--eval-batches" && i + 1 < argc) eval_batches = std::atoi(argv[++i]);
         else if (arg == "--target-loss" && i + 1 < argc) target_loss = std::strtof(argv[++i], nullptr);
         else if (arg == "--mllog") use_mllog = 1;
+        else if (arg == "--window" && i + 1 < argc) attn_window = std::atoi(argv[++i]);
+        else if (arg == "--radix-kv") use_radix_kv = 1;
         else if (arg == "--steps" && i + 1 < argc) steps = std::atoi(argv[++i]);
         else if (arg == "--seq" && i + 1 < argc) seq_len = std::atoi(argv[++i]);
         else if (arg == "--lr" && i + 1 < argc) lr = std::strtof(argv[++i], nullptr);
@@ -519,6 +523,8 @@ int main(int argc, char ** argv) {
 
     mllog_event(use_mllog, "init_start", "null");
     ptlf_train_model_t * tm = ptlf_train_model_from_packed_ex(pm, use_adamw, inplace);
+    tm->attn_window = (attn_window > 0) ? (size_t) attn_window : 0;
+    tm->use_radix_kv = (use_radix_kv != 0 && attn_window > 0) ? 1 : 0;
     const uint16_t lr_p16 = ptlf_encode_f64((double) lr);
     const uint16_t wd_p16 = wd > 0.0f ? ptlf_encode_f64((double) wd) : 0;
     mllog_event(use_mllog, "init_stop", "null");

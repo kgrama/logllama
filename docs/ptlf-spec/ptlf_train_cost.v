@@ -510,3 +510,65 @@ Definition cost_train_step_mb (n_layer n_embd n_head n_head_kv head_dim n_ff n_v
   let lay_misc := (n_head * (pairs * 6 + nt * head_dim * 20) + nt * n_ff * 16) / 1000000 in
   let head_c := train_lin_mb_z isa nt n_vocab n_embd use_adamw simp + (nt * n_vocab * 4) / 1000000 in
   Z.max 0 n_layer * (lay_lin + lay_misc) + head_c.
+
+(* --------------------------------------------------------------------- *)
+(* 4. Rule T6: Sliding-window causal attention + stop-grad Radix KV carry*)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_train_sw_start (t W : Z) : Z :=
+  if W <=? 0 then 0 else Z.max 0 (t - W + 1).
+
+Definition ptlf_train_sw_len (t W : Z) : Z :=
+  t - ptlf_train_sw_start t W + 1.
+
+Definition ptlf_train_radix_carry_len (n_prev W : Z) : Z :=
+  if W <=? 0 then 0 else Z.min (Z.max 0 n_prev) W.
+
+(* Number of prefix stop-gradient Radix KV tokens visible to token t under window W *)
+Definition ptlf_train_radix_prefix_use (t W carry : Z) : Z :=
+  if W <=? 0 then 0
+  else let need := W - (t + 1) in
+       if need <=? 0 then 0 else Z.min (Z.max 0 carry) need.
+
+Theorem ptlf_train_sw_bounds : forall t W,
+  0 <= t -> 0 < W ->
+  0 <= ptlf_train_sw_start t W <= t /\
+  1 <= ptlf_train_sw_len t W <= W.
+Proof.
+  intros t W Ht HW.
+  unfold ptlf_train_sw_len, ptlf_train_sw_start.
+  destruct (W <=? 0) eqn:H0; [apply Z.leb_le in H0; lia |].
+  lia.
+Qed.
+
+Theorem ptlf_train_radix_carry_bounded : forall n_prev W,
+  0 < W ->
+  0 <= ptlf_train_radix_carry_len n_prev W <= W.
+Proof.
+  intros n_prev W HW.
+  unfold ptlf_train_radix_carry_len.
+  destruct (W <=? 0) eqn:H0; [apply Z.leb_le in H0; lia |].
+  lia.
+Qed.
+
+Theorem ptlf_train_sw_total_keys_bounded : forall t W carry,
+  0 <= t -> 0 < W -> 0 <= carry <= W ->
+  ptlf_train_radix_prefix_use t W carry + ptlf_train_sw_len t W <= W.
+Proof.
+  intros t W carry Ht HW Hc.
+  unfold ptlf_train_radix_prefix_use, ptlf_train_sw_len, ptlf_train_sw_start.
+  destruct (W <=? 0) eqn:H0; [apply Z.leb_le in H0; lia |].
+  destruct (W - (t + 1) <=? 0) eqn:Hn.
+  - apply Z.leb_le in Hn. lia.
+  - apply Z.leb_gt in Hn. lia.
+Qed.
+
+Theorem ptlf_train_sw_strict_fewer_pairs : forall seq W,
+  0 < W -> 2 * W <= seq ->
+  seq * W < seq * (seq + 1) / 2.
+Proof.
+  intros seq W HW Hle.
+  assert (Hge : 2 * (seq * W + 1) <= seq * (seq + 1)) by nia.
+  apply Z.lt_le_trans with (m := seq * W + 1); [lia |].
+  apply Z.div_le_lower_bound; lia.
+Qed.
