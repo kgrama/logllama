@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost.
 
 Extraction Language OCaml.
 
@@ -354,4 +354,10 @@ Extraction "ptlf_extracted.ml"
   cost_pp_simplified_kbytes
   ptlf_isa_tok_tile
   ptlf_should_fuse_glu_pack
-  ptlf_should_fuse_gemm_res.
+  ptlf_should_fuse_gemm_res
+  (* Proved full-model training step cost model & Rules T4/T5 policies *)
+  ptlf_train_block_m
+  ptlf_train_block_n
+  ptlf_train_gemm_bpw
+  cost_train_step_mins
+  cost_train_step_mb.

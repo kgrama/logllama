@@ -1181,6 +1181,24 @@ static inline int32_t ptlf_q8_row1_i16_simd(
     return ptlf_ext_isa_hsum8_shr3_b8(tot);
 }
 
+static inline int32_t ptlf_q8_row1_i8_simd(
+        const int8_t * wi8_base, const int16_t * wrel_base, size_t blk_stride,
+        const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk) {
+    ptlf_isa_b8_t tot = ptlf_isa_b8_set1(0);
+    for (size_t b0 = 0; b0 < nb; b0 += 16) {
+        const size_t bend = (b0 + 16 < nb) ? (b0 + 16) : nb;
+        ptlf_isa_b8_t c = ptlf_isa_b8_set1(0);
+        for (size_t b = b0; b < bend; ++b) {
+            const int32_t sc = ptlf_ext_m_mulhrs_s16(wrel_base[b * blk_stride], xrel[b]);
+            c = ptlf_isa_mac1_i8_dispatch(
+                c, ptlf_isa_b32_loadu_i8(xi8 + b * 32),
+                ptlf_isa_b32_loadu_i8(wi8_base + b * blk_stride * 32), sc);
+        }
+        tot = ptlf_ext_isa_chunk_acc_b8(tot, c, sh_chunk);
+    }
+    return ptlf_ext_isa_hsum8_shr3_b8(tot);
+}
+
 /* =========================================================================
  * Polynomial uint32_t Fused GEMV / 2-Token GEMM Kernels ({m9, m7, m5, m3})
  * ========================================================================= */

@@ -254,8 +254,302 @@ static inline int ptlf_train_cuda_gemm(
 }
 #endif
 
-/* Unified Block-SIMD m9 training GEMM: dst[M, N] = A[M, K] * B[N, K]^T
- * Uses zero-padded 32-pt FWHT + m9 (+-511) + Q12 relative scales (train_zpad_srot_vdot). */
+/* Unified Block-SIMD training GEMM: dst[M, N] = A[M, K] * B[N, K]^T
+ * Uses Coq-proved Rules T4 (Bm x Bn L2 blocking) and T5 (m7 int8 GEMM across all ISAs). */
+static inline int ptlf_train_simd_gemm_m7(
+        uint16_t * dst, const uint16_t * A, const uint16_t * B,
+        size_t M, size_t N, size_t K, size_t blk_m, size_t blk_n) {
+    const size_t nb = (K + 31) / 32;
+    const size_t n_rows4 = (N / 4) * 4;
+    const size_t n_tiles = n_rows4 / 4;
+    const int sh_chunk7 = (int)ptlf_ext_m_q8_chunk_shift(7, (int32_t)nb);
+    const int sh_tot7 = sh_chunk7 + 3;
+    const int32_t had_off7 = ptlf_ext_m_q8_had_r_off(7);
+
+    int8_t   * a_i8  = (int8_t   *)malloc(M * nb * 32 * sizeof(int8_t));
+    int16_t  * a_rel = (int16_t  *)malloc(M * nb * sizeof(int16_t));
+    int16_t  * a_q   = (int16_t  *)malloc(M * sizeof(int16_t));
+    uint16_t * a_nz  = (uint16_t *)malloc(M * sizeof(uint16_t));
+    int8_t   * b_i8  = (int8_t   *)malloc(N * nb * 32 * sizeof(int8_t));
+    int16_t  * b_rel = (int16_t  *)malloc(N * nb * sizeof(int16_t));
+    int16_t  * b_q   = (int16_t  *)malloc(N * sizeof(int16_t));
+    uint16_t * b_nz  = (uint16_t *)malloc(N * sizeof(uint16_t));
+    if (!a_i8 || !a_rel || !a_q || !a_nz || !b_i8 || !b_rel || !b_q || !b_nz) {
+        free(a_i8); free(a_rel); free(a_q); free(a_nz);
+        free(b_i8); free(b_rel); free(b_q); free(b_nz);
+        return 0;
+    }
+
+#if defined(_OPENMP)
+#pragma omp parallel if(M >= 8)
+#endif
+    {
+    uint16_t sc_stk[256];
+    uint16_t * sc_heap = (nb > 256) ? (uint16_t *)malloc(nb * sizeof(uint16_t)) : NULL;
+    uint16_t * sc_row = sc_heap ? sc_heap : sc_stk;
+    int16_t tmp16[32];
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+    for (size_t m = 0; m < M; ++m) {
+        const uint16_t * a_row = A + m * K;
+        int8_t * dst_q = a_i8 + m * nb * 32;
+        for (size_t b = 0; b < nb; ++b) {
+            const size_t off = b * 32;
+            const size_t len = ((K - off) < 32) ? (K - off) : 32;
+            ptlf_zpad_rot32_to_m9_simd(tmp16, &sc_row[b], a_row + off, len);
+            ptlf_m9_to_i8_block_simd(dst_q + b * 32, tmp16);
+        }
+        ptlf_m9_compute_rel_scales_simd(a_rel + m * nb, &a_q[m], &a_nz[m], sc_row, nb);
+    }
+    free(sc_heap);
+    }
+
+#if defined(_OPENMP)
+#pragma omp parallel if(N >= 16)
+#endif
+    {
+    uint16_t sc_stk[256];
+    int16_t rel_stk[256];
+    uint16_t * sc_heap = (nb > 256) ? (uint16_t *)malloc(nb * sizeof(uint16_t)) : NULL;
+    int16_t * rel_heap = (nb > 256) ? (int16_t *)malloc(nb * sizeof(int16_t)) : NULL;
+    uint16_t * sc_row = sc_heap ? sc_heap : sc_stk;
+    int16_t * rel_row = rel_heap ? rel_heap : rel_stk;
+    int16_t tmp16[32];
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+    for (size_t n = 0; n < N; ++n) {
+        const uint16_t * b_row = B + n * K;
+        for (size_t b = 0; b < nb; ++b) {
+            const size_t off = b * 32;
+            const size_t len = ((K - off) < 32) ? (K - off) : 32;
+            const size_t blk_idx = (size_t)ptlf_ext_repack_blk_idx((int32_t)n_rows4, (int32_t)nb, (int32_t)n, (int32_t)b);
+            ptlf_zpad_rot32_to_m9_simd(tmp16, &sc_row[b], b_row + off, len);
+            ptlf_m9_to_i8_block_simd(b_i8 + blk_idx * 32, tmp16);
+        }
+        ptlf_m9_compute_rel_scales_simd(rel_row, &b_q[n], &b_nz[n], sc_row, nb);
+        for (size_t b = 0; b < nb; ++b) {
+            const size_t blk_idx = (size_t)ptlf_ext_repack_blk_idx((int32_t)n_rows4, (int32_t)nb, (int32_t)n, (int32_t)b);
+            b_rel[blk_idx] = rel_row[b];
+        }
+    }
+    free(sc_heap);
+    free(rel_heap);
+    }
+
+    size_t tile_start = 0;
+    const size_t m_panels16 = M / 16u;
+    const size_t n_panels16 = n_rows4 / 16u;
+    if (ptlf_isa_amx_available() && m_panels16 >= 1u && n_panels16 >= 1u) {
+        uint8_t * a_u8_all  = (uint8_t *)malloc(m_panels16 * nb * 512u);
+        int16_t * a_rel_all = (int16_t *)malloc(m_panels16 * nb * 16u * sizeof(int16_t));
+        if (a_u8_all && a_rel_all) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(m_panels16 >= 2u)
+#endif
+            for (size_t mp = 0; mp < m_panels16; ++mp) {
+                uint8_t * au_p = a_u8_all  + mp * nb * 512u;
+                int16_t * ar_p = a_rel_all + mp * nb * 16u;
+                for (int mi = 0; mi < 16; ++mi) {
+                    const size_t m = mp * 16u + (size_t)mi;
+                    const int8_t  * am_i8  = a_i8  + m * nb * 32u;
+                    const int16_t * am_rel = a_rel + m * nb;
+                    for (size_t b = 0; b < nb; ++b) {
+                        ptlf_isa_amx_u8_bias128_b32(au_p + b * 512u + (size_t)mi * 32u, am_i8 + b * 32u);
+                        ar_p[b * 16u + (size_t)mi] = a_nz[m] ? am_rel[b] : 0;
+                    }
+                }
+            }
+#if defined(_OPENMP)
+#pragma omp parallel if(n_panels16 >= 2u)
+#endif
+            {
+            int8_t  * b_amx   = (int8_t  *)malloc(nb * 512u);
+            int32_t * b_wsum  = (int32_t *)malloc(nb * 16u * sizeof(int32_t));
+            int16_t * b_rel16 = (int16_t *)malloc(nb * 16u * sizeof(int16_t));
+            if (b_amx && b_wsum && b_rel16) {
+#if defined(_OPENMP)
+#pragma omp for schedule(static)
+#endif
+                for (size_t np = 0; np < n_panels16; ++np) {
+                    const size_t n0 = np * 16u;
+                    for (size_t b = 0; b < nb; ++b) {
+                        const int8_t * bt0 = b_i8 + (n0 +  0u) * nb * 32u + b * 128u;
+                        const int8_t * bt1 = b_i8 + (n0 +  4u) * nb * 32u + b * 128u;
+                        const int8_t * bt2 = b_i8 + (n0 +  8u) * nb * 32u + b * 128u;
+                        const int8_t * bt3 = b_i8 + (n0 + 12u) * nb * 32u + b * 128u;
+                        for (size_t tg = 0; tg < 4u; ++tg) {
+                            memcpy(b_rel16 + b * 16u + tg * 4u, b_rel + (n0 + tg * 4u) * nb + b * 4u, 4u * sizeof(int16_t));
+                        }
+                        ptlf_isa_amx_pack_b16_k32(b_amx + b * 512u, b_wsum + b * 16u, bt0, bt1, bt2, bt3);
+                    }
+                    for (size_t mp = 0; mp < m_panels16; ++mp) {
+                        int32_t hsum16[16][16];
+                        ptlf_isa_amx_gemm_16x16(
+                            hsum16,
+                            a_u8_all + mp * nb * 512u, a_rel_all + mp * nb * 16u,
+                            b_amx, b_wsum, b_rel16, nb, sh_chunk7);
+                        for (int mi = 0; mi < 16; ++mi) {
+                            const size_t m = mp * 16u + (size_t)mi;
+                            uint16_t * dm = dst + m * N + n0;
+                            if (!a_nz[m]) {
+                                memset(dm, 0, 16u * sizeof(uint16_t));
+                                continue;
+                            }
+                            for (int ni = 0; ni < 16; ++ni) {
+                                const size_t nr = n0 + (size_t)ni;
+                                dm[ni] = b_nz[nr]
+                                    ? ptlf_m_q8_encode_hsum(hsum16[mi][ni], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                                    : 0;
+                            }
+                        }
+                    }
+                    for (size_t tg = 0; tg < 4u; ++tg) {
+                        const size_t nt = n0 + tg * 4u;
+                        const int8_t  * bw_tile = b_i8  + nt * nb * 32u;
+                        const int16_t * br_tile = b_rel + nt * nb;
+                        size_t m = m_panels16 * 16u;
+                        for (; m + 2 <= M; m += 2) {
+                            uint16_t * d0 = dst + m * N + nt;
+                            uint16_t * d1 = dst + (m + 1) * N + nt;
+                            if (!a_nz[m] && !a_nz[m + 1]) {
+                                memset(d0, 0, 4 * sizeof(uint16_t));
+                                memset(d1, 0, 4 * sizeof(uint16_t));
+                                continue;
+                            }
+                            int32_t hsum[2][4];
+                            ptlf_q8_tile4x2_raw_i8_simd(
+                                hsum, bw_tile, br_tile,
+                                a_i8 + m * nb * 32, a_rel + m * nb,
+                                a_i8 + (m + 1) * nb * 32, a_rel + (m + 1) * nb,
+                                nb, sh_chunk7);
+                            for (int ri = 0; ri < 4; ++ri) {
+                                const size_t nr = nt + (size_t)ri;
+                                d0[ri] = (a_nz[m] && b_nz[nr])
+                                    ? ptlf_m_q8_encode_hsum(hsum[0][ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                                    : 0;
+                                d1[ri] = (a_nz[m + 1] && b_nz[nr])
+                                    ? ptlf_m_q8_encode_hsum(hsum[1][ri], ((int32_t)a_q[m + 1] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                                    : 0;
+                            }
+                        }
+                        for (; m < M; ++m) {
+                            uint16_t * d0 = dst + m * N + nt;
+                            if (!a_nz[m]) {
+                                memset(d0, 0, 4 * sizeof(uint16_t));
+                                continue;
+                            }
+                            int32_t hsum4[4];
+                            ptlf_q8_tile4x1_raw_i8_simd(
+                                hsum4, bw_tile, br_tile,
+                                a_i8 + m * nb * 32, a_rel + m * nb,
+                                nb, sh_chunk7);
+                            for (int ri = 0; ri < 4; ++ri) {
+                                const size_t nr = nt + (size_t)ri;
+                                d0[ri] = b_nz[nr]
+                                    ? ptlf_m_q8_encode_hsum(hsum4[ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                                    : 0;
+                            }
+                        }
+                    }
+                }
+            }
+            free(b_rel16); free(b_wsum); free(b_amx);
+            }
+            tile_start = n_panels16 * 4u;
+        }
+        free(a_rel_all); free(a_u8_all);
+    }
+
+    if (tile_start < n_tiles) {
+        const size_t tile_blk_n = (blk_n >= 4u) ? (blk_n / 4u) : 1u;
+        const size_t rem_tiles = n_tiles - tile_start;
+        const size_t n_mb = (M + blk_m - 1u) / blk_m;
+        const size_t n_nb = (rem_tiles + tile_blk_n - 1u) / tile_blk_n;
+        const size_t n_blocks = n_mb * n_nb;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(n_blocks >= 2u)
+#endif
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+            const size_t mb = blk / n_nb;
+            const size_t nb_idx = blk % n_nb;
+            const size_t m_beg = mb * blk_m;
+            const size_t m_end = (m_beg + blk_m < M) ? (m_beg + blk_m) : M;
+            const size_t t_beg = tile_start + nb_idx * tile_blk_n;
+            const size_t t_end = (t_beg + tile_blk_n < n_tiles) ? (t_beg + tile_blk_n) : n_tiles;
+            for (size_t tile = t_beg; tile < t_end; ++tile) {
+                const size_t n0 = tile * 4u;
+                const int8_t  * bw_tile = b_i8  + n0 * nb * 32u;
+                const int16_t * br_tile = b_rel + n0 * nb;
+                size_t m = m_beg;
+                for (; m + 2u <= m_end; m += 2u) {
+                    uint16_t * d0 = dst + m * N + n0;
+                    uint16_t * d1 = dst + (m + 1u) * N + n0;
+                    if (!a_nz[m] && !a_nz[m + 1u]) {
+                        memset(d0, 0, 4 * sizeof(uint16_t));
+                        memset(d1, 0, 4 * sizeof(uint16_t));
+                        continue;
+                    }
+                    int32_t hsum[2][4];
+                    ptlf_q8_tile4x2_raw_i8_simd(
+                        hsum, bw_tile, br_tile,
+                        a_i8 + m * nb * 32u, a_rel + m * nb,
+                        a_i8 + (m + 1u) * nb * 32u, a_rel + (m + 1u) * nb,
+                        nb, sh_chunk7);
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const size_t nr = n0 + (size_t)ri;
+                        d0[ri] = (a_nz[m] && b_nz[nr])
+                            ? ptlf_m_q8_encode_hsum(hsum[0][ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                            : 0;
+                        d1[ri] = (a_nz[m + 1u] && b_nz[nr])
+                            ? ptlf_m_q8_encode_hsum(hsum[1][ri], ((int32_t)a_q[m + 1u] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                            : 0;
+                    }
+                }
+                for (; m < m_end; ++m) {
+                    uint16_t * d0 = dst + m * N + n0;
+                    if (!a_nz[m]) {
+                        memset(d0, 0, 4 * sizeof(uint16_t));
+                        continue;
+                    }
+                    int32_t hsum4[4];
+                    ptlf_q8_tile4x1_raw_i8_simd(
+                        hsum4, bw_tile, br_tile,
+                        a_i8 + m * nb * 32u, a_rel + m * nb,
+                        nb, sh_chunk7);
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const size_t nr = n0 + (size_t)ri;
+                        d0[ri] = b_nz[nr]
+                            ? ptlf_m_q8_encode_hsum(hsum4[ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
+                            : 0;
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t n = n_rows4; n < N; ++n) {
+        const int8_t  * bw_row = b_i8  + n * nb * 32u;
+        const int16_t * br_row = b_rel + n * nb;
+        for (size_t m = 0; m < M; ++m) {
+            if (!a_nz[m] || !b_nz[n]) {
+                dst[m * N + n] = 0;
+            } else {
+                int32_t hsum = ptlf_q8_row1_i8_simd(
+                    bw_row, br_row, 1u,
+                    a_i8 + m * nb * 32u, a_rel + m * nb, nb, sh_chunk7);
+                dst[m * N + n] = ptlf_m_q8_encode_hsum(
+                    hsum, ((int32_t)a_q[m] + (int32_t)b_q[n]) * 256 + had_off7, sh_tot7);
+            }
+        }
+    }
+
+    free(a_i8); free(a_rel); free(a_q); free(a_nz);
+    free(b_i8); free(b_rel); free(b_q); free(b_nz);
+    return 1;
+}
+
 static inline int ptlf_train_simd_gemm(
         uint16_t * dst, const uint16_t * A, const uint16_t * B,
         size_t M, size_t N, size_t K) {
@@ -268,6 +562,12 @@ static inline int ptlf_train_simd_gemm(
     }
     if (ptlf_train_cuda_gemm(dst, A, B, M, N, K)) {
         return 1;
+    }
+    const int32_t isa_id = ptlf_isa_active_id();
+    const size_t blk_m = (size_t)ptlf_ext_ptlf_train_block_m(isa_id);
+    const size_t blk_n = (size_t)ptlf_ext_ptlf_train_block_n(isa_id);
+    if (ptlf_ext_ptlf_train_gemm_bpw(isa_id, (int32_t)M, (int32_t)N, (int32_t)K) <= 7) {
+        return ptlf_train_simd_gemm_m7(dst, A, B, M, N, K, blk_m, blk_n);
     }
     const size_t nb = (K + 31) / 32;
     const size_t n_rows4 = (N / 4) * 4;
@@ -344,186 +644,68 @@ static inline int ptlf_train_simd_gemm(
     free(rel_heap);
     }
 
-    size_t tile_start = 0;
-    const size_t m_panels16 = M / 16u;
-    const size_t n_panels16 = n_rows4 / 16u;
-    if (ptlf_isa_amx_available() && m_panels16 >= 1u && n_panels16 >= 1u) {
-        const int sh_chunk7 = (int)ptlf_ext_m_q8_chunk_shift(7, (int32_t)nb);
-        const int sh_tot7 = sh_chunk7 + 3;
-        const int32_t had_off7 = ptlf_ext_m_q8_had_r_off(7);
-        uint8_t * a_u8_all  = (uint8_t *)malloc(m_panels16 * nb * 512u);
-        int16_t * a_rel_all = (int16_t *)malloc(m_panels16 * nb * 16u * sizeof(int16_t));
-        if (a_u8_all && a_rel_all) {
+    if (n_tiles > 0u) {
+        const size_t tile_blk_n = (blk_n >= 4u) ? (blk_n / 4u) : 1u;
+        const size_t n_mb = (M + blk_m - 1u) / blk_m;
+        const size_t n_nb = (n_tiles + tile_blk_n - 1u) / tile_blk_n;
+        const size_t n_blocks = n_mb * n_nb;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(m_panels16 >= 2u)
+#pragma omp parallel for schedule(static) if(n_blocks >= 2u)
 #endif
-            for (size_t mp = 0; mp < m_panels16; ++mp) {
-                uint8_t * au_p = a_u8_all  + mp * nb * 512u;
-                int16_t * ar_p = a_rel_all + mp * nb * 16u;
-                for (int mi = 0; mi < 16; ++mi) {
-                    const size_t m = mp * 16u + (size_t)mi;
-                    const int16_t * am_i16 = a_i16 + m * nb * 32u;
-                    const int16_t * am_rel = a_rel + m * nb;
-                    for (size_t b = 0; b < nb; ++b) {
-                        int8_t tmp8[32];
-                        ptlf_m9_to_i8_block_simd(tmp8, am_i16 + b * 32u);
-                        ptlf_isa_amx_u8_bias128_b32(au_p + b * 512u + (size_t)mi * 32u, tmp8);
-                        ar_p[b * 16u + (size_t)mi] = a_nz[m] ? am_rel[b] : 0;
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+            const size_t mb = blk / n_nb;
+            const size_t nb_idx = blk % n_nb;
+            const size_t m_beg = mb * blk_m;
+            const size_t m_end = (m_beg + blk_m < M) ? (m_beg + blk_m) : M;
+            const size_t t_beg = nb_idx * tile_blk_n;
+            const size_t t_end = (t_beg + tile_blk_n < n_tiles) ? (t_beg + tile_blk_n) : n_tiles;
+            for (size_t tile = t_beg; tile < t_end; ++tile) {
+                const size_t n0 = tile * 4u;
+                const int16_t * bw_tile = b_i16 + n0 * nb * 32u;
+                const int16_t * br_tile = b_rel + n0 * nb;
+                size_t m = m_beg;
+                for (; m + 2u <= m_end; m += 2u) {
+                    uint16_t * d0 = dst + m * N + n0;
+                    uint16_t * d1 = dst + (m + 1u) * N + n0;
+                    if (!a_nz[m] && !a_nz[m + 1u]) {
+                        memset(d0, 0, 4 * sizeof(uint16_t));
+                        memset(d1, 0, 4 * sizeof(uint16_t));
+                        continue;
+                    }
+                    int32_t hsum[2][4];
+                    ptlf_q8_tile4x2_raw_i16_simd(
+                        hsum, 9, bw_tile, br_tile,
+                        a_i16 + m * nb * 32u, a_rel + m * nb,
+                        a_i16 + (m + 1u) * nb * 32u, a_rel + (m + 1u) * nb,
+                        nb, sh_chunk);
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const size_t nr = n0 + (size_t)ri;
+                        d0[ri] = (a_nz[m] && b_nz[nr])
+                            ? ptlf_m_q8_encode_hsum(hsum[0][ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
+                            : 0;
+                        d1[ri] = (a_nz[m + 1u] && b_nz[nr])
+                            ? ptlf_m_q8_encode_hsum(hsum[1][ri], ((int32_t)a_q[m + 1u] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
+                            : 0;
                     }
                 }
-            }
-#if defined(_OPENMP)
-#pragma omp parallel if(n_panels16 >= 2u)
-#endif
-            {
-            int8_t  * b_amx   = (int8_t  *)malloc(nb * 512u);
-            int32_t * b_wsum  = (int32_t *)malloc(nb * 16u * sizeof(int32_t));
-            int16_t * b_rel16 = (int16_t *)malloc(nb * 16u * sizeof(int16_t));
-            if (b_amx && b_wsum && b_rel16) {
-#if defined(_OPENMP)
-#pragma omp for schedule(static)
-#endif
-                for (size_t np = 0; np < n_panels16; ++np) {
-                    const size_t n0 = np * 16u;
-                    for (size_t b = 0; b < nb; ++b) {
-                        int8_t bt8[16][32];
-                        for (size_t tg = 0; tg < 4u; ++tg) {
-                            const int16_t * bw_t = b_i16 + (n0 + tg * 4u) * nb * 32u + b * 128u;
-                            for (size_t ri = 0; ri < 4u; ++ri) {
-                                ptlf_m9_to_i8_block_simd(bt8[tg * 4u + ri], bw_t + ri * 32u);
-                            }
-                            memcpy(b_rel16 + b * 16u + tg * 4u, b_rel + (n0 + tg * 4u) * nb + b * 4u, 4u * sizeof(int16_t));
-                        }
-                        ptlf_isa_amx_pack_b16_k32(
-                            b_amx + b * 512u, b_wsum + b * 16u,
-                            bt8[0], bt8[4], bt8[8], bt8[12]);
+                for (; m < m_end; ++m) {
+                    uint16_t * d0 = dst + m * N + n0;
+                    if (!a_nz[m]) {
+                        memset(d0, 0, 4 * sizeof(uint16_t));
+                        continue;
                     }
-                    for (size_t mp = 0; mp < m_panels16; ++mp) {
-                        int32_t hsum16[16][16];
-                        ptlf_isa_amx_gemm_16x16(
-                            hsum16,
-                            a_u8_all + mp * nb * 512u, a_rel_all + mp * nb * 16u,
-                            b_amx, b_wsum, b_rel16, nb, sh_chunk7);
-                        for (int mi = 0; mi < 16; ++mi) {
-                            const size_t m = mp * 16u + (size_t)mi;
-                            uint16_t * dm = dst + m * N + n0;
-                            if (!a_nz[m]) {
-                                memset(dm, 0, 16u * sizeof(uint16_t));
-                                continue;
-                            }
-                            for (int ni = 0; ni < 16; ++ni) {
-                                const size_t nr = n0 + (size_t)ni;
-                                dm[ni] = b_nz[nr]
-                                    ? ptlf_m_q8_encode_hsum(hsum16[mi][ni], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off7, sh_tot7)
-                                    : 0;
-                            }
-                        }
-                    }
-                    for (size_t tg = 0; tg < 4u; ++tg) {
-                        const size_t nt = n0 + tg * 4u;
-                        const int16_t * bw_tile = b_i16 + nt * nb * 32u;
-                        const int16_t * br_tile = b_rel + nt * nb;
-                        size_t m = m_panels16 * 16u;
-                        for (; m + 2 <= M; m += 2) {
-                            uint16_t * d0 = dst + m * N + nt;
-                            uint16_t * d1 = dst + (m + 1) * N + nt;
-                            if (!a_nz[m] && !a_nz[m + 1]) {
-                                memset(d0, 0, 4 * sizeof(uint16_t));
-                                memset(d1, 0, 4 * sizeof(uint16_t));
-                                continue;
-                            }
-                            int32_t hsum[2][4];
-                            ptlf_q8_tile4x2_raw_i16_simd(
-                                hsum, 9, bw_tile, br_tile,
-                                a_i16 + m * nb * 32, a_rel + m * nb,
-                                a_i16 + (m + 1) * nb * 32, a_rel + (m + 1) * nb,
-                                nb, sh_chunk);
-                            for (int ri = 0; ri < 4; ++ri) {
-                                const size_t nr = nt + (size_t)ri;
-                                d0[ri] = (a_nz[m] && b_nz[nr])
-                                    ? ptlf_m_q8_encode_hsum(hsum[0][ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
-                                    : 0;
-                                d1[ri] = (a_nz[m + 1] && b_nz[nr])
-                                    ? ptlf_m_q8_encode_hsum(hsum[1][ri], ((int32_t)a_q[m + 1] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
-                                    : 0;
-                            }
-                        }
-                        for (; m < M; ++m) {
-                            uint16_t * d0 = dst + m * N + nt;
-                            if (!a_nz[m]) {
-                                memset(d0, 0, 4 * sizeof(uint16_t));
-                                continue;
-                            }
-                            int32_t hsum4[4];
-                            ptlf_q8_tile4x1_raw_i16_simd(
-                                hsum4, 9, bw_tile, br_tile,
-                                a_i16 + m * nb * 32, a_rel + m * nb,
-                                nb, sh_chunk);
-                            for (int ri = 0; ri < 4; ++ri) {
-                                const size_t nr = nt + (size_t)ri;
-                                d0[ri] = b_nz[nr]
-                                    ? ptlf_m_q8_encode_hsum(hsum4[ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
-                                    : 0;
-                            }
-                        }
+                    int32_t hsum4[4];
+                    ptlf_q8_tile4x1_raw_i16_simd(
+                        hsum4, 9, bw_tile, br_tile,
+                        a_i16 + m * nb * 32u, a_rel + m * nb,
+                        nb, sh_chunk);
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const size_t nr = n0 + (size_t)ri;
+                        d0[ri] = b_nz[nr]
+                            ? ptlf_m_q8_encode_hsum(hsum4[ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
+                            : 0;
                     }
                 }
-            }
-            free(b_rel16); free(b_wsum); free(b_amx);
-            }
-            tile_start = n_panels16 * 4u;
-        }
-        free(a_rel_all); free(a_u8_all);
-    }
-
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if((n_tiles - tile_start) >= 4)
-#endif
-    for (size_t tile = tile_start; tile < n_tiles; ++tile) {
-        const size_t n0 = tile * 4;
-        const int16_t * bw_tile = b_i16 + n0 * nb * 32;
-        const int16_t * br_tile = b_rel + n0 * nb;
-        size_t m = 0;
-        for (; m + 2 <= M; m += 2) {
-            uint16_t * d0 = dst + m * N + n0;
-            uint16_t * d1 = dst + (m + 1) * N + n0;
-            if (!a_nz[m] && !a_nz[m + 1]) {
-                memset(d0, 0, 4 * sizeof(uint16_t));
-                memset(d1, 0, 4 * sizeof(uint16_t));
-                continue;
-            }
-            int32_t hsum[2][4];
-            ptlf_q8_tile4x2_raw_i16_simd(
-                hsum, 9, bw_tile, br_tile,
-                a_i16 + m * nb * 32, a_rel + m * nb,
-                a_i16 + (m + 1) * nb * 32, a_rel + (m + 1) * nb,
-                nb, sh_chunk);
-            for (int ri = 0; ri < 4; ++ri) {
-                const size_t nr = n0 + (size_t)ri;
-                d0[ri] = (a_nz[m] && b_nz[nr])
-                    ? ptlf_m_q8_encode_hsum(hsum[0][ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
-                    : 0;
-                d1[ri] = (a_nz[m + 1] && b_nz[nr])
-                    ? ptlf_m_q8_encode_hsum(hsum[1][ri], ((int32_t)a_q[m + 1] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
-                    : 0;
-            }
-        }
-        for (; m < M; ++m) {
-            uint16_t * d0 = dst + m * N + n0;
-            if (!a_nz[m]) {
-                memset(d0, 0, 4 * sizeof(uint16_t));
-                continue;
-            }
-            int32_t hsum4[4];
-            ptlf_q8_tile4x1_raw_i16_simd(
-                hsum4, 9, bw_tile, br_tile,
-                a_i16 + m * nb * 32, a_rel + m * nb,
-                nb, sh_chunk);
-            for (int ri = 0; ri < 4; ++ri) {
-                const size_t nr = n0 + (size_t)ri;
-                d0[ri] = b_nz[nr]
-                    ? ptlf_m_q8_encode_hsum(hsum4[ri], ((int32_t)a_q[m] + (int32_t)b_q[nr]) * 256 + had_off9, sh_tot)
-                    : 0;
             }
         }
     }

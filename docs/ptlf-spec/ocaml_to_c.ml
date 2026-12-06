@@ -1201,6 +1201,24 @@ PTLF_FINLINE int ptlf_isa_amx_available(void) {
   return (ptlf_isa_x86_caps() & 4) != 0;
 }
 
+/* Active ISA ID matching Coq ISA_* constants:
+ * 0=Scalar, 1=AVX2, 2=AVX512, 3=VNNI, 4=AMX, 5=NEON, 6=i8mm */
+PTLF_FINLINE int32_t ptlf_isa_active_id(void) {
+  if (ptlf_isa_amx_available()) return 4;
+  if (ptlf_isa_has_vnni()) return 3;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  return 2;
+#elif defined(__AVX2__)
+  return 1;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+  return ptlf_isa_has_i8mm() ? 6 : 5;
+#elif defined(__ARM_NEON)
+  return 5;
+#else
+  return 0;
+#endif
+}
+
 PTLF_FINLINE int32_t ptlf_isa_dot8_bytes(const int8_t * a, const int8_t * b) {
   int32_t s = 0;
   for (int k = 0; k < 8; ++k) s += (int32_t)a[k] * (int32_t)b[k];

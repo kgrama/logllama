@@ -69,6 +69,8 @@ The sign mask is `0x87777888`. It has 16 bits set. With this mask, a block of 32
 
 The definitions are in [ptlf_pure_log.v](../ptlf-spec/ptlf_pure_log.v) and [ptlf_loader.v](../ptlf-spec/ptlf_loader.v).
 
+For what the proofs establish about the format, read [properties of the PTLF16 number system](number-system.md).
+
 ## Implemented features
 
 ### Inference
@@ -176,4 +178,6 @@ Some models do not yet run correctly. Read the [limits of these measurements](be
 - a loss target that stops training
 - `:::MLLOG` log lines in the MLPerf style
 
-The trainer works on weights in the transformed basis. It does not apply the inverse transform to weights or gradients.
+The trainer works on weights in the transformed basis. It does not apply the inverse transform to weights or gradients during training. It applies it once when it saves the file.
+
+For the steps to train a model, read [how to train a PTLF16 model](training.md).

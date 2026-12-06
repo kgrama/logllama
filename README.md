@@ -93,13 +93,17 @@ You need CMake and a C++ compiler.
 
 To run at 16 bits, set `PTLF_BPW=0`. To run at 4 bits, set `PTLF_BPW=3`.
 
-For all the options, including training and running on a graphics card, read [how to convert, run and train PTLF16 models](docs/ptlf/usage.md).
+For all the options, including running on a graphics card, read [how to convert, run and train PTLF16 models](docs/ptlf/usage.md).
+
+To train a model, read [how to train a PTLF16 model](docs/ptlf/training.md).
 
 ## Find the details
 
 Measured accuracy, speed and training cost are in the [PTLF16 benchmarks and limits](docs/ptlf/benchmarks.md). The measurements use small samples, and that page lists what is not yet working.
 
 The layout of each number format, and the list of kernels and model features, are in [PTLF16 workflow, formats and implemented features](docs/ptlf/implementation.md).
+
+The properties of the number system, and what the proofs say about them, are in [properties of the PTLF16 number system](docs/ptlf/number-system.md).
 
 The reasoning behind the format is in the [PTLF technical paper (PDF, 270KB)](docs/ptlf-paper/ptlf_arxiv_v2.pdf).
 

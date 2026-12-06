@@ -118,10 +118,12 @@ The graphics card runs the matrix products and the AdamW update in training. It 
 | `--target-loss <float>` | Stops when the loss is at or below this value. It uses the held-out loss if you set `--eval-file`, and the training loss if not. |
 | `--mllog` | Prints `:::MLLOG` events. |
 | `--save-out <path>` | Writes the trained `PTLF16` file. |
-| `--altup` | Writes an AltUp session checkpoint when training reaches the target. |
+| `--altup` | Writes an AltUp session checkpoint when training reaches the target, or when you set no target. |
 | `--altup-out <path>` | Sets the path of the AltUp checkpoint. It turns on `--altup`. |
 | `--altup-streams <N>` | Sets the AltUp stream count, from 2 to 8. The default is 4. It turns on `--altup`. |
 | `-t <N>` | Sets the thread count. On a CPU with AMX, use the physical core count. |
+
+For the steps from preparing data to checking the result, read [how to train a PTLF16 model](training.md).
 
 `ptlf-train` has no learning-rate warmup and no gradient clipping. Read the [limits of the training measurements](benchmarks.md#limits-of-these-measurements) before you choose a learning rate.
 
