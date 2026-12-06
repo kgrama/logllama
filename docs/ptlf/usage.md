@@ -125,8 +125,7 @@ The graphics card runs the matrix products and the AdamW update in training. It 
 
 For the steps from preparing data to checking the result, read [how to train a PTLF16 model](training.md).
 
-`ptlf-train` has no learning-rate warmup and no gradient clipping. Read the [limits of the training measurements](benchmarks.md#limits-of-these-measurements) before you choose a learning rate.
-
+`ptlf-train` has no learning-rate warmup and no gradient clipping.
 ## Check the proofs and regenerate the C headers
 
 You need `rocq`, `ocamlopt` with `compiler-libs`, `gcc` and `g++`. If `clang` is installed, the script also checks the ARM build.

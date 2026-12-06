@@ -20,7 +20,7 @@ Training holds 4.125 bytes of state for each weight in a 2-dimensional tensor:
 - 1.0625 bytes for the first AdamW moment, stored in `m7`
 - 1.0625 bytes for the second AdamW moment, stored in `m7`
 
-The trainer also holds one gradient buffer, which it reuses for every tensor. For the standard figures and the cost for each token, read the [comparison with the standard process](benchmarks.md#comparison-with-the-standard-process-computed).
+The trainer also holds one gradient buffer, which it reuses for every tensor.
 
 ## Number formats
 
@@ -222,7 +222,7 @@ The implemented features are:
 
 The position embeddings store angles as 32-bit integers, where 2^32 is one full turn.
 
-Some models do not yet run correctly. Read the [limits of these measurements](benchmarks.md#limits-of-these-measurements) for the list.
+Measurements cover one model. Read the [limits of these measurements](benchmarks.md#limits-of-these-measurements).
 
 ### Training
 

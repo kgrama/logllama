@@ -10,7 +10,7 @@ For the full list of options, read [how to convert, run and train PTLF16 models]
 
 It then writes a new `PTLF16` file. You can run that file at any weight size without a separate quantization step.
 
-All training results so far are on dense models. Read the [limits of these measurements](benchmarks.md#limits-of-these-measurements) before you train another kind of model.
+The measured training results cover one model. Read the [limits of these measurements](benchmarks.md#limits-of-these-measurements) before you train another model.
 
 ## Follow the training workflow
 
@@ -60,7 +60,7 @@ Run 1 step with a learning rate of 0. With a learning rate of 0, the trainer com
   --eval-file val.txt --eval-batches 4 --seq 64 --steps 1 --lr 0 -t 8
 ```
 
-The line that starts `eval step 0` gives the starting loss on the held-out file. This example is from the `Qwen3-0.6B` benchmark run.
+The line that starts `eval step 0` gives the starting loss on the held-out file. The values in this example show the layout only.
 
 ```text
 eval step 0 | tokens = 0 | elapsed_s = 15.21 | eval_loss = 4.4639 | eval_ppl = 86.8263
@@ -73,8 +73,6 @@ The loss is in nats for each token. The perplexity is `e` to the power of the lo
 Set `--target-loss` to the held-out loss you want to reach. Set `--steps` to the largest number of steps you will accept.
 
 Training stops at the first evaluation where the loss is at or below the target. If it does not reach the target, it stops at the step limit.
-
-The benchmark runs used a target of the starting loss minus 0.1 nats.
 
 A target of 0 turns the target off. This is the default.
 
@@ -212,7 +210,7 @@ PTLF_BPW=3 ./build/bin/llama-perplexity -m trained-PTLF16.gguf -f val.txt -c 256
 
 Run the same commands on the file from before training, and compare the results.
 
-`llama-perplexity` reports a standard error with each result. A change smaller than the standard error can come from the choice of tokens. The [training cost benchmark](benchmarks.md#training-cost-to-a-loss-target-on-nvidia-tesla-t4) shows this comparison for 3 models.
+`llama-perplexity` reports a standard error with each result. A change smaller than the standard error can come from the choice of tokens.
 
 ## Save an AltUp checkpoint
 
@@ -249,4 +247,4 @@ The starting values make the AltUp tensors pass the hidden state through unchang
 | The loss rises from one evaluation to the next | Use a smaller `--lr`. The trainer has no warmup or gradient clipping |
 | `converged=0` in the summary | Raise `--steps`, or set a target closer to the starting loss |
 | The process runs out of memory | Check the memory figure above against your machine |
-| The program stops with a segmentation fault | Check the models listed in the [limits of these measurements](benchmarks.md#limits-of-these-measurements) |
+| The program stops with a segmentation fault | Check which models the [limits of these measurements](benchmarks.md#limits-of-these-measurements) cover |

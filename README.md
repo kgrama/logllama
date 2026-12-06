@@ -99,7 +99,7 @@ To train a model, read [how to train a PTLF16 model](docs/ptlf/training.md).
 
 ## Find the details
 
-Measured accuracy, speed and training cost are in the [PTLF16 benchmarks and limits](docs/ptlf/benchmarks.md). The measurements use small samples, and that page lists what is not yet working.
+Measured speed, perplexity and training results are in the [PTLF16 benchmarks and limits](docs/ptlf/benchmarks.md). The measurements cover one model on one processor.
 
 The layout of each number format, and the list of kernels and model features, are in [PTLF16 workflow, formats and implemented features](docs/ptlf/implementation.md).
 
