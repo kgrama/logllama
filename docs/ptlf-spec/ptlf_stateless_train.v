@@ -24,7 +24,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import List ZArith Reals Bool Lia.
-From PTLF Require Import ptlf16 ptlf_pure_log ptlf_radix_kv_altup.
+From PTLF Require Import ptlf16 ptlf_pure_log ptlf_radix_kv_altup ptlf_simd_isa.
 Import ListNotations.
 
 Open Scope Z_scope.
@@ -281,6 +281,165 @@ Proof.
   destruct (Z.eqb_spec (code_r g1) 0); [lia|].
   destruct (Z.eqb_spec (code_r g2) 0); [lia|].
   rewrite Hneg. reflexivity.
+Qed.
+
+(* Bit-exact equivalence between branchless 16-bit SIMD rung update
+   (isa_ptlf_rung_step_v16) and scalar ptlf_rung_step_z across ALL valid
+   16-bit weights w, gradients g, and rung steps 0 <= dr <= 32767. *)
+Lemma land_u16_id_st : forall x, 0 <= x <= 65535 -> Z.land x 65535 = x.
+Proof.
+  intros x Hx.
+  change 65535 with (Z.ones 16).
+  rewrite Z.land_ones by lia.
+  apply Z.mod_small. change (2 ^ 16) with 65536. lia.
+Qed.
+
+Lemma land_sign_cases_st : forall x,
+  0 <= x <= 65535 ->
+  (code_neg x = true  /\ Z.land x 32768 = 32768) \/
+  (code_neg x = false /\ Z.land x 32768 = 0).
+Proof.
+  intros x Hx. unfold code_neg, SIGN16.
+  assert (Htb : Z.land x 32768 = 32768 \/ Z.land x 32768 = 0).
+  { destruct (Z.testbit x 15) eqn:E.
+    - left. apply Z.bits_inj. intro i.
+      destruct (Z.ltb_spec i 0); [rewrite !Z.testbit_neg_r by lia; reflexivity|].
+      rewrite Z.land_spec.
+      change 32768 with (2 ^ 15).
+      destruct (Z.eq_dec i 15) as [->|Hne].
+      + rewrite Z.pow2_bits_true by lia. rewrite E. reflexivity.
+      + rewrite Z.pow2_bits_false by lia. apply Bool.andb_false_r.
+    - right. apply Z.bits_inj. intro i.
+      destruct (Z.ltb_spec i 0); [rewrite !Z.testbit_neg_r by lia; reflexivity|].
+      rewrite Z.land_spec, Z.testbit_0_l.
+      change 32768 with (2 ^ 15).
+      destruct (Z.eq_dec i 15) as [->|Hne].
+      + rewrite Z.pow2_bits_true by lia. rewrite E. reflexivity.
+      + rewrite Z.pow2_bits_false by lia. apply Bool.andb_false_r. }
+  destruct Htb as [H1 | H0]; [rewrite H1; left | rewrite H0; right]; split; reflexivity.
+Qed.
+
+Lemma u16_and_ff : forall x, 0 <= x <= 65535 -> Z.land 65535 x = x.
+Proof. intros x Hx. rewrite Z.land_comm. apply land_u16_id_st; exact Hx. Qed.
+
+Lemma lor_sign_u16 : forall r, 1 <= r <= 32767 -> 0 <= Z.lor 32768 r <= 65535.
+Proof.
+  intros r Hr. split; [apply Z.lor_nonneg; lia|].
+  assert (Hlt : Z.lor 32768 r < 2 ^ 16).
+  { apply Z.log2_lt_cancel. rewrite Z.log2_pow2 by lia.
+    rewrite Z.log2_lor by lia. apply Z.max_lub_lt.
+    - change 32768 with (2 ^ 15). rewrite Z.log2_pow2 by lia. lia.
+    - apply Z.log2_lt_pow2; [lia | change (2 ^ 16) with 65536; lia]. }
+  change (2 ^ 16) with 65536 in Hlt. lia.
+Qed.
+
+Theorem isa_ptlf_rung_step_equiv : forall w g dr,
+  0 <= w <= 65535 ->
+  0 <= g <= 65535 ->
+  0 <= dr <= 32767 ->
+  isa_ptlf_rung_step_v16 w g dr = ptlf_rung_step_z w g dr.
+Proof.
+  intros w g dr Hw Hg Hdr.
+  unfold isa_ptlf_rung_step_v16, ptlf_rung_step_z,
+    v16_set1, v16_and, v16_or, v16_xor, v16_andnot,
+    v16_adds_u16, v16_subs_u16, v16_min_u16, v16_cmpeq,
+    P16_CMAX, P16_SIGN, U16_MAX, CODE_MAX16, SIGN16, P16_RUNG_INIT.
+  cbv zeta.
+  change (Z.land 32767 65535) with 32767.
+  change (Z.land 32768 65535) with 32768.
+  change (Z.land 0 65535) with 0.
+  change (Z.land 14336 65535) with 14336.
+  unfold code_r, CODE_MAX16.
+  pose proof (land_32767_bounds w Hw) as Hrw.
+  pose proof (land_32767_bounds g Hg) as Hrg.
+  set (rw := Z.land w 32767) in *.
+  set (rg := Z.land g 32767) in *.
+  destruct (Z.eqb_spec rg 0) as [Hrg0 | Hrg_nz].
+  - destruct (dr =? 0); cbn [orb];
+      [change (Z.lor 65535 65535) with 65535 | change (Z.lor 65535 0) with 65535];
+      change (Z.lxor 65535 65535) with 0;
+      rewrite Z.land_0_l, Z.lor_0_r; apply u16_and_ff; exact Hw.
+  - destruct (Z.eqb_spec dr 0) as [Hdr0 | Hdr_nz].
+    + subst dr. cbn [orb Z.leb].
+      change (Z.lor 0 65535) with 65535.
+      change (Z.lxor 65535 65535) with 0.
+      rewrite Z.land_0_l, Z.lor_0_r. apply u16_and_ff; exact Hw.
+    + destruct (Z.leb_spec dr 0); [lia|].
+      destruct (Z.ltb_spec 32767 dr); [lia|].
+      cbn [orb].
+      change (Z.lor 0 0) with 0.
+      change (Z.lxor 0 65535) with 65535.
+      rewrite Z.land_0_l, Z.lor_0_l.
+      destruct (land_sign_cases_st g Hg) as [[Hng Hsg] | [Hng Hsg]]; rewrite Hng, Hsg;
+      destruct (Z.eqb_spec rw 0) as [Hrw0 | Hrw_nz].
+      * change (Z.lxor 32768 32768) with 0.
+        change (Z.lor 0 14336) with 14336.
+        change (Z.lxor 65535 65535) with 0.
+        rewrite Z.land_0_l, Z.lor_0_r.
+        change (Z.land 65535 (Z.land 65535 14336)) with 14336. reflexivity.
+      * rewrite Z.land_0_l, Z.lor_0_l.
+        change (Z.lxor 0 65535) with 65535.
+        destruct (land_sign_cases_st w Hw) as [[Hnw Hsw] | [Hnw Hsw]]; rewrite Hnw, Hsw; cbn [Bool.eqb].
+        -- change (32768 =? 32768) with true.
+           change (Z.lxor 65535 65535) with 0.
+           rewrite Z.land_0_l, Z.lor_0_r.
+           destruct (Z.leb_spec (rw - dr) 0) as [Hle | Hgt].
+           ++ replace (Z.max 0 (rw - dr)) with 0 by lia.
+              change (Z.land 65535 0) with 0.
+              change (0 =? 0) with true.
+              change (Z.lxor 65535 65535) with 0.
+              rewrite !Z.land_0_l, Z.land_0_r. reflexivity.
+           ++ replace (Z.max 0 (rw - dr)) with (rw - dr) by lia.
+              rewrite (u16_and_ff (rw - dr)) by lia.
+              destruct (Z.eqb_spec (rw - dr) 0); [lia|].
+              change (Z.lxor 0 65535) with 65535.
+              pose proof (lor_sign_u16 (rw - dr) ltac:(lia)) as Hb.
+              repeat rewrite (u16_and_ff (Z.lor 32768 (rw - dr))) by exact Hb. reflexivity.
+        -- change (0 =? 32768) with false.
+           change (Z.lxor 0 65535) with 65535.
+           rewrite Z.land_0_l, Z.lor_0_l.
+           replace (Z.min 32767 (Z.min 65535 (rw + dr))) with
+             (if 32767 <? rw + dr then 32767 else rw + dr)
+             by (destruct (Z.ltb_spec 32767 (rw + dr)); lia).
+           set (r' := if 32767 <? rw + dr then 32767 else rw + dr).
+           assert (Hr' : 1 <= r' <= 32767) by (unfold r'; destruct (Z.ltb_spec 32767 (rw + dr)); lia).
+           rewrite ?Z.lxor_0_l, ?Z.lor_0_l. repeat rewrite (u16_and_ff r') by lia.
+           assert (Hr'0 : (r' =? 0) = false) by (apply Z.eqb_neq; lia). rewrite Hr'0.
+           rewrite ?Z.lxor_0_l, ?Z.lor_0_l. repeat rewrite (u16_and_ff r') by lia. reflexivity.
+      * change (Z.lxor 0 32768) with 32768.
+        change (Z.lxor 65535 65535) with 0.
+        rewrite Z.land_0_l, Z.lor_0_r.
+        change (Z.land 65535 (Z.land 65535 (Z.lor 32768 14336))) with (Z.lor 32768 14336). reflexivity.
+      * rewrite Z.land_0_l, Z.lor_0_l.
+        change (Z.lxor 0 65535) with 65535.
+        destruct (land_sign_cases_st w Hw) as [[Hnw Hsw] | [Hnw Hsw]]; rewrite Hnw, Hsw; cbn [Bool.eqb].
+        -- change (32768 =? 0) with false.
+           change (Z.lxor 0 65535) with 65535.
+           rewrite Z.land_0_l, Z.lor_0_l.
+           replace (Z.min 32767 (Z.min 65535 (rw + dr))) with
+             (if 32767 <? rw + dr then 32767 else rw + dr)
+             by (destruct (Z.ltb_spec 32767 (rw + dr)); lia).
+           set (r' := if 32767 <? rw + dr then 32767 else rw + dr).
+           assert (Hr' : 1 <= r' <= 32767) by (unfold r'; destruct (Z.ltb_spec 32767 (rw + dr)); lia).
+           rewrite ?Z.lxor_0_l, ?Z.lor_0_l. repeat rewrite (u16_and_ff r') by lia.
+           assert (Hr'0 : (r' =? 0) = false) by (apply Z.eqb_neq; lia). rewrite Hr'0.
+           rewrite ?Z.lxor_0_l.
+           pose proof (lor_sign_u16 r' Hr') as Hb.
+           repeat rewrite (u16_and_ff (Z.lor 32768 r')) by exact Hb. reflexivity.
+        -- change (0 =? 0) with true.
+           change (Z.lxor 65535 65535) with 0.
+           rewrite Z.land_0_l, Z.lor_0_r.
+           destruct (Z.leb_spec (rw - dr) 0) as [Hle | Hgt].
+           ++ replace (Z.max 0 (rw - dr)) with 0 by lia.
+              change (Z.land 65535 0) with 0.
+              change (0 =? 0) with true.
+              change (Z.lxor 65535 65535) with 0.
+              rewrite !Z.land_0_l, Z.land_0_r. reflexivity.
+           ++ replace (Z.max 0 (rw - dr)) with (rw - dr) by lia.
+              rewrite (u16_and_ff (rw - dr)) by lia.
+              destruct (Z.eqb_spec (rw - dr) 0); [lia|].
+              change (Z.lxor 0 65535) with 65535.
+              rewrite Z.lor_0_l. repeat rewrite (u16_and_ff (rw - dr)) by lia. reflexivity.
 Qed.
 
 (* --------------------------------------------------------------------- *)

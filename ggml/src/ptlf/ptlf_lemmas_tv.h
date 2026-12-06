@@ -84,7 +84,7 @@ static const uint16_t ptlf_tv_ln[4] = {
 };
 
 static const uint16_t ptlf_tv_smax[4] = {
-    15822, 14983, 15401, 16174,
+    15822, 14982, 15401, 16174,
 };
 
 static const uint16_t ptlf_tv_rope[4] = {
@@ -92,15 +92,15 @@ static const uint16_t ptlf_tv_rope[4] = {
 };
 
 static const uint16_t ptlf_tv_m7_s[2] = {
-    16675, 16385,
+    16675, 16384,
 };
 
 static const uint16_t ptlf_tv_ffn_rot[2] = {
-    16130, 16507,
+    16128, 16506,
 };
 
 static const uint16_t ptlf_tv_attn_rot[2] = {
-    0, 16420,
+    0, 16419,
 };
 
 static const uint16_t ptlf_tv_load_bpw[10] = {

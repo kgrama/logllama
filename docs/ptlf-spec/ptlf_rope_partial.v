@@ -127,4 +127,18 @@ Proof.
   lia.
 Qed.
 
+(* Round-to-nearest BAM quadrant & table index (eliminates floor phase lag). *)
+Lemma bam_quad_idx_round_bounds : forall ang,
+  0 <= ang ->
+  let ang_r := ang + 524288 in
+  let quad  := (ang_r / 1073741824) mod 4 in
+  let idx   := (ang_r / 1048576) mod 1024 in
+  0 <= quad <= 3 /\ 0 <= idx <= 1023 /\ 0 <= 1024 - idx <= 1024.
+Proof.
+  intros ang Hang. cbv zeta.
+  pose proof (Z.mod_pos_bound ((ang + 524288) / 1073741824) 4 ltac:(lia)).
+  pose proof (Z.mod_pos_bound ((ang + 524288) / 1048576) 1024 ltac:(lia)).
+  lia.
+Qed.
+
 End BAMIndex.

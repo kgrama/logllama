@@ -377,6 +377,78 @@ PTLF_FINLINE ptlf_isa_v16_t ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_t a, ptlf_isa_
   return ptlf_ext_isa_p16_add_v16(a, ptlf_ext_isa_p16_neg_v16(b));
 }
 
+PTLF_FINLINE ptlf_isa_v16_t ptlf_ext_isa_ptlf_rung_step_v16(ptlf_isa_v16_t w, ptlf_isa_v16_t g, ptlf_isa_v16_t dr) {
+  const ptlf_isa_v16_t cmax = ptlf_isa_v16_set1(ptlf_ext_p16_CMAX());
+  const ptlf_isa_v16_t sign = ptlf_isa_v16_set1(ptlf_ext_p16_SIGN());
+  const ptlf_isa_v16_t zero = ptlf_isa_v16_set1(INT32_C(0));
+  const ptlf_isa_v16_t rinit = ptlf_isa_v16_set1(INT32_C(14336));
+  const ptlf_isa_v16_t rw = ptlf_isa_v16_and(w, cmax);
+  const ptlf_isa_v16_t rg = ptlf_isa_v16_and(g, cmax);
+  const ptlf_isa_v16_t sw = ptlf_isa_v16_and(w, sign);
+  const ptlf_isa_v16_t sg = ptlf_isa_v16_and(g, sign);
+  const ptlf_isa_v16_t zg = ptlf_isa_v16_cmpeq(rg, zero);
+  const ptlf_isa_v16_t zdr = ptlf_isa_v16_cmpeq(dr, zero);
+  const ptlf_isa_v16_t noop = ptlf_isa_v16_or(zg, zdr);
+  const ptlf_isa_v16_t zw = ptlf_isa_v16_cmpeq(rw, zero);
+  const ptlf_isa_v16_t same_mask = ptlf_isa_v16_cmpeq(sw, sg);
+  const ptlf_isa_v16_t r_dec = ptlf_isa_v16_subs_u16(rw, dr);
+  const ptlf_isa_v16_t r_inc = ptlf_isa_v16_min_u16(cmax, ptlf_isa_v16_adds_u16(rw, dr));
+  const ptlf_isa_v16_t r_nz = ptlf_isa_v16_or(ptlf_isa_v16_and(same_mask, r_dec), ptlf_isa_v16_andnot(same_mask, r_inc));
+  const ptlf_isa_v16_t r_nz_zero = ptlf_isa_v16_cmpeq(r_nz, zero);
+  const ptlf_isa_v16_t res_nz = ptlf_isa_v16_andnot(r_nz_zero, ptlf_isa_v16_or(sw, r_nz));
+  const ptlf_isa_v16_t res_zw = ptlf_isa_v16_or(ptlf_isa_v16_xor(sg, sign), rinit);
+  const ptlf_isa_v16_t upd = ptlf_isa_v16_or(ptlf_isa_v16_and(zw, res_zw), ptlf_isa_v16_andnot(zw, res_nz));
+  return ptlf_isa_v16_or(ptlf_isa_v16_and(noop, w), ptlf_isa_v16_andnot(noop, upd));
+}
+
+PTLF_FINLINE ptlf_isa_v16_t ptlf_ext_isa_p16_sig_from_exp_v16(ptlf_isa_v16_t c, ptlf_isa_v16_t e_neg) {
+  const ptlf_isa_v16_t cmax = ptlf_isa_v16_set1(ptlf_ext_p16_CMAX());
+  const ptlf_isa_v16_t sign = ptlf_isa_v16_set1(ptlf_ext_p16_SIGN());
+  const ptlf_isa_v16_t bias = ptlf_isa_v16_set1(ptlf_ext_p16_BIAS());
+  const ptlf_isa_v16_t one = ptlf_isa_v16_set1(INT32_C(1));
+  const ptlf_isa_v16_t zero = ptlf_isa_v16_set1(INT32_C(0));
+  const ptlf_isa_v16_t half_code = ptlf_isa_v16_set1(INT32_C(16093));
+  const ptlf_isa_v16_t r = ptlf_isa_v16_and(c, cmax);
+  const ptlf_isa_v16_t re = ptlf_isa_v16_and(e_neg, cmax);
+  const ptlf_isa_v16_t rc_zero = ptlf_isa_v16_cmpeq(r, zero);
+  const ptlf_isa_v16_t c_neg = ptlf_isa_v16_cmpeq(ptlf_isa_v16_and(c, sign), sign);
+  const ptlf_isa_v16_t d_pos = ptlf_isa_v16_subs_u16(bias, re);
+  const ptlf_isa_v16_t d_neg = ptlf_isa_v16_subs_u16(re, bias);
+  const ptlf_isa_v16_t diff = ptlf_isa_v16_or(ptlf_isa_v16_and(c_neg, d_neg), ptlf_isa_v16_andnot(c_neg, d_pos));
+  const ptlf_isa_v16_t lp = ptlf_isa_v16_lut_log1p(diff);
+  const ptlf_isa_v16_t r_pos = ptlf_isa_v16_max_u16(one, ptlf_isa_v16_subs_u16(bias, lp));
+  const ptlf_isa_v16_t r_neg = ptlf_isa_v16_max_u16(one, ptlf_isa_v16_subs_u16(ptlf_isa_v16_subs_u16(sign, re), lp));
+  const ptlf_isa_v16_t r_nz = ptlf_isa_v16_or(ptlf_isa_v16_and(c_neg, r_neg), ptlf_isa_v16_andnot(c_neg, r_pos));
+  return ptlf_isa_v16_or(ptlf_isa_v16_and(rc_zero, half_code), ptlf_isa_v16_andnot(rc_zero, r_nz));
+}
+
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_p16_exp_v32(ptlf_isa_v32_t c) {
+  const ptlf_isa_v32_t r = ptlf_isa_v32_and(c, ptlf_isa_v32_set1(INT32_C(32767)));
+  const ptlf_isa_v32_t neg = ptlf_isa_v32_and(c, ptlf_isa_v32_set1(INT32_C(32768)));
+  const ptlf_isa_v32_t et = ptlf_isa_v32_sub(r, ptlf_isa_v32_set1(INT32_C(16176)));
+  const ptlf_isa_v32_t qt = ptlf_isa_v32_srai(et, 8);
+  const ptlf_isa_v32_t kt = ptlf_isa_v32_and(et, ptlf_isa_v32_set1(INT32_C(255)));
+  const ptlf_isa_v32_t t1 = ptlf_isa_v32_add(ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(ptlf_isa_v32_set1(INT32_C(842)), kt), ptlf_isa_v32_set1(INT32_C(128))), 8), ptlf_isa_v32_set1(INT32_C(2892)));
+  const ptlf_isa_v32_t t2 = ptlf_isa_v32_add(ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(t1, kt), ptlf_isa_v32_set1(INT32_C(128))), 8), ptlf_isa_v32_set1(INT32_C(10020)));
+  const ptlf_isa_v32_t s0 = ptlf_isa_v32_add(ptlf_isa_v32_set1(INT32_C(16386)), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(t2, kt), ptlf_isa_v32_set1(INT32_C(128))), 8));
+  const ptlf_isa_v32_t u1 = ptlf_isa_v32_select(ptlf_isa_v32_and(qt, ptlf_isa_v32_set1(INT32_C(1))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(s0, ptlf_isa_v32_set1(INT32_C(15067))), ptlf_isa_v32_set1(INT32_C(4096))), 13), s0);
+  const ptlf_isa_v32_t u2 = ptlf_isa_v32_select(ptlf_isa_v32_and(qt, ptlf_isa_v32_set1(INT32_C(2))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(u1, ptlf_isa_v32_set1(INT32_C(13857))), ptlf_isa_v32_set1(INT32_C(2048))), 12), u1);
+  const ptlf_isa_v32_t u4 = ptlf_isa_v32_select(ptlf_isa_v32_and(qt, ptlf_isa_v32_set1(INT32_C(4))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(ptlf_isa_v32_srai(u2, 2), ptlf_isa_v32_set1(INT32_C(11719))), ptlf_isa_v32_set1(INT32_C(128))), 8), u2);
+  const ptlf_isa_v32_t d = ptlf_isa_v32_sub(ptlf_isa_v32_set1(INT32_C(0)), qt);
+  const ptlf_isa_v32_t d1 = ptlf_isa_v32_select(ptlf_isa_v32_and(d, ptlf_isa_v32_set1(INT32_C(1))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(s0, ptlf_isa_v32_set1(INT32_C(8908))), ptlf_isa_v32_set1(INT32_C(8192))), 14), s0);
+  const ptlf_isa_v32_t d2 = ptlf_isa_v32_select(ptlf_isa_v32_and(d, ptlf_isa_v32_set1(INT32_C(2))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(d1, ptlf_isa_v32_set1(INT32_C(4843))), ptlf_isa_v32_set1(INT32_C(8192))), 14), d1);
+  const ptlf_isa_v32_t d4 = ptlf_isa_v32_select(ptlf_isa_v32_and(d, ptlf_isa_v32_set1(INT32_C(4))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(d2, ptlf_isa_v32_set1(INT32_C(1432))), ptlf_isa_v32_set1(INT32_C(8192))), 14), d2);
+  const ptlf_isa_v32_t d8 = ptlf_isa_v32_select(ptlf_isa_v32_and(d, ptlf_isa_v32_set1(INT32_C(8))), ptlf_isa_v32_srai(ptlf_isa_v32_add(ptlf_isa_v32_mullo(d4, ptlf_isa_v32_set1(INT32_C(125))), ptlf_isa_v32_set1(INT32_C(8192))), 14), d4);
+  const ptlf_isa_v32_t s_fin = ptlf_isa_v32_select(ptlf_isa_v32_cmpgt(ptlf_isa_v32_set1(INT32_C(0)), qt), d8, u4);
+  const ptlf_isa_v32_t de = ptlf_isa_v32_srai(ptlf_isa_v32_add(s_fin, ptlf_isa_v32_set1(INT32_C(32))), 6);
+  const ptlf_isa_v32_t rp_raw = ptlf_isa_v32_select(neg, ptlf_isa_v32_sub(ptlf_isa_v32_set1(INT32_C(16384)), de), ptlf_isa_v32_add(ptlf_isa_v32_set1(INT32_C(16384)), de));
+  const ptlf_isa_v32_t rp = ptlf_isa_v32_min(ptlf_isa_v32_set1(INT32_C(32767)), ptlf_isa_v32_max(ptlf_isa_v32_set1(INT32_C(1)), rp_raw));
+  const ptlf_isa_v32_t sat_v = ptlf_isa_v32_select(neg, ptlf_isa_v32_set1(INT32_C(1)), ptlf_isa_v32_set1(INT32_C(32767)));
+  const ptlf_isa_v32_t rp1 = ptlf_isa_v32_select(ptlf_isa_v32_cmpgt(et, ptlf_isa_v32_set1(INT32_C(1747))), sat_v, rp);
+  const ptlf_isa_v32_t rp2 = ptlf_isa_v32_select(ptlf_isa_v32_cmpgt(ptlf_isa_v32_set1(INT32_C(-2621)), et), ptlf_isa_v32_set1(INT32_C(16384)), rp1);
+  return ptlf_isa_v32_select(ptlf_isa_v32_cmpeq(r, ptlf_isa_v32_set1(INT32_C(0))), ptlf_isa_v32_set1(INT32_C(16384)), rp2);
+}
+
 PTLF_FINLINE ptlf_isa_v16_t ptlf_ext_isa_m32_mixed_rel_prod_v16(ptlf_isa_v16_t lvls_w, ptlf_isa_v16_t stride_w, ptlf_isa_v16_t lvls_a, ptlf_isa_v16_t stride_a, ptlf_isa_v16_t qw, ptlf_isa_v16_t qa) {
   const ptlf_isa_v16_t m127 = ptlf_isa_v16_set1(INT32_C(127));
   const ptlf_isa_v16_t m128 = ptlf_isa_v16_set1(INT32_C(128));

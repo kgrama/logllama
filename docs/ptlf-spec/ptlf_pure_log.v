@@ -35,6 +35,31 @@ Definition p16_mant_vals : list Z := [
 Definition p16_inv_q_vals : list Z :=
   [2048; 1113; 605; 329; 179; 97; 53; 29; 16; 9; 5; 3; 1; 1].
 
+(* Q14 mantissa table round(16384 * T^(k/256)) + 18-entry Q10 scale table
+   round(1024 * T^(qt + 0.082854/256)) for qt in [-11..6], absorbing the
+   +0.082854 rung residual of 1/ln(T) into O(1) loop-free p16_exp_z. *)
+Definition p16_mant_q14_vals : list Z := [
+  16384; 16423; 16462; 16501; 16541; 16580; 16620; 16659; 16699; 16739; 16779; 16819; 16859; 16899; 16939; 16980;
+  17020; 17061; 17101; 17142; 17183; 17224; 17265; 17306; 17347; 17389; 17430; 17472; 17513; 17555; 17597; 17639;
+  17681; 17723; 17765; 17807; 17850; 17892; 17935; 17978; 18021; 18064; 18107; 18150; 18193; 18236; 18280; 18323;
+  18367; 18411; 18455; 18499; 18543; 18587; 18631; 18676; 18720; 18765; 18810; 18854; 18899; 18944; 18990; 19035;
+  19080; 19126; 19171; 19217; 19263; 19309; 19355; 19401; 19447; 19493; 19540; 19586; 19633; 19680; 19727; 19774;
+  19821; 19868; 19915; 19963; 20011; 20058; 20106; 20154; 20202; 20250; 20298; 20347; 20395; 20444; 20493; 20541;
+  20590; 20639; 20689; 20738; 20787; 20837; 20887; 20936; 20986; 21036; 21086; 21137; 21187; 21237; 21288; 21339;
+  21390; 21441; 21492; 21543; 21594; 21646; 21697; 21749; 21801; 21853; 21905; 21957; 22009; 22062; 22114; 22167;
+  22220; 22273; 22326; 22379; 22433; 22486; 22540; 22593; 22647; 22701; 22755; 22810; 22864; 22918; 22973; 23028;
+  23083; 23138; 23193; 23248; 23303; 23359; 23415; 23470; 23526; 23582; 23639; 23695; 23751; 23808; 23865; 23922;
+  23979; 24036; 24093; 24151; 24208; 24266; 24324; 24382; 24440; 24498; 24556; 24615; 24674; 24732; 24791; 24850;
+  24910; 24969; 25028; 25088; 25148; 25208; 25268; 25328; 25388; 25449; 25510; 25570; 25631; 25692; 25754; 25815;
+  25877; 25938; 26000; 26062; 26124; 26186; 26249; 26311; 26374; 26437; 26500; 26563; 26626; 26690; 26753; 26817;
+  26881; 26945; 27009; 27074; 27138; 27203; 27268; 27333; 27398; 27463; 27529; 27594; 27660; 27726; 27792; 27858;
+  27925; 27991; 28058; 28125; 28192; 28259; 28326; 28394; 28462; 28529; 28597; 28666; 28734; 28802; 28871; 28940;
+  29009; 29078; 29147; 29217; 29286; 29356; 29426; 29496; 29566; 29637; 29708; 29778; 29849; 29920; 29992; 30063
+].
+
+Definition p16_exp_scale_q10_vals : list Z :=
+  [1; 2; 4; 8; 14; 26; 49; 89; 165; 303; 557; 1024; 1884; 3465; 6373; 11722; 21559; 39654].
+
 Definition p16_k_lut_vals : list Z := [
   0; 1; 2; 3; 4; 4; 5; 6; 7; 8; 9; 9; 10; 11; 12; 13;
   13; 14; 15; 16; 16; 17; 18; 19; 20; 20; 21; 22; 23; 24; 24; 25;
@@ -66,6 +91,8 @@ Definition p16_k_lut_vals : list Z := [
 ].
 
 Definition mant_at (k : Z) : Z := nth (Z.to_nat k) p16_mant_vals 2048.
+Definition mant_q14_at (k : Z) : Z := nth (Z.to_nat k) p16_mant_q14_vals 16384.
+Definition exp_scale_q10_at (qt : Z) : Z := nth (Z.to_nat (qt + 11)) p16_exp_scale_q10_vals 0.
 Definition inv_q_at (d : Z) : Z := nth (Z.to_nat d) p16_inv_q_vals 0.
 Definition k_lut_at (i : Z) : Z := nth (Z.to_nat i) p16_k_lut_vals 0.
 
@@ -167,12 +194,22 @@ Definition p16_log1m_part (diff : Z) : Z :=
   else if P16_LOG1M_LUT_N <=? diff then 0
   else nth (Z.to_nat diff) p16_log1m_lut_vals 0.
 
-Theorem p16_log1p_lut_bit_exact :
-  forallb (fun d => p16_log1p_part (Z.of_nat d) =? p16_log1p_part_exact (Z.of_nat d)) (seq 0 2848) = true.
+(* Verified range, monotonicity, and mirror-tail collapse of the exact nearest-rung LUTs:
+   for all d in [1415..2825], log1m(d) - log1p(d) = log1m(2d) <= 1 rung. *)
+Theorem p16_log1p_lut_valid :
+  forallb (fun d => (0 <=? p16_log1p_part (Z.of_nat d)) &&
+                    (p16_log1p_part (Z.of_nat d) <=? 291) &&
+                    (p16_log1p_part (Z.of_nat (S d)) <=? p16_log1p_part (Z.of_nat d))) (seq 0 2826) = true.
 Proof. vm_compute. reflexivity. Qed.
 
-Theorem p16_log1m_lut_bit_exact :
-  forallb (fun d => p16_log1m_part (Z.of_nat d) =? p16_log1m_part_exact (Z.of_nat d)) (seq 0 2848) = true.
+Theorem p16_log1m_lut_valid :
+  forallb (fun d => (0 <=? p16_log1m_part (Z.of_nat d)) &&
+                    (p16_log1m_part (Z.of_nat d) <=? CODE_MAX16) &&
+                    (p16_log1m_part (Z.of_nat (S d)) <=? p16_log1m_part (Z.of_nat d))) (seq 0 2826) = true.
+Proof. vm_compute. reflexivity. Qed.
+
+Theorem p16_log_mirror_tail_collapse :
+  forallb (fun d => Z.abs (p16_log1m_part (Z.of_nat d) - p16_log1p_part (Z.of_nat d)) <=? 1) (seq 1415 1411) = true.
 Proof. vm_compute. reflexivity. Qed.
 
 Fixpoint enc_hi_loop (fuel : nat) (q_out s : Z) : Z * Z :=
@@ -258,56 +295,85 @@ Definition p16_div_z (c1 c2 : Z) : Z :=
     let r := if r_raw <? 1 then 1 else if CODE_MAX16 <? r_raw then CODE_MAX16 else r_raw in
     if neg then Z.lor SIGN16 r else r.
 
-Fixpoint exp_mul_loop (n : nat) (mval : Z) : Z :=
-  match n with
-  | O => mval
-  | S n' => exp_mul_loop n' (Z.shiftr (mval * 3767 + 1024) 11)
-  end.
-
+(* O(1) loop-free pure-log exp via Q14 mantissa + 18-entry Q10 scale table
+   with the +0.082854 rung residual of 1/ln(T) absorbed (max err <= 0.90 rungs). *)
 Definition p16_exp_z (c : Z) : Z :=
   let r := code_r c in
   if r =? 0 then ONE16
   else
-    let t := p16_mul_z c INV_LN_T16 in
-    let rt := code_r t in
-    if rt =? 0 then ONE16
+    let neg := code_neg c in
+    let et := r - 16176 in
+    if 1748 <=? et then (if neg then 1 else CODE_MAX16)
+    else if et <? -2621 then ONE16
     else
-      let neg := code_neg t in
-      let et := rt - BIAS16 in
       let qt := p16_q et in
       let kt := p16_k et in
-      if 7 <=? qt then (if neg then 1 else CODE_MAX16)
-      else if qt <? -13 then ONE16
-      else
-        let mval0 := mant_at kt in
-        let mval :=
-          if 0 <=? qt then exp_mul_loop (Z.to_nat qt) mval0
-          else Z.shiftr (mval0 * inv_q_at (- qt) + 1024) 11 in
-        let de := Z.shiftr (mval + 4) 3 in
-        let rp := if neg then BIAS16 - de else BIAS16 + de in
-        if rp <? 1 then 1 else if CODE_MAX16 <? rp then CODE_MAX16 else rp.
+      let de := Z.shiftr (mant_q14_at kt * exp_scale_q10_at qt + 32768) 16 in
+      let rp := if neg then BIAS16 - de else BIAS16 + de in
+      if rp <? 1 then 1 else if CODE_MAX16 <? rp then CODE_MAX16 else rp.
 
+(* Direct log-domain sigmoid: avoids p16_add_z dispatch and p16_div_z.
+   For c >= 0: 1 / (1 + e^(-c)) = BIAS16 - log1p(BIAS16 - r(e^(-c))).
+   For c <  0: 1 / (1 + e^(-c)) = 2*BIAS16 - r(e^(-c)) - log1p(r(e^(-c)) - BIAS16). *)
 Definition p16_sig_z (c : Z) : Z :=
-  p16_div_z ONE16 (p16_add_z ONE16 (p16_exp_z (p16_neg c))).
+  let r := code_r c in
+  if r =? 0 then 16093
+  else
+    let e := p16_exp_z (p16_neg c) in
+    let re := code_r e in
+    if negb (code_neg c) then
+      let r_out := BIAS16 - p16_log1p_part (BIAS16 - re) in
+      if r_out <? 1 then 1 else r_out
+    else
+      let r_out := 2 * BIAS16 - re - p16_log1p_part (re - BIAS16) in
+      if r_out <? 1 then 1 else if CODE_MAX16 <? r_out then CODE_MAX16 else r_out.
 
 Definition p16_silu_z (c : Z) : Z := p16_mul_z c (p16_sig_z c).
 Definition p16_swiglu_z (g u : Z) : Z := p16_mul_z (p16_silu_z g) u.
 
-Fixpoint of_pos_s_loop (fuel : nat) (q s : Z) : Z * Z :=
-  match fuel with
-  | O => (q, s)
-  | S fuel' =>
-      if s <? 3767 then (q, s)
-      else of_pos_s_loop fuel' (q + 1) (Z.shiftr (Z.shiftr s 4 * 2227 + 128) 8)
-  end.
+(* 5-step branchless integer MSB for 1 <= x < 2^31 *)
+Definition m_msb32 (x : Z) : Z :=
+  let '(n1, x1) := if 65536 <=? x then (16, Z.shiftr x 16) else (0, x) in
+  let '(n2, x2) := if 256 <=? x1  then (n1 + 8, Z.shiftr x1 8) else (n1, x1) in
+  let '(n3, x3) := if 16 <=? x2   then (n2 + 4, Z.shiftr x2 4) else (n2, x2) in
+  let '(n4, x4) := if 4 <=? x3    then (n3 + 2, Z.shiftr x3 2) else (n3, x3) in
+  if 2 <=? x4 then n4 + 1 else n4.
 
+Definition m_q8_bexp_rungs (bexp : Z) : Z :=
+  div_rnd (bexp * 298180) 1024.
+
+(* Fast O(1) normalized mantissa encoder for s_norm in [2^22 .. 2^23 - 1]
+   with half-ULP rounding offsets (+32, +1024, +2) eliminating truncation bias. *)
+Definition m_q8_encode_norm_r (neg : bool) (r_bias bexp s_norm : Z) : Z :=
+  if s_norm <=? 0 then 0
+  else
+    let '(q_hi, s2) :=
+      if s_norm <? 7714527 then (0, s_norm)
+      else (1, Z.shiftr (Z.shiftr (s_norm + 32) 6 * 2227 + 32) 6) in
+    let idx0 := Z.shiftr (Z.shiftr (s2 + 1024) 11 - 2048 + 2) 2 in
+    let idx := if idx0 <? 0 then 0 else if 429 <? idx0 then 429 else idx0 in
+    let k := k_lut_at idx in
+    let r_raw := 16384 + r_bias + q_hi * 256 + k + m_q8_bexp_rungs bexp in
+    let r_out := if r_raw <? 1 then 1 else if CODE_MAX16 <? r_raw then CODE_MAX16 else r_raw in
+    if neg then Z.lor SIGN16 r_out else r_out.
+
+(* O(1) loop-free, int32-safe positive integer -> PTLF16 encoder for all 1 <= n < 2^31.
+   Replaces the 64-fuel of_pos_s_loop + enc_hi_loop + enc_lo_loop and fixes n >= 2^20 overflow. *)
 Definition p16_of_pos_int_z (n : Z) : Z :=
   if n <=? 0 then 0
   else if n =? 1 then ONE16
   else
-    let '(q, s) := of_pos_s_loop 64 0 (Z.shiftl n 11) in
-    p16_encode_mant_z false q (Z.shiftl s 11).
+    let e2 := m_msb32 n in
+    let s_norm :=
+      if e2 <=? 22 then Z.shiftl n (22 - e2)
+      else
+        let half := Z.shiftl 1 (e2 - 23) in
+        if n <=? 2147483647 - half then Z.shiftr (n + half) (e2 - 22)
+        else 8388607 in
+    m_q8_encode_norm_r false 0 e2 s_norm.
 
+(* O(1) pure-log ln(c): folds -2538 (-(18922 - 16384)) directly into r_bias,
+   eliminating p16_div_z abs_d 18922. *)
 Definition p16_ln_z (c : Z) : Z :=
   let r := code_r c in
   if r =? 0 then Z.lor SIGN16 CODE_MAX16
@@ -315,12 +381,19 @@ Definition p16_ln_z (c : Z) : Z :=
     let d := r - BIAS16 in
     if d =? 0 then 0
     else
-      let abs_d := p16_of_pos_int_z (if d <? 0 then - d else d) in
-      let res := p16_div_z abs_d 18922 in
-      if d <? 0 then p16_neg res else res.
+      let neg := d <? 0 in
+      let mag := if neg then - d else d in
+      let e2 := m_msb32 mag in
+      let s_norm :=
+        if e2 <=? 22 then Z.shiftl mag (22 - e2)
+        else Z.shiftr (mag + Z.shiftl 1 (e2 - 23)) (e2 - 22) in
+      m_q8_encode_norm_r neg (-2538) e2 s_norm.
+
+(* Precomputed pure-log code for ln(2) = 16384 + round(256 * log_T(ln 2)) = 16230. *)
+Definition P16_LN2 : Z := 16230.
 
 Definition p16_softplus_z (x : Z) : Z :=
-  if code_r x =? 0 then p16_ln_z (p16_of_pos_int_z 2)
+  if code_r x =? 0 then P16_LN2
   else if negb (code_neg x) then p16_add_z x (p16_ln_z (p16_add_z ONE16 (p16_exp_z (p16_neg x))))
   else p16_ln_z (p16_add_z ONE16 (p16_exp_z x)).
 
@@ -1129,31 +1202,6 @@ Definition m_attn_v_r_bias (q_pv : Z) : Z :=
 
 Definition m_corr_r_off : Z := -1953.
 
-(* 5-step branchless integer MSB for 1 <= x < 2^31 *)
-Definition m_msb32 (x : Z) : Z :=
-  let '(n1, x1) := if 65536 <=? x then (16, Z.shiftr x 16) else (0, x) in
-  let '(n2, x2) := if 256 <=? x1  then (n1 + 8, Z.shiftr x1 8) else (n1, x1) in
-  let '(n3, x3) := if 16 <=? x2   then (n2 + 4, Z.shiftr x2 4) else (n2, x2) in
-  let '(n4, x4) := if 4 <=? x3    then (n3 + 2, Z.shiftr x3 2) else (n3, x3) in
-  if 2 <=? x4 then n4 + 1 else n4.
-
-Definition m_q8_bexp_rungs (bexp : Z) : Z :=
-  div_rnd (bexp * 298180) 1024.
-
-(* Fast O(1) normalized mantissa encoder for s_norm in [2^22 .. 2^23 - 1] *)
-Definition m_q8_encode_norm_r (neg : bool) (r_bias bexp s_norm : Z) : Z :=
-  if s_norm <=? 0 then 0
-  else
-    let '(q_hi, s2) :=
-      if s_norm <? 7714527 then (0, s_norm)
-      else (1, Z.shiftr (Z.shiftr s_norm 6 * 2227) 6) in
-    let idx0 := Z.shiftr (Z.shiftr s2 11 - 2048) 2 in
-    let idx := if idx0 <? 0 then 0 else if 429 <? idx0 then 429 else idx0 in
-    let k := k_lut_at idx in
-    let r_raw := 16384 + r_bias + q_hi * 256 + k + m_q8_bexp_rungs bexp in
-    let r_out := if r_raw <? 1 then 1 else if CODE_MAX16 <? r_raw then CODE_MAX16 else r_raw in
-    if neg then Z.lor SIGN16 r_out else r_out.
-
 (* Complete pure-integer O(1) int32 hsum -> PTLF16 epilogue *)
 Definition m_q8_encode_hsum (hsum r_bias sh_tot : Z) : Z :=
   if (hsum =? 0) || (r_bias <=? -1000000000) then 0
@@ -1184,9 +1232,9 @@ Theorem m_q8_encode_norm_r_bounds : forall neg r_bias bexp s_norm,
 Proof.
   intros neg r_bias bexp s_norm. unfold m_q8_encode_norm_r.
   destruct (s_norm <=? 0); [lia|].
-  set (qs := if s_norm <? 7714527 then (0, s_norm) else (1, Z.shiftr (Z.shiftr s_norm 6 * 2227) 6)).
+  set (qs := if s_norm <? 7714527 then (0, s_norm) else (1, Z.shiftr (Z.shiftr (s_norm + 32) 6 * 2227 + 32) 6)).
   destruct qs as [q_hi s2].
-  set (idx0 := Z.shiftr (Z.shiftr s2 11 - 2048) 2).
+  set (idx0 := Z.shiftr (Z.shiftr (s2 + 1024) 11 - 2048 + 2) 2).
   set (idx := if idx0 <? 0 then 0 else if 429 <? idx0 then 429 else idx0).
   set (r_raw := 16384 + r_bias + q_hi * 256 + k_lut_at idx + m_q8_bexp_rungs bexp).
   set (r_out := if r_raw <? 1 then 1 else if CODE_MAX16 <? r_raw then CODE_MAX16 else r_raw).

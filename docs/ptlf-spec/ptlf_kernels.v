@@ -267,6 +267,104 @@ Theorem hoisted_row_tensor_scale_eq : forall s_T s_r (ds : list R),
   s_T * (s_r * fold_right Rplus 0 ds) = (s_T * s_r) * fold_right Rplus 0 ds.
 Proof. intros. ring. Qed.
 
+(* Hoist 3: constant block-correction vectors (wc, ac) factor out of the
+   M-block Parseval correction sum, collapsing 3*M block dot products to 3. *)
+Fixpoint vsum_blocks (n : nat) (bs : list (list R)) : list R :=
+  match bs with
+  | [] => repeat 0%R n
+  | b :: rest => vadd b (vsum_blocks n rest)
+  end.
+
+Lemma vadd_len_k : forall u v, length u = length v -> length (vadd u v) = length u.
+Proof.
+  induction u as [| a u' IH]; intros [| b v'] H; simpl in *; try lia.
+  f_equal. apply IH. lia.
+Qed.
+
+Lemma vsum_blocks_length : forall n bs,
+  Forall (fun b => length b = n) bs -> length (vsum_blocks n bs) = n.
+Proof.
+  intros n bs Hall. induction Hall as [| b rest Hb Hrest IH]; simpl.
+  - apply repeat_length.
+  - rewrite vadd_len_k; [exact Hb | congruence].
+Qed.
+
+Lemma rdot_repeat_zero_l : forall n v,
+  length v = n -> rdot (repeat 0%R n) v = 0%R.
+Proof.
+  induction n as [| n IH]; intros [| v0 vs] Hv; simpl in *; try lia; [reflexivity |].
+  rewrite IH by lia. ring.
+Qed.
+
+Lemma rdot_repeat_zero_r : forall n u,
+  length u = n -> rdot u (repeat 0%R n) = 0%R.
+Proof.
+  induction n as [| n IH]; intros [| u0 us] Hu; simpl in *; try lia; [reflexivity |].
+  rewrite IH by lia. ring.
+Qed.
+
+Lemma rdot_vadd_l : forall u1 u2 v,
+  length u1 = length u2 -> length u2 = length v ->
+  rdot (vadd u1 u2) v = rdot u1 v + rdot u2 v.
+Proof.
+  induction u1 as [| a1 t1 IH]; intros [| a2 t2] [| b tb] H1 H2; simpl in *; try lia; [ring |].
+  rewrite IH by lia. ring.
+Qed.
+
+Lemma rdot_vadd_r : forall u v1 v2,
+  length u = length v1 -> length v1 = length v2 ->
+  rdot u (vadd v1 v2) = rdot u v1 + rdot u v2.
+Proof.
+  induction u as [| a ta IH]; intros [| b1 t1] [| b2 t2] H1 H2; simpl in *; try lia; [ring |].
+  rewrite IH by lia. ring.
+Qed.
+
+Theorem hoisted_corr_dot_exact : forall n (ws as_ : list (list R)) (wc ac : list R),
+  length ws = length as_ ->
+  length wc = n -> length ac = n ->
+  Forall (fun w => length w = n) ws ->
+  Forall (fun a => length a = n) as_ ->
+  fold_right Rplus 0%R
+    (map (fun '(wb, ab) => rdot wb ac + rdot wc ab + rdot wc ac) (combine ws as_)) =
+  rdot (vsum_blocks n ws) ac + rdot wc (vsum_blocks n as_) + INR (length ws) * rdot wc ac.
+Proof.
+  intros n ws. induction ws as [| w ws' IH]; intros [| a as'] wc ac Hlen Hwc Hac Hws Has;
+    simpl in *; try lia.
+  - rewrite rdot_repeat_zero_l, rdot_repeat_zero_r by assumption. ring.
+  - inversion Hws as [| ? ? Hw Hws']; subst.
+    inversion Has as [| ? ? Ha Has']; subst.
+    rewrite IH by (try assumption; lia).
+    rewrite rdot_vadd_l by (try rewrite vsum_blocks_length by auto; congruence).
+    rewrite rdot_vadd_r by (try rewrite vsum_blocks_length by auto; congruence).
+    destruct (length ws'); simpl; ring.
+Qed.
+
+(* Cancellation 2b: positive scale s > 0 cancels in RMSNorm with eps >= 0
+   when eps is scaled to eps' = eps / s^2. *)
+Theorem rmsnorm_scale_cancel_eps : forall s eps (x : list R),
+  0 < s -> 0 <= eps -> 0 < sumsq x + INR (length x) * eps ->
+  let rms_eps (e : R) (v : list R) := sqrt (sumsq v / INR (length v) + e) in
+  forall xi,
+    (s * xi) / rms_eps (s * s * eps) (vscale s x) = xi / rms_eps eps x.
+Proof.
+  intros s eps x Hs Heps Hpos rms_eps xi. unfold rms_eps.
+  rewrite vscale_length, sumsq_vscale.
+  destruct x as [| x0 xs]; [simpl in Hpos; lra |].
+  assert (Hlen : 0 < INR (length (x0 :: xs))) by (apply lt_0_INR; simpl; lia).
+  assert (Hrad : 0 < sumsq (x0 :: xs) / INR (length (x0 :: xs)) + eps).
+  { apply (Rmult_lt_reg_r (INR (length (x0 :: xs)))); [exact Hlen |].
+    replace ((sumsq (x0 :: xs) / INR (length (x0 :: xs)) + eps) * INR (length (x0 :: xs)))
+      with (sumsq (x0 :: xs) + INR (length (x0 :: xs)) * eps) by (field; lra).
+    lra. }
+  replace (s * s * sumsq (x0 :: xs) / INR (length (x0 :: xs)) + s * s * eps)
+    with ((s * s) * (sumsq (x0 :: xs) / INR (length (x0 :: xs)) + eps)) by (field; lra).
+  rewrite sqrt_mult_alt by nra.
+  rewrite sqrt_square by lra.
+  assert (Hsq : 0 < sqrt (sumsq (x0 :: xs) / INR (length (x0 :: xs)) + eps))
+    by (apply sqrt_lt_R0; exact Hrad).
+  field; lra.
+Qed.
+
 (* Cancellation 1: positive row/tensor scale s > 0 commutes with ReLU. *)
 Theorem relu_scale_cancel : forall s x,
   0 < s -> Rmax 0 (s * x) = s * Rmax 0 x.

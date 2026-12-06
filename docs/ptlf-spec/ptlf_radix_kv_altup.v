@@ -257,6 +257,35 @@ Proof.
   field. lra.
 Qed.
 
+(* Cancellation-free direct-alpha parameterization: avoids (w/(Z+w) - 1) + 1
+   underflow to 0 in PTLF16 when Z > 1120 * w during long-context decode. *)
+Definition kv_altup_alpha (Z_prev w_new : R) : R :=
+  w_new / (Z_prev + w_new).
+
+Theorem kv_altup_alpha_bounds : forall Z_prev w_new,
+  0 < Z_prev ->
+  0 < w_new ->
+  0 < kv_altup_alpha Z_prev w_new < 1.
+Proof.
+  intros Z_prev w_new HZ Hw.
+  unfold kv_altup_alpha.
+  split.
+  - apply Rdiv_lt_0_compat; lra.
+  - apply Rmult_lt_reg_r with (Z_prev + w_new); [lra |].
+    unfold Rdiv. rewrite Rmult_assoc, Rinv_l by lra. lra.
+Qed.
+
+Theorem radix_kv_step_alpha_exact : forall N Z w v,
+  0 < Z ->
+  0 <= w ->
+  (N + w * v) / (Z + w) =
+  (N / Z) + kv_altup_alpha Z w * (v - N / Z).
+Proof.
+  intros N Z w v HZ Hw.
+  unfold kv_altup_alpha.
+  field. split; lra.
+Qed.
+
 (* Theorem 6: Merging an entire radix suffix chunk (Ks, Vs) into a cached prefix
    (Kp, Vp) is a SINGLE altup_correct_elem step where:
      pred = pred_act = laurel_kv_branch Kp Vp scale q,

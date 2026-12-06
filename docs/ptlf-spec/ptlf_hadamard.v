@@ -603,6 +603,15 @@ Proof. reflexivity. Qed.
 Theorem had32_signs_balanced : length (filter (fun b => b) had32_signs) = 16%nat.
 Proof. vm_compute. reflexivity. Qed.
 
+(* Antisymmetry of had32_sign_mask (0x8777 XOR 0x7888 = 0xFFFF):
+   bit (i + 16) = negb (bit i) for all i in [0..15], enabling Stage 1 of
+   FWHT32 to fuse sign_diag using a single 16-bit mask 0x7888. *)
+Theorem had32_sign_mask_antisymmetric :
+  forallb (fun i =>
+    Bool.eqb (Z.testbit had32_sign_mask (Z.of_nat (i + 16)))
+             (negb (Z.testbit had32_sign_mask (Z.of_nat i)))) (seq 0 16) = true.
+Proof. vm_compute. reflexivity. Qed.
+
 Lemma fwht_0_sum : forall k v,
   length v = (2 ^ k)%nat ->
   hd 0 (fwht k v) = fold_right Rplus 0 v.

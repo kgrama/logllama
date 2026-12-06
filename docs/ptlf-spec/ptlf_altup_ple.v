@@ -217,6 +217,14 @@ Proof.
   intros pred_act act. unfold altup_correct_elem. ring.
 Qed.
 
+(* Cancellation-free active-stream rewrite: avoids pred_act + (act - pred_act)
+   cancellation in finite PTLF16 and makes coef = 0 bit-exact (act + 0 = act). *)
+Theorem altup_correct_active_no_cancel : forall pred_act act coef,
+  altup_correct_elem pred_act pred_act act coef = act + coef * (act - pred_act).
+Proof.
+  intros pred_act act coef. unfold altup_correct_elem. ring.
+Qed.
+
 Theorem altup_correct_linear_innov : forall pred coef a b d1 d2,
   pred + (coef + 1) * (a * d1 + b * d2) =
   pred + a * ((coef + 1) * d1) + b * ((coef + 1) * d2).

@@ -108,6 +108,9 @@ static inline void ptlf_p16_sub_vec(uint16_t * dst, const uint16_t * a, const ui
     }
     for (; i < n; ++i) dst[i] = p16_sub(a[i], b[i]);
 }
+static inline void ptlf_p16_exp_vec(uint16_t * dst, const uint16_t * src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = p16_exp(src[i]);
+}
 static inline void ptlf_p16_silu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] = p16_silu(src[i]);
 }
@@ -257,6 +260,24 @@ static inline uint16_t ptlf_p16_sum_n_vec(const uint16_t * v, size_t n) {
         partials[np++] = ptlf_p16_sum_block256_vec(v + off, len);
     }
     return ptlf_p16_sum_block256_vec(partials, np);
+}
+
+/* Vectorized PTLF16 softmax: SIMD sub_v16 + gather-free exp_v32 + block-256 sum + div_v16 */
+static inline void ptlf_p16_softmax_vec(uint16_t * dst, const uint16_t * x, size_t n) {
+    if (n == 0) return;
+    uint16_t mx = x[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (p16_le_signed(mx, x[i])) mx = x[i];
+    }
+    const ptlf_isa_v16_t vmx = ptlf_isa_v16_set1(mx);
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_loadu(x + i), vmx));
+    }
+    for (; i < n; ++i) dst[i] = p16_sub(x[i], mx);
+    ptlf_p16_exp_vec(dst, dst, n);
+    const uint16_t s = ptlf_p16_sum_n_vec(dst, n);
+    ptlf_p16_div_scalar_vec(dst, dst, s, n);
 }
 
 static inline uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n) {

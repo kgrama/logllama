@@ -63,6 +63,8 @@ Extract Constant List.nth => "fun n l d -> if n < 0 then d else match Stdlib.Lis
 Extraction "ptlf_extracted.ml"
   (* Unified pure-log PTLF16 tables and primitives *)
   p16_mant_vals
+  p16_mant_q14_vals
+  p16_exp_scale_q10_vals
   p16_inv_q_vals
   p16_k_lut_vals
   trib_seq_vals
@@ -214,6 +216,9 @@ Extraction "ptlf_extracted.ml"
   isa_p16_div_v16
   isa_p16_add_v16
   isa_p16_sub_v16
+  isa_ptlf_rung_step_v16
+  isa_p16_sig_from_exp_v16
+  isa_p16_exp_v32
   isa_m32_mixed_rel_prod_v16
   isa_mant_poly3_v32
   isa_scale_down_binexp_v32

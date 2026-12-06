@@ -2379,17 +2379,24 @@ static inline void ptlf_train_gemm_mt(
 #endif
 }
 
-/* Stateless warmup-free rung-lattice update (0 bytes optimizer state) */
+/* Stateless warmup-free rung-lattice update (0 bytes optimizer state, portable SIMD) */
 static inline void ptlf_p16_rung_step_stateless(
         uint16_t * w, const uint16_t * g, int32_t delta_r, size_t n) {
     if (delta_r <= 0 || n == 0) {
         return;
     }
+    const int32_t dr_c = delta_r > 32767 ? 32767 : delta_r;
+    const ptlf_isa_v16_t vdr = ptlf_isa_v16_set1((uint16_t)dr_c);
+    const size_t n_vec = n - (n % (size_t)PTLF_ISA_V16_LANES);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if(ptlf_train_omp_should_par(8u, n))
 #endif
-    for (size_t i = 0; i < n; ++i) {
-        w[i] = (uint16_t)ptlf_ext_ptlf_rung_step_z((int32_t)w[i], (int32_t)g[i], delta_r);
+    for (size_t i = 0; i < n_vec; i += (size_t)PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(w + i, ptlf_ext_isa_ptlf_rung_step_v16(
+            ptlf_isa_v16_loadu(w + i), ptlf_isa_v16_loadu(g + i), vdr));
+    }
+    for (size_t i = n_vec; i < n; ++i) {
+        w[i] = (uint16_t)ptlf_ext_ptlf_rung_step_z((int32_t)w[i], (int32_t)g[i], dr_c);
     }
 }
 

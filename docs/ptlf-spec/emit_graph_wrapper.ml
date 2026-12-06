@@ -195,7 +195,7 @@ static inline void ptlf_graph_softmax_op(struct ggml_tensor * dst, const struct 
     const int64_t r0 = ((nrows * ith) / nth);
     const int64_t r1 = ((nrows * (ith + 1)) / nth);
     for (int64_t r = r0; (r < r1); (++r)) {
-        vk_softmax((((uint16_t *)(dst->data)) + (r * ne0)), (((const uint16_t *)(a->data)) + (r * ne0)), ((size_t)(ne0)));
+        ptlf_p16_softmax_vec((((uint16_t *)(dst->data)) + (r * ne0)), (((const uint16_t *)(a->data)) + (r * ne0)), ((size_t)(ne0)));
     }
 }
 static inline struct ggml_tensor * ptlf_graph_softmax(struct ggml_context * ctx, struct ggml_tensor * a) {

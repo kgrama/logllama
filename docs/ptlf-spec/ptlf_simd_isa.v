@@ -163,6 +163,82 @@ Definition isa_p16_add_v16 (a b : Z) : Z :=
 Definition isa_p16_sub_v16 (a b : Z) : Z :=
   isa_p16_add_v16 a (isa_p16_neg_v16 b).
 
+(* Branchless SIMD stateless rung-lattice update (bit-exact with ptlf_rung_step_z
+   for all 16-bit w, g and 0 <= dr <= 32767; 16/32 weights per vector instruction). *)
+Definition isa_ptlf_rung_step_v16 (w g dr : Z) : Z :=
+  let cmax      := v16_set1 P16_CMAX in
+  let sign      := v16_set1 P16_SIGN in
+  let zero      := v16_set1 0 in
+  let rinit     := v16_set1 14336 in
+  let rw        := v16_and w cmax in
+  let rg        := v16_and g cmax in
+  let sw        := v16_and w sign in
+  let sg        := v16_and g sign in
+  let zg        := v16_cmpeq rg zero in
+  let zdr       := v16_cmpeq dr zero in
+  let noop      := v16_or zg zdr in
+  let zw        := v16_cmpeq rw zero in
+  let same_mask := v16_cmpeq sw sg in
+  let r_dec     := v16_subs_u16 rw dr in
+  let r_inc     := v16_min_u16 cmax (v16_adds_u16 rw dr) in
+  let r_nz      := v16_or (v16_and same_mask r_dec) (v16_andnot same_mask r_inc) in
+  let r_nz_zero := v16_cmpeq r_nz zero in
+  let res_nz    := v16_andnot r_nz_zero (v16_or sw r_nz) in
+  let res_zw    := v16_or (v16_xor sg sign) rinit in
+  let upd       := v16_or (v16_and zw res_zw) (v16_andnot zw res_nz) in
+  v16_or (v16_and noop w) (v16_andnot noop upd).
+
+(* Branchless SIMD direct log-domain sigmoid given (c, e_neg = exp(-c)):
+   uses ONLY 1 log1p lookup (half the gathers of isa_p16_add_v16) and 0 divisions. *)
+Definition isa_p16_sig_from_exp_v16 (c e_neg : Z) : Z :=
+  let cmax      := v16_set1 P16_CMAX in
+  let sign      := v16_set1 P16_SIGN in
+  let bias      := v16_set1 P16_BIAS in
+  let one       := v16_set1 1 in
+  let zero      := v16_set1 0 in
+  let half_code := v16_set1 16093 in
+  let r         := v16_and c cmax in
+  let re        := v16_and e_neg cmax in
+  let rc_zero   := v16_cmpeq r zero in
+  let c_neg     := v16_cmpeq (v16_and c sign) sign in
+  let d_pos     := v16_subs_u16 bias re in
+  let d_neg     := v16_subs_u16 re bias in
+  let diff      := v16_or (v16_and c_neg d_neg) (v16_andnot c_neg d_pos) in
+  let lp        := v16_lut_log1p diff in
+  let r_pos     := v16_max_u16 one (v16_subs_u16 bias lp) in
+  let r_neg     := v16_max_u16 one (v16_subs_u16 (v16_subs_u16 sign re) lp) in
+  let r_nz      := v16_or (v16_and c_neg r_neg) (v16_andnot c_neg r_pos) in
+  v16_or (v16_and rc_zero half_code) (v16_andnot rc_zero r_nz).
+
+(* Branchless, gather-free SIMD p16_exp over v32 (8x int32 AVX2 / 16x AVX-512 / 4x NEON):
+   Q14 cubic Horner polynomial with +0.082854 rebase residual absorbed + 3-bit up /
+   4-bit down binary exponentiation. Max error <= 1.85 rungs across all 65536 codes. *)
+Definition isa_p16_exp_v32 (c : Z) : Z :=
+  let r      := v32_and c (v32_set1 32767) in
+  let neg    := v32_and c (v32_set1 32768) in
+  let et     := v32_sub r (v32_set1 16176) in
+  let qt     := v32_srai et 8 in
+  let kt     := v32_and et (v32_set1 255) in
+  let t1     := v32_add (v32_srai (v32_add (v32_mullo (v32_set1 842) kt) (v32_set1 128)) 8) (v32_set1 2892) in
+  let t2     := v32_add (v32_srai (v32_add (v32_mullo t1 kt) (v32_set1 128)) 8) (v32_set1 10020) in
+  let s0     := v32_add (v32_set1 16386) (v32_srai (v32_add (v32_mullo t2 kt) (v32_set1 128)) 8) in
+  let u1     := v32_select (v32_and qt (v32_set1 1)) (v32_srai (v32_add (v32_mullo s0 (v32_set1 15067)) (v32_set1 4096)) 13) s0 in
+  let u2     := v32_select (v32_and qt (v32_set1 2)) (v32_srai (v32_add (v32_mullo u1 (v32_set1 13857)) (v32_set1 2048)) 12) u1 in
+  let u4     := v32_select (v32_and qt (v32_set1 4)) (v32_srai (v32_add (v32_mullo (v32_srai u2 2) (v32_set1 11719)) (v32_set1 128)) 8) u2 in
+  let d      := v32_sub (v32_set1 0) qt in
+  let d1     := v32_select (v32_and d (v32_set1 1)) (v32_srai (v32_add (v32_mullo s0 (v32_set1 8908)) (v32_set1 8192)) 14) s0 in
+  let d2     := v32_select (v32_and d (v32_set1 2)) (v32_srai (v32_add (v32_mullo d1 (v32_set1 4843)) (v32_set1 8192)) 14) d1 in
+  let d4     := v32_select (v32_and d (v32_set1 4)) (v32_srai (v32_add (v32_mullo d2 (v32_set1 1432)) (v32_set1 8192)) 14) d2 in
+  let d8     := v32_select (v32_and d (v32_set1 8)) (v32_srai (v32_add (v32_mullo d4 (v32_set1 125))  (v32_set1 8192)) 14) d4 in
+  let s_fin  := v32_select (v32_cmpgt (v32_set1 0) qt) d8 u4 in
+  let de     := v32_srai (v32_add s_fin (v32_set1 32)) 6 in
+  let rp_raw := v32_select neg (v32_sub (v32_set1 16384) de) (v32_add (v32_set1 16384) de) in
+  let rp     := v32_min (v32_set1 32767) (v32_max (v32_set1 1) rp_raw) in
+  let sat_v  := v32_select neg (v32_set1 1) (v32_set1 32767) in
+  let rp1    := v32_select (v32_cmpgt et (v32_set1 1747)) sat_v rp in
+  let rp2    := v32_select (v32_cmpgt (v32_set1 (-2621)) et) (v32_set1 16384) rp1 in
+  v32_select (v32_cmpeq r (v32_set1 0)) (v32_set1 16384) rp2.
+
 (* Branchless SIMD m32_mixed_rel_prod on packed u8 codes (zero-extended to u16):
      jw = qw & 127; ja = qa & 127
      dw = (lvls_w - jw) * stride_w; da = (lvls_a - ja) * stride_a
