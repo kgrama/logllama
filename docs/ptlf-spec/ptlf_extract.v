@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard.
 
 Extraction Language OCaml.
 
@@ -321,4 +321,14 @@ Extraction "ptlf_extracted.ml"
   m2_bitnet_sign_bit
   m2_bitnet_b1_bit
   m2_bitnet_b0_bit
-  m2_bitnet_epilogue.
+  m2_bitnet_epilogue
+  (* Proved guarded SWAR2 packed arithmetic & SIMD ISA primitives *)
+  swar2_pack_sh
+  swar2_dot_sh
+  swar2_signed_dot
+  isa_swar2_pack8_v32
+  isa_swar2_dot8_v32
+  isa_swar2_signed_dot8_m2_m3_v32
+  isa_swar_byte_pack4_v32
+  isa_swar_byte_lo4_v32
+  isa_swar_byte_hi4_v32.

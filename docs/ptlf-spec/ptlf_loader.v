@@ -38,7 +38,8 @@ Definition is_important_role (r : tensor_role) : bool :=
   end.
 
 Definition clamp_bpw (B : Z) : Z :=
-  if B <=? 4 then 3
+  if B <=? 2 then 2
+  else if B <=? 4 then 3
   else if B <=? 6 then 5
   else if B <=? 8 then 7
   else 9.

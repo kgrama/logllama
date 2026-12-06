@@ -512,6 +512,41 @@ PTLF_FINLINE ptlf_isa_v16_t ptlf_ext_isa_neon_trib_bidx_v16(ptlf_isa_v16_t u) {
   return ptlf_isa_v16_add(ptlf_isa_v16_or(ptlf_isa_v16_slli(u, 1), ptlf_isa_v16_slli(u, 9)), ptlf_isa_v16_set1(INT32_C(256)));
 }
 
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_swar2_pack8_v32(ptlf_isa_v32_t a0, ptlf_isa_v32_t a1) {
+  return ptlf_isa_v32_or(a0, ptlf_isa_v32_slli(a1, 8));
+}
+
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_swar2_dot8_v32(ptlf_isa_v32_t w_rev, ptlf_isa_v32_t x_pack) {
+  return ptlf_isa_v32_and(ptlf_isa_v32_srli(ptlf_isa_v32_mullo(w_rev, x_pack), 8), ptlf_isa_v32_set1(INT32_C(255)));
+}
+
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_swar2_signed_dot8_m2_m3_v32(ptlf_isa_v32_t w0, ptlf_isa_v32_t w1, ptlf_isa_v32_t x0, ptlf_isa_v32_t x1) {
+  const ptlf_isa_v32_t mw = ptlf_isa_v32_set1(INT32_C(3));
+  const ptlf_isa_v32_t mx = ptlf_isa_v32_set1(INT32_C(7));
+  const ptlf_isa_v32_t u0 = ptlf_isa_v32_add(w0, mw);
+  const ptlf_isa_v32_t u1 = ptlf_isa_v32_add(w1, mw);
+  const ptlf_isa_v32_t v0 = ptlf_isa_v32_add(x0, mx);
+  const ptlf_isa_v32_t v1 = ptlf_isa_v32_add(x1, mx);
+  const ptlf_isa_v32_t wp = ptlf_ext_isa_swar2_pack8_v32(u1, u0);
+  const ptlf_isa_v32_t xp = ptlf_ext_isa_swar2_pack8_v32(v0, v1);
+  const ptlf_isa_v32_t raw = ptlf_ext_isa_swar2_dot8_v32(wp, xp);
+  const ptlf_isa_v32_t cu = ptlf_isa_v32_mullo(mx, ptlf_isa_v32_add(u0, u1));
+  const ptlf_isa_v32_t cv = ptlf_isa_v32_mullo(mw, ptlf_isa_v32_add(v0, v1));
+  return ptlf_isa_v32_add(ptlf_isa_v32_sub(ptlf_isa_v32_sub(raw, cu), cv), ptlf_isa_v32_set1(INT32_C(42)));
+}
+
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_swar_byte_pack4_v32(ptlf_isa_v32_t ua, ptlf_isa_v32_t ub) {
+  return ptlf_isa_v32_or(ua, ptlf_isa_v32_slli(ub, 4));
+}
+
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_swar_byte_lo4_v32(ptlf_isa_v32_t acc) {
+  return ptlf_isa_v32_and(acc, ptlf_isa_v32_set1(INT32_C(15)));
+}
+
+PTLF_FINLINE ptlf_isa_v32_t ptlf_ext_isa_swar_byte_hi4_v32(ptlf_isa_v32_t acc) {
+  return ptlf_isa_v32_srli(acc, 4);
+}
+
 /* =====================================================================
  * Runtime ISA Capability Probes & 32-Element Block-SIMD Leaf Primitives
  * ===================================================================== */

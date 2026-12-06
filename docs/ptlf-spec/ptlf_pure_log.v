@@ -163,7 +163,7 @@ Fixpoint enc_hi_loop (fuel : nat) (q_out s : Z) : Z * Z :=
   | S fuel' =>
       if s <? 7714527 then (q_out, s)
       else
-        let s' := if 60000000 <=? s then Z.shiftr s 12 * 2227 else Z.shiftr (Z.shiftr s 6 * 2227) 6 in
+        let s' := if 60000000 <=? s then Z.shiftr (s + 2048) 12 * 2227 else Z.shiftr (Z.shiftr (s + 32) 6 * 2227 + 32) 6 in
         enc_hi_loop fuel' (q_out + 1) s'
   end.
 
@@ -173,7 +173,7 @@ Fixpoint enc_lo_loop (fuel : nat) (q_out s : Z) : Z * Z :=
   | S fuel' =>
       if 4194304 <=? s then (q_out, s)
       else
-        let s' := Z.shiftr (Z.shiftr s 5 * 3767) 6 in
+        let s' := Z.shiftr (Z.shiftr (s + 16) 5 * 3767 + 32) 6 in
         if s' <=? 0 then (q_out - 1, 0)
         else enc_lo_loop fuel' (q_out - 1) s'
   end.
@@ -185,7 +185,7 @@ Definition p16_encode_mant_z (neg : bool) (q_out s : Z) : Z :=
     let '(q2, s2) := enc_lo_loop 64 q1 s1 in
     if s2 <=? 0 then 0
     else
-      let idx0 := Z.shiftr (Z.shiftr s2 11 - 2048) 2 in
+      let idx0 := Z.shiftr (Z.shiftr (s2 + 1024) 11 - 2048 + 2) 2 in
       let idx := if idx0 <? 0 then 0 else if 429 <? idx0 then 429 else idx0 in
       let k := k_lut_at idx in
       let r_raw := q2 * RUNGS16 + k + BIAS16 in
@@ -243,7 +243,7 @@ Definition p16_div_z (c1 c2 : Z) : Z :=
 Fixpoint exp_mul_loop (n : nat) (mval : Z) : Z :=
   match n with
   | O => mval
-  | S n' => exp_mul_loop n' (Z.shiftr (mval * 3767) 11)
+  | S n' => exp_mul_loop n' (Z.shiftr (mval * 3767 + 1024) 11)
   end.
 
 Definition p16_exp_z (c : Z) : Z :=
@@ -264,7 +264,7 @@ Definition p16_exp_z (c : Z) : Z :=
         let mval0 := mant_at kt in
         let mval :=
           if 0 <=? qt then exp_mul_loop (Z.to_nat qt) mval0
-          else Z.shiftr (mval0 * inv_q_at (- qt)) 11 in
+          else Z.shiftr (mval0 * inv_q_at (- qt) + 1024) 11 in
         let de := Z.shiftr (mval + 4) 3 in
         let rp := if neg then BIAS16 - de else BIAS16 + de in
         if rp <? 1 then 1 else if CODE_MAX16 <? rp then CODE_MAX16 else rp.
@@ -314,7 +314,8 @@ Definition had_trib_corr_z (k : Z) : Z :=
   else if k =? 3 then 16534 else if k =? 4 then 16243 else 16464.
 
 Definition clamp_odd_bpw (B : Z) : Z :=
-  if B <=? 4 then 3
+  if B <=? 2 then 2
+  else if B <=? 4 then 3
   else if B <=? 6 then 5
   else if B <=? 8 then 7
   else 9.
