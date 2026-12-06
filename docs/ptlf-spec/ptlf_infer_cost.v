@@ -1138,3 +1138,28 @@ Qed.
 Theorem causal_attn_contig_imbalance_pp128 :
   1408 < 2467.
 Proof. lia. Qed.
+
+(* Rule G4: fuse rms_scale_m7 directly into qkv_fused & ffn_glu_fused for small n_tokens (tg)
+   to eliminate 2 thread-pool barriers/layer (48 barriers/token on 24L). *)
+Definition ptlf_should_fuse_rms_into_gemm (n_tokens has_laurel has_cuda : Z) : Z :=
+  if andb (andb (0 <? n_tokens) (n_tokens <=? 4))
+          (andb (has_laurel =? 0) (has_cuda =? 0))
+  then 1 else 0.
+
+(* Rule G5: fuse Q and K RoPE into a single op (eliminates 1 barrier/layer = 24 barriers/token
+   and halves sincos angle computation across both pp and tg). *)
+Definition ptlf_should_fuse_rope_qk (use_fused_qkv has_q_norm has_k_norm has_q_gate is_shared_kv : Z) : Z :=
+  if andb (use_fused_qkv =? 1)
+     (andb (has_q_norm =? 0)
+     (andb (has_k_norm =? 0)
+     (andb (has_q_gate =? 0) (is_shared_kv =? 0))))
+  then 1 else 0.
+
+Definition barriers_per_layer_g4_g5 : Z := 11.
+
+Theorem graph_rules_g4_g5_reduce_barriers : forall n_layer,
+  0 < n_layer ->
+  n_layer * barriers_per_layer_g4_g5 < n_layer * barriers_per_layer_orig.
+Proof.
+  intros n_layer Hn. unfold barriers_per_layer_g4_g5, barriers_per_layer_orig. lia.
+Qed.

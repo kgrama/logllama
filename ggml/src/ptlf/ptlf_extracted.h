@@ -2534,6 +2534,22 @@ PTLF_FINLINE int32_t ptlf_ext_ptlf_rope_head_idx(int32_t th, int32_t n_heads) {
   }
 }
 
+PTLF_FINLINE int32_t ptlf_ext_ptlf_should_fuse_rms_into_gemm(int32_t n_tokens, int32_t has_laurel, int32_t has_cuda) {
+  if (((INT32_C(0) < n_tokens) && (n_tokens <= INT32_C(4))) && ((has_laurel == INT32_C(0)) && (has_cuda == INT32_C(0)))) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_should_fuse_rope_qk(int32_t use_fused_qkv, int32_t has_q_norm, int32_t has_k_norm, int32_t has_q_gate, int32_t is_shared_kv) {
+  if ((use_fused_qkv == INT32_C(1)) && ((has_q_norm == INT32_C(0)) && ((has_k_norm == INT32_C(0)) && ((has_q_gate == INT32_C(0)) && (is_shared_kv == INT32_C(0)))))) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
+}
+
 PTLF_FINLINE int32_t ptlf_ext_ptlf_train_block_m(int32_t isa) {
   if (isa == ptlf_ext_iSA_SCALAR()) {
     return INT32_C(32);

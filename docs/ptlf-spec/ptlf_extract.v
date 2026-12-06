@@ -364,6 +364,8 @@ Extraction "ptlf_extracted.ml"
   ptlf_attn_sched_step
   ptlf_rope_tok_idx
   ptlf_rope_head_idx
+  ptlf_should_fuse_rms_into_gemm
+  ptlf_should_fuse_rope_qk
   (* Proved full-model training step cost model & Rules T4/T5 policies *)
   ptlf_train_block_m
   ptlf_train_block_n
