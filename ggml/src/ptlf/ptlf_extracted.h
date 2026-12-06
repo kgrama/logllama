@@ -1347,16 +1347,20 @@ PTLF_FINLINE int32_t ptlf_ext_m_q8_chunk_shift(int32_t b, int32_t nb) {
 }
 
 PTLF_FINLINE int32_t ptlf_ext_m_q8_had_r_off(int32_t b) {
-  if (b <= INT32_C(3)) {
-    return INT32_C(-2772);
+  if (b <= INT32_C(2)) {
+    return INT32_C(-2416);
   } else {
-    if (b <= INT32_C(5)) {
-      return INT32_C(-3398);
+    if (b <= INT32_C(3)) {
+      return INT32_C(-2772);
     } else {
-      if (b <= INT32_C(7)) {
-        return INT32_C(-3990);
+      if (b <= INT32_C(5)) {
+        return INT32_C(-3398);
       } else {
-        return INT32_C(-4869);
+        if (b <= INT32_C(7)) {
+          return INT32_C(-3990);
+        } else {
+          return INT32_C(-4869);
+        }
       }
     }
   }
@@ -2072,6 +2076,18 @@ PTLF_FINLINE int32_t ptlf_ext_swar2_pack_sh(int32_t g, int32_t a0, int32_t a1) {
 
 PTLF_FINLINE int32_t ptlf_ext_swar2_dot_sh(int32_t g, int32_t w_rev_packed, int32_t x_packed) {
   return (ptlf_ext_asr((w_rev_packed * x_packed), g) & (ptlf_ext_lsl(INT32_C(1), g) - INT32_C(1)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_swar2_row_pack(int32_t g, int32_t wa, int32_t wb) {
+  return (wa + ptlf_ext_lsl(wb, g));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_swar2_row_hi(int32_t g, int32_t acc) {
+  return ptlf_ext_asr((acc + ptlf_ext_lsl(INT32_C(1), (g - INT32_C(1)))), g);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_swar2_row_lo(int32_t g, int32_t acc) {
+  return (acc - ptlf_ext_lsl(ptlf_ext_swar2_row_hi(g, acc), g));
 }
 
 #endif /* PTLF_EXTRACTED_H */

@@ -632,3 +632,150 @@ Definition isa_swar2_mac_m7_b8 (acc : b8_t) (vx w : b32_t) (sc : Z) : b8_t :=
 
 Definition isa_swar2_mac_m9_b8 (acc : b8_t) (x w : b32_i16_t) (sc : Z) : b8_t :=
   b8_swar2_mac_m9 acc x w sc.
+
+(* --------------------------------------------------------------------- *)
+(* 8. Signed 2-row guarded SWAR for vpmaddwd / vpdpwssd / vpmulld        *)
+(*    and VNNI vpdpbusd bit-serial bounds                                *)
+(* --------------------------------------------------------------------- *)
+
+Definition swar2_row_pack (g wa wb : Z) : Z :=
+  wa + Z.shiftl wb g.
+
+Definition swar2_row_hi (g acc : Z) : Z :=
+  Z.shiftr (acc + Z.shiftl 1 (g - 1)) g.
+
+Definition swar2_row_lo (g acc : Z) : Z :=
+  acc - Z.shiftl (swar2_row_hi g acc) g.
+
+Theorem swar2_row_split_exact : forall g da db,
+  1 <= g ->
+  -(2 ^ (g - 1)) <= da < 2 ^ (g - 1) ->
+  let acc := da + 2 ^ g * db in
+  swar2_row_lo g acc = da /\ swar2_row_hi g acc = db.
+Proof.
+  intros g da db Hg Hda acc.
+  assert (Hpow : 2 ^ g = 2 * 2 ^ (g - 1)).
+  { replace g with (Z.succ (g - 1)) at 1 by lia.
+    rewrite Z.pow_succ_r by lia. lia. }
+  assert (Hpos : 0 < 2 ^ (g - 1)) by (apply Z.pow_pos_nonneg; lia).
+  unfold swar2_row_lo, swar2_row_hi, acc.
+  rewrite !Z.shiftl_mul_pow2 by lia.
+  rewrite Z.shiftr_div_pow2 by lia.
+  rewrite Z.mul_1_l.
+  assert (Hhi : (da + 2 ^ g * db + 2 ^ (g - 1)) / 2 ^ g = db).
+  { replace (da + 2 ^ g * db + 2 ^ (g - 1))
+       with ((da + 2 ^ (g - 1)) + db * 2 ^ g) by ring.
+    rewrite Z.div_add by lia.
+    rewrite Z.div_small by lia. lia. }
+  rewrite Hhi. split; [ring | reflexivity].
+Qed.
+
+Theorem swar2_row_maddwd_exact : forall g wa0 wa1 wb0 wb1 x0 x1,
+  1 <= g ->
+  -(2 ^ (g - 1)) <= wa0 * x0 + wa1 * x1 < 2 ^ (g - 1) ->
+  let acc := swar2_row_pack g wa0 wb0 * x0 + swar2_row_pack g wa1 wb1 * x1 in
+  swar2_row_lo g acc = wa0 * x0 + wa1 * x1 /\
+  swar2_row_hi g acc = wb0 * x0 + wb1 * x1.
+Proof.
+  intros g wa0 wa1 wb0 wb1 x0 x1 Hg Hbound acc.
+  unfold acc, swar2_row_pack.
+  rewrite !Z.shiftl_mul_pow2 by lia.
+  replace ((wa0 + wb0 * 2 ^ g) * x0 + (wa1 + wb1 * 2 ^ g) * x1)
+     with ((wa0 * x0 + wa1 * x1) + 2 ^ g * (wb0 * x0 + wb1 * x1)) by ring.
+  apply swar2_row_split_exact; assumption.
+Qed.
+
+(* Concrete proved 2-row guarded SWAR bounds for vpmaddwd / vpdpwssd / vpmulld: *)
+
+(* m2 (|w| <= 3) x rotated m7 (|x| <= 127): g = 11 fits in signed int16_t for vpmaddwd/vpdpwssd *)
+Theorem ptlf_m2_vpmaddwd_swar2_guard :
+  3 + 2048 * 3 < 32768 /\ 2 * 3 * 127 < 1024 /\ 2048 = 2 ^ 11 /\ 1024 = 2 ^ 10.
+Proof. repeat split; lia. Qed.
+
+(* m3 (|w| <= 7) x rotated m7 (|x| <= 127): g = 12 fits in signed int16_t for vpmaddwd/vpdpwssd *)
+Theorem ptlf_m3_vpmaddwd_swar2_guard :
+  7 + 4096 * 7 < 32768 /\ 2 * 7 * 127 < 2048 /\ 4096 = 2 ^ 12 /\ 2048 = 2 ^ 11.
+Proof. repeat split; lia. Qed.
+
+(* m5 (|w| <= 31) x rotated m7 (|x| <= 127): g = 14 fits in signed int32_t for vpmulld *)
+Theorem ptlf_m5_vpmulld_swar2_guard :
+  (31 + 16384 * 31) * 127 * 2 < 2 ^ 31 /\ 2 * 31 * 127 < 8192 /\ 16384 = 2 ^ 14 /\ 8192 = 2 ^ 13.
+Proof. repeat split; lia. Qed.
+
+(* VNNI vpdpbusd (K = 4 bytes per lane) bit-serial 4-bit nibble guard (B = 16): *)
+Theorem vnni_vpdpbusd_bitserial_binary_k4 : 4 * 1 < 16.
+Proof. lia. Qed.
+
+Theorem vnni_vpdpbusd_bitserial_ternary_k4 : 4 * 2 < 16.
+Proof. lia. Qed.
+
+(* Portable 32-element block-SIMD 2-row guarded SWAR MAC for vpmaddwd/vpdpwssd (m2 g=11, m3 g=12):
+   processes 2 output rows simultaneously from a single pre-packed int16_t weight block. *)
+Definition b8_swar2_row2_i16_quads (x w_ab : b32_i16_t) (g : Z) : b8_t * b8_t :=
+  let xl0 := b16_lo (b32_i16_lo x) in let xl1 := b16_hi (b32_i16_lo x) in
+  let xh0 := b16_lo (b32_i16_hi x) in let xh1 := b16_hi (b32_i16_hi x) in
+  let wl0 := b16_lo (b32_i16_lo w_ab) in let wl1 := b16_hi (b32_i16_lo w_ab) in
+  let wh0 := b16_lo (b32_i16_hi w_ab) in let wh1 := b16_hi (b32_i16_hi w_ab) in
+  let pl0_0 := b8_0 xl0 * b8_0 wl0 + b8_1 xl0 * b8_1 wl0 in
+  let ph0_0 := b8_0 xh0 * b8_0 wh0 + b8_1 xh0 * b8_1 wh0 in
+  let pl0_1 := b8_2 xl0 * b8_2 wl0 + b8_3 xl0 * b8_3 wl0 in
+  let ph0_1 := b8_2 xh0 * b8_2 wh0 + b8_3 xh0 * b8_3 wh0 in
+  let pl0_2 := b8_4 xl0 * b8_4 wl0 + b8_5 xl0 * b8_5 wl0 in
+  let ph0_2 := b8_4 xh0 * b8_4 wh0 + b8_5 xh0 * b8_5 wh0 in
+  let pl0_3 := b8_6 xl0 * b8_6 wl0 + b8_7 xl0 * b8_7 wl0 in
+  let ph0_3 := b8_6 xh0 * b8_6 wh0 + b8_7 xh0 * b8_7 wh0 in
+  let pl1_0 := b8_0 xl1 * b8_0 wl1 + b8_1 xl1 * b8_1 wl1 in
+  let ph1_0 := b8_0 xh1 * b8_0 wh1 + b8_1 xh1 * b8_1 wh1 in
+  let pl1_1 := b8_2 xl1 * b8_2 wl1 + b8_3 xl1 * b8_3 wl1 in
+  let ph1_1 := b8_2 xh1 * b8_2 wh1 + b8_3 xh1 * b8_3 wh1 in
+  let pl1_2 := b8_4 xl1 * b8_4 wl1 + b8_5 xl1 * b8_5 wl1 in
+  let ph1_2 := b8_4 xh1 * b8_4 wh1 + b8_5 xh1 * b8_5 wh1 in
+  let pl1_3 := b8_6 xl1 * b8_6 wl1 + b8_7 xl1 * b8_7 wl1 in
+  let ph1_3 := b8_6 xh1 * b8_6 wh1 + b8_7 xh1 * b8_7 wh1 in
+  (mk_b8 (swar2_row_lo g pl0_0 + swar2_row_lo g ph0_0)
+         (swar2_row_lo g pl0_1 + swar2_row_lo g ph0_1)
+         (swar2_row_lo g pl0_2 + swar2_row_lo g ph0_2)
+         (swar2_row_lo g pl0_3 + swar2_row_lo g ph0_3)
+         (swar2_row_lo g pl1_0 + swar2_row_lo g ph1_0)
+         (swar2_row_lo g pl1_1 + swar2_row_lo g ph1_1)
+         (swar2_row_lo g pl1_2 + swar2_row_lo g ph1_2)
+         (swar2_row_lo g pl1_3 + swar2_row_lo g ph1_3),
+   mk_b8 (swar2_row_hi g pl0_0 + swar2_row_hi g ph0_0)
+         (swar2_row_hi g pl0_1 + swar2_row_hi g ph0_1)
+         (swar2_row_hi g pl0_2 + swar2_row_hi g ph0_2)
+         (swar2_row_hi g pl0_3 + swar2_row_hi g ph0_3)
+         (swar2_row_hi g pl1_0 + swar2_row_hi g ph1_0)
+         (swar2_row_hi g pl1_1 + swar2_row_hi g ph1_1)
+         (swar2_row_hi g pl1_2 + swar2_row_hi g ph1_2)
+         (swar2_row_hi g pl1_3 + swar2_row_hi g ph1_3)).
+
+Definition b8_swar2_mac2_m2 (acc : b8_t * b8_t) (x w_ab : b32_i16_t) (sca scb : Z) : b8_t * b8_t :=
+  let '(acc_a, acc_b) := acc in
+  let '(qa, qb) := b8_swar2_row2_i16_quads x w_ab 11 in
+  (b8_add acc_a (b8_mullo qa (b8_set1 sca)),
+   b8_add acc_b (b8_mullo qb (b8_set1 scb))).
+
+Definition b8_swar2_mac2_m3 (acc : b8_t * b8_t) (x w_ab : b32_i16_t) (sca scb : Z) : b8_t * b8_t :=
+  let '(acc_a, acc_b) := acc in
+  let '(qa, qb) := b8_swar2_row2_i16_quads x w_ab 12 in
+  (b8_add acc_a (b8_mullo qa (b8_set1 sca)),
+   b8_add acc_b (b8_mullo qb (b8_set1 scb))).
+
+(* Portable 32-element block-SIMD 2-row guarded SWAR MAC for vpmulld (m5 g=14):
+   w_ab holds 32 pre-packed int32_t values wa + 16384 * wb in a b32_i32_t. *)
+Definition b8_swar2_mac2_m5 (acc : b8_t * b8_t) (x : b32_i16_t) (w_ab : b32_i32_t) (sca scb : Z) : b8_t * b8_t :=
+  let '(acc_a, acc_b) := acc in
+  let w_as_i16 := mk_b32_i16 (mk_b16 (b32_i32_0 w_ab) (b32_i32_1 w_ab))
+                             (mk_b16 (b32_i32_2 w_ab) (b32_i32_3 w_ab)) in
+  let '(qa, qb) := b8_swar2_row2_i16_quads x w_as_i16 14 in
+  (b8_add acc_a (b8_mullo qa (b8_set1 sca)),
+   b8_add acc_b (b8_mullo qb (b8_set1 scb))).
+
+Definition isa_swar2_mac2_m2_b8 (acc : b8_t * b8_t) (x w_ab : b32_i16_t) (sca scb : Z) : b8_t * b8_t :=
+  b8_swar2_mac2_m2 acc x w_ab sca scb.
+
+Definition isa_swar2_mac2_m3_b8 (acc : b8_t * b8_t) (x w_ab : b32_i16_t) (sca scb : Z) : b8_t * b8_t :=
+  b8_swar2_mac2_m3 acc x w_ab sca scb.
+
+Definition isa_swar2_mac2_m5_b8 (acc : b8_t * b8_t) (x : b32_i16_t) (w_ab : b32_i32_t) (sca scb : Z) : b8_t * b8_t :=
+  b8_swar2_mac2_m5 acc x w_ab sca scb.

@@ -248,6 +248,9 @@ typedef struct {
     int32_t * amx_wsum128;
     int16_t * amx_wrel;
     int16_t * raw_i16;
+    int8_t * raw_i8;
+    int16_t * swar2_i16;
+    int32_t * swar2_i32;
     uint32_t * m2_bp;
 } ptlf_quant_tensor_t;
 
@@ -286,6 +289,12 @@ static inline void ptlf_quant_tensor_free(ptlf_quant_tensor_t * t) {
         t->amx_wrel = NULL;
         free(t->raw_i16);
         t->raw_i16 = NULL;
+        free(t->raw_i8);
+        t->raw_i8 = NULL;
+        free(t->swar2_i16);
+        t->swar2_i16 = NULL;
+        free(t->swar2_i32);
+        t->swar2_i32 = NULL;
         free(t->m2_bp);
         t->m2_bp = NULL;
         t->n_rows16 = 0;
@@ -889,7 +898,21 @@ static inline uint16_t ptlf_gemm_row1_q8(
     const size_t blk_stride = (rr < W->n_rows4) ? 4u : 1u;
     const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     int32_t hsum = 0;
-    if (W->bpw >= 9) {
+    if (W->q_u32 == NULL) {
+        const size_t r0 = rr & ~(size_t)3u;
+        const size_t t_blk = r0 * nb;
+        int32_t h4[4] = {0, 0, 0, 0};
+        if (W->swar2_i16 != NULL) {
+            ptlf_q8_tile4x1_swar2_i16_simd(h4, W->bpw, W->swar2_i16 + (r0 / 4u) * nb * 64u, W->w_rel + t_blk, ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+        } else if (W->swar2_i32 != NULL) {
+            ptlf_q8_tile4x1_swar2_m5_simd(h4, W->swar2_i32 + (r0 / 4u) * nb * 64u, W->w_rel + t_blk, ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+        } else if (W->raw_i8 != NULL) {
+            ptlf_q8_tile4x1_raw_i8_simd(h4, W->raw_i8 + (r0 / 4u) * nb * 128u, W->w_rel + t_blk, ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+        } else if (W->raw_i16 != NULL) {
+            ptlf_q8_tile4x1_raw_i16_simd(h4, W->bpw, W->raw_i16 + (r0 / 4u) * nb * 128u, W->w_rel + t_blk, ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
+        }
+        hsum = h4[rr & 3u];
+    } else if (W->bpw >= 9) {
         hsum = ptlf_q8_row1_poly_i16_simd(
             W->bpw, W->q_u32 + blk0 * wpb, W->w_rel + blk0, blk_stride,
             ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
@@ -922,7 +945,23 @@ static inline void ptlf_gemm_tile4x1_q8(
     const size_t tile_blk = r * nb;
     const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     int32_t hsum4[4];
-    if (W->bpw >= 9) {
+    if (W->swar2_i16 != NULL) {
+        ptlf_q8_tile4x1_swar2_i16_simd(
+            hsum4, W->bpw, W->swar2_i16 + (r / 4u) * nb * 64u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+    } else if (W->swar2_i32 != NULL) {
+        ptlf_q8_tile4x1_swar2_m5_simd(
+            hsum4, W->swar2_i32 + (r / 4u) * nb * 64u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+    } else if (W->raw_i8 != NULL) {
+        ptlf_q8_tile4x1_raw_i8_simd(
+            hsum4, W->raw_i8 + (r / 4u) * nb * 128u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base, nb), xrel, nb, sh_chunk);
+    } else if (W->raw_i16 != NULL) {
+        ptlf_q8_tile4x1_raw_i16_simd(
+            hsum4, W->bpw, W->raw_i16 + (r / 4u) * nb * 128u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
+    } else if (W->bpw >= 9) {
         ptlf_q8_tile4x1_poly_i16_simd(
             hsum4, W->bpw, W->q_u32 + tile_blk * wpb, W->w_rel + tile_blk,
             ptlf_m8_tok_i16_c(base), xrel, nb, sh_chunk);
@@ -969,7 +1008,31 @@ static inline void ptlf_gemm_tile4x2_q8(
     const size_t tile_blk = r * nb;
     const size_t wpb = (size_t)ptlf_ext_m_poly_words_per_blk((int32_t)W->bpw);
     int32_t hsum[2][4];
-    if (W->bpw >= 9) {
+    if (W->swar2_i16 != NULL) {
+        ptlf_q8_tile4x2_swar2_i16_simd(
+            hsum, W->bpw, W->swar2_i16 + (r / 4u) * nb * 64u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base0, nb), ptlf_m8_tok_rel_c(base0, nb),
+            ptlf_m8_tok_i8_c(base1, nb), ptlf_m8_tok_rel_c(base1, nb),
+            nb, sh_chunk);
+    } else if (W->swar2_i32 != NULL) {
+        ptlf_q8_tile4x2_swar2_m5_simd(
+            hsum, W->swar2_i32 + (r / 4u) * nb * 64u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base0, nb), ptlf_m8_tok_rel_c(base0, nb),
+            ptlf_m8_tok_i8_c(base1, nb), ptlf_m8_tok_rel_c(base1, nb),
+            nb, sh_chunk);
+    } else if (W->raw_i8 != NULL) {
+        ptlf_q8_tile4x2_raw_i8_simd(
+            hsum, W->raw_i8 + (r / 4u) * nb * 128u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i8_c(base0, nb), ptlf_m8_tok_rel_c(base0, nb),
+            ptlf_m8_tok_i8_c(base1, nb), ptlf_m8_tok_rel_c(base1, nb),
+            nb, sh_chunk);
+    } else if (W->raw_i16 != NULL) {
+        ptlf_q8_tile4x2_raw_i16_simd(
+            hsum, W->bpw, W->raw_i16 + (r / 4u) * nb * 128u, W->w_rel + tile_blk,
+            ptlf_m8_tok_i16_c(base0), ptlf_m8_tok_rel_c(base0, nb),
+            ptlf_m8_tok_i16_c(base1), ptlf_m8_tok_rel_c(base1, nb),
+            nb, sh_chunk);
+    } else if (W->bpw >= 9) {
         ptlf_q8_tile4x2_poly_i16_simd(
             hsum, W->bpw, W->q_u32 + tile_blk * wpb, W->w_rel + tile_blk,
             ptlf_m8_tok_i16_c(base0), ptlf_m8_tok_rel_c(base0, nb),
@@ -1327,7 +1390,7 @@ static inline void ptlf_gemm_raw_buf_core(
                 memcpy(dst_p16 + (size_t)t * n_rows + r, out4, 4 * sizeof(uint16_t));
             }
         }
-    } else if (n_tokens > 2 && r + 4u <= r1 && r + 4u <= W->n_rows4) {
+    } else if (W->q_u32 != NULL && n_tokens > 2 && r + 4u <= r1 && r + 4u <= W->n_rows4) {
         const size_t elem_sz = (W->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
         const size_t unp_bytes = nb * 128u * elem_sz;
         int16_t w_stk[16384];
@@ -2042,7 +2105,7 @@ static inline void ptlf_graph_moe_mmid_m32_op(struct ggml_tensor * dst, const st
             const size_t fr = base_r + r;
             if (((fr & 3u) == 0u) && (r + 4u <= r1) && (fr + 4u <= W->n_rows4)) {
                 size_t p = offs[e];
-                if (counts[e] > 2u) {
+                if (W->q_u32 != NULL && counts[e] > 2u) {
                     const uint32_t * wu32_tile = W->q_u32 + (fr * nb) * wpb;
                     if (W->bpw >= 9) ptlf_unpack_tile4_poly_m9_i16((int16_t *)w_unp, wu32_tile, nb);
                     else             ptlf_unpack_tile4_poly_i8((int8_t *)w_unp, wu32_tile, nb, W->bpw);
@@ -3286,7 +3349,7 @@ static inline void ptlf_graph_ffn_glu_fused_op(struct ggml_tensor * dst, const s
                 }
             }
         }
-    } else if (n_tokens > 2 && r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4) {
+    } else if (Wg->q_u32 != NULL && Wu->q_u32 != NULL && n_tokens > 2 && r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4) {
         const size_t elem_g = (Wg->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
         const size_t elem_u = (Wu->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
         const size_t bytes_g = nb * 128u * elem_g;
@@ -3626,7 +3689,7 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
                         out_base[(size_t)t * out_stride + lr + (size_t)ri] = v;
                     }
                 }
-            } else if (n_tokens > 2) {
+            } else if (W->q_u32 != NULL && n_tokens > 2) {
                 const size_t elem_sz = (W->bpw >= 9) ? sizeof(int16_t) : sizeof(int8_t);
                 const size_t unp_bytes = nb * 128u * elem_sz;
                 int16_t w_stk[16384];

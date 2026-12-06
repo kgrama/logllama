@@ -647,7 +647,8 @@ Definition m_q8_chunk_shift (B nb : Z) : Z :=
   else 8.
 
 Definition m_q8_had_r_off (B : Z) : Z :=
-  if B <=? 3 then -2772
+  if B <=? 2 then -2416
+  else if B <=? 3 then -2772
   else if B <=? 5 then -3398
   else if B <=? 7 then -3990
   else -4869.

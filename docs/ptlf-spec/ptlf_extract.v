@@ -29,7 +29,7 @@ Extraction NoInline
   b16_pack_s32 b8_lo_s16 b8_hi_s16 b16_m9_to_i8
   b32_pack_s16 b32_pack2_m3
   b8_mac_i8 b8_mac2x2_i8 b8_mac4x2_dot32 b8_mac_m9 b8_dot_i16_i8 b8_dot_i16
-  b8_swar2_mac_m7 b8_swar2_mac_m9
+  b8_swar2_mac_m7 b8_swar2_mac_m9 b8_swar2_mac2_m2 b8_swar2_mac2_m3 b8_swar2_mac2_m5
   b32_u8_bias128 b32_sad_u8 b8_dpbusd b8_dpbusd_pair b8_dpwssd b32_set1_i8
   b32_zip_lo_i8 b32_zip_hi_i8 b8_smmla2 b8_zip64_2x2 b8_combine_lo4 b8_sdot_i8.
 
@@ -327,6 +327,7 @@ Extraction "ptlf_extracted.ml"
   swar2_pack_sh
   swar2_dot_sh
   swar2_signed_dot
+  swar2_row_pack
   isa_swar2_pack8_v32
   isa_swar2_dot8_v32
   isa_swar2_signed_dot8_m2_m3_v32
@@ -334,4 +335,7 @@ Extraction "ptlf_extracted.ml"
   isa_swar_byte_lo4_v32
   isa_swar_byte_hi4_v32
   isa_swar2_mac_m7_b8
-  isa_swar2_mac_m9_b8.
+  isa_swar2_mac_m9_b8
+  isa_swar2_mac2_m2_b8
+  isa_swar2_mac2_m3_b8
+  isa_swar2_mac2_m5_b8.

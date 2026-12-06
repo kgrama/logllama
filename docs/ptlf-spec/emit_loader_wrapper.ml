@@ -53,7 +53,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
         size_t n_rows, size_t n_cols,
         ptlf_quant_tensor_t * out) {
     const size_t nb = (n_cols + 31) / 32;
-    const size_t n_rows4 = (n_rows / 4) * 4;
+    const size_t n_rows4 = ((n_rows + 3u) / 4u) * 4u;
     int k_pow2 = 0;
     const size_t nb_pow2 = ptlf_nb_pow2(nb, &k_pow2);
 
@@ -70,12 +70,12 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
     uint16_t max_g = gamma ? ptlf_p16_max_r_vec_simd(gamma, n_cols) : PTLF_ONE16;
     out->s_T = p16_add(p16_mul(max_d, max_g), PTLF_ONE16);
 
-    const size_t wpb    = (size_t) ptlf_ext_m_poly_words_per_blk((int32_t) B);
+    const size_t wpb    = (size_t) ptlf_ext_m_poly_words_per_blk((int32_t) ((B <= 2) ? 3 : B));
     const int corr_k    = (int) ptlf_ext_select_corr_k(enable_corr != 0, (int32_t) B);
-    const size_t total_blks = (n_rows && nb) ? (n_rows * nb) : 1;
+    const size_t total_blks = (n_rows4 && nb) ? (n_rows4 * nb) : 1;
 
-    out->row_scales  = (uint16_t *) calloc(n_rows ? n_rows : 1, sizeof(uint16_t));
-    out->row_r_bias  = (int32_t  *) calloc(n_rows ? n_rows : 1, sizeof(int32_t));
+    out->row_scales  = (uint16_t *) calloc(n_rows4 ? n_rows4 : 1, sizeof(uint16_t));
+    out->row_r_bias  = (int32_t  *) calloc(n_rows4 ? n_rows4 : 1, sizeof(int32_t));
     out->w_rel       = (int16_t  *) calloc(total_blks, sizeof(int16_t));
     out->q_u32       = (uint32_t *) calloc(total_blks * wpb, sizeof(uint32_t));
     out->corr_k      = corr_k;
@@ -226,65 +226,20 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
     }
 #endif
 
-    if ((ptlf_isa_amx_available() || ptlf_isa_has_vnni()) && B <= 7 && n_rows >= 16 && nb > 0) {
-        const size_t n_panels16 = n_rows / 16;
-        out->n_rows16    = n_panels16 * 16;
-        out->amx_b       = (int8_t  *) malloc(n_panels16 * nb * 512u);
-        out->amx_wsum128 = (int32_t *) malloc(n_panels16 * nb * 16u * sizeof(int32_t));
-        out->amx_wrel    = (int16_t *) malloc(n_panels16 * nb * 16u * sizeof(int16_t));
-        if (out->amx_b && out->amx_wsum128 && out->amx_wrel) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_panels16 >= 4)
-#endif
-            for (size_t p = 0; p < n_panels16; ++p) {
-                const size_t r = p * 16u;
-                int8_t * w_tiles = (int8_t *) malloc(4u * nb * 128u);
-                if (!w_tiles) continue;
-                for (size_t tg = 0; tg < 4u; ++tg) {
-                    ptlf_unpack_tile4_poly_i8(w_tiles + tg * nb * 128u, out->q_u32 + ((r + tg * 4u) * nb) * wpb, nb, B);
-                }
-                int8_t  * b_dst  = out->amx_b       + p * nb * 512u;
-                int32_t * ws_dst = out->amx_wsum128 + p * nb * 16u;
-                int16_t * wr_dst = out->amx_wrel    + p * nb * 16u;
-                for (size_t b = 0; b < nb; ++b) {
-                    ptlf_isa_amx_pack_b16_k32(
-                        b_dst + b * 512u, ws_dst + b * 16u,
-                        w_tiles + 0u * nb * 128u + b * 128u,
-                        w_tiles + 1u * nb * 128u + b * 128u,
-                        w_tiles + 2u * nb * 128u + b * 128u,
-                        w_tiles + 3u * nb * 128u + b * 128u);
-                    for (size_t tg = 0; tg < 4u; ++tg) {
-                        memcpy(wr_dst + b * 16u + tg * 4u, out->w_rel + (r + tg * 4u) * nb + b * 4u, 4u * sizeof(int16_t));
-                    }
-                }
-                free(w_tiles);
-            }
-        } else {
-            free(out->amx_b); out->amx_b = NULL;
-            free(out->amx_wsum128); out->amx_wsum128 = NULL;
-            free(out->amx_wrel); out->amx_wrel = NULL;
-            out->n_rows16 = 0;
-        }
-    }
+    /* 1-time load-time weight packing:
+       m2/m3 -> 2-row guarded SWAR int16_t (vpmaddwd/vpdpwssd)
+       m5    -> 2-row guarded SWAR int32_t (vpmulld)
+       m7    -> AMX/VNNI amx_b or vector raw_i8 (vpmaddubsw/vpdpbusd/sdot/smmla)
+       m9    -> vector raw_i16 (vpmaddwd/vpdpwssd)
+       Then free out->q_u32 immediately (zero duplicate weight RAM). */
+    int packed_ok = 0;
+    const int B_poly = (B <= 2) ? 3 : B;
 
-    if (B >= 9 && n_rows4 > 0 && nb > 0) {
-        const size_t n_tiles4 = n_rows4 / 4;
-        out->raw_i16 = (int16_t *) malloc(n_tiles4 * nb * 128u * sizeof(int16_t));
-        if (out->raw_i16) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
-#endif
-            for (size_t tg = 0; tg < n_tiles4; ++tg) {
-                const size_t r = tg * 4u;
-                ptlf_unpack_tile4_poly_m9_i16(out->raw_i16 + tg * nb * 128u, out->q_u32 + (r * nb) * wpb, nb);
-            }
-        }
-    }
-
-    if (B == 2 && n_rows4 > 0 && nb > 0) {
-        const size_t n_tiles4 = n_rows4 / 4;
-        out->m2_bp = (uint32_t *) malloc(n_tiles4 * nb * 12u * sizeof(uint32_t));
-        if (out->m2_bp) {
+    if (B <= 3 && n_rows4 > 0 && nb > 0) {
+        const size_t n_tiles4 = n_rows4 / 4u;
+        const int g_swar = (B <= 2) ? 11 : 12;
+        out->swar2_i16 = (int16_t *) malloc(n_tiles4 * nb * 64u * sizeof(int16_t));
+        if (out->swar2_i16) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
 #endif
@@ -292,11 +247,125 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
                 const size_t r = tg * 4u;
                 int8_t * w_tile = (int8_t *) malloc(nb * 128u);
                 if (!w_tile) continue;
-                ptlf_unpack_tile4_poly_i8(w_tile, out->q_u32 + (r * nb) * wpb, nb, B);
-                ptlf_isa_m2_bitnet_pack_tile4(out->m2_bp + tg * nb * 12u, w_tile, nb);
+                ptlf_unpack_tile4_poly_i8(w_tile, out->q_u32 + (r * nb) * wpb, nb, B_poly);
+                for (size_t ri = 0; ri < 4u; ++ri) {
+                    if (r + ri >= n_rows) {
+                        for (size_t b = 0; b < nb; ++b) memset(w_tile + b * 128u + ri * 32u, 0, 32u);
+                    }
+                }
+                ptlf_isa_swar2_pack_tile4_i16(out->swar2_i16 + tg * nb * 64u, w_tile, nb, g_swar);
                 free(w_tile);
             }
+            packed_ok = 1;
         }
+    } else if (B == 5 && n_rows4 > 0 && nb > 0) {
+        const size_t n_tiles4 = n_rows4 / 4u;
+        out->swar2_i32 = (int32_t *) malloc(n_tiles4 * nb * 64u * sizeof(int32_t));
+        if (out->swar2_i32) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
+#endif
+            for (size_t tg = 0; tg < n_tiles4; ++tg) {
+                const size_t r = tg * 4u;
+                int8_t * w_tile = (int8_t *) malloc(nb * 128u);
+                if (!w_tile) continue;
+                ptlf_unpack_tile4_poly_i8(w_tile, out->q_u32 + (r * nb) * wpb, nb, B_poly);
+                for (size_t ri = 0; ri < 4u; ++ri) {
+                    if (r + ri >= n_rows) {
+                        for (size_t b = 0; b < nb; ++b) memset(w_tile + b * 128u + ri * 32u, 0, 32u);
+                    }
+                }
+                ptlf_isa_swar2_pack_tile4_i32(out->swar2_i32 + tg * nb * 64u, w_tile, nb);
+                free(w_tile);
+            }
+            packed_ok = 1;
+        }
+    } else if (B == 7 && n_rows4 > 0 && nb > 0) {
+        if ((ptlf_isa_amx_available() || ptlf_isa_has_vnni()) && n_rows >= 16 && (n_rows % 16u == 0u)) {
+            const size_t n_panels16 = n_rows / 16u;
+            out->n_rows16    = n_panels16 * 16u;
+            out->amx_b       = (int8_t  *) malloc(n_panels16 * nb * 512u);
+            out->amx_wsum128 = (int32_t *) malloc(n_panels16 * nb * 16u * sizeof(int32_t));
+            out->amx_wrel    = (int16_t *) malloc(n_panels16 * nb * 16u * sizeof(int16_t));
+            if (out->amx_b && out->amx_wsum128 && out->amx_wrel) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_panels16 >= 4)
+#endif
+                for (size_t p = 0; p < n_panels16; ++p) {
+                    const size_t r = p * 16u;
+                    int8_t * w_tiles = (int8_t *) malloc(4u * nb * 128u);
+                    if (!w_tiles) continue;
+                    for (size_t tg = 0; tg < 4u; ++tg) {
+                        ptlf_unpack_tile4_poly_i8(w_tiles + tg * nb * 128u, out->q_u32 + ((r + tg * 4u) * nb) * wpb, nb, B_poly);
+                    }
+                    int8_t  * b_dst  = out->amx_b       + p * nb * 512u;
+                    int32_t * ws_dst = out->amx_wsum128 + p * nb * 16u;
+                    int16_t * wr_dst = out->amx_wrel    + p * nb * 16u;
+                    for (size_t b = 0; b < nb; ++b) {
+                        ptlf_isa_amx_pack_b16_k32(
+                            b_dst + b * 512u, ws_dst + b * 16u,
+                            w_tiles + 0u * nb * 128u + b * 128u,
+                            w_tiles + 1u * nb * 128u + b * 128u,
+                            w_tiles + 2u * nb * 128u + b * 128u,
+                            w_tiles + 3u * nb * 128u + b * 128u);
+                        for (size_t tg = 0; tg < 4u; ++tg) {
+                            memcpy(wr_dst + b * 16u + tg * 4u, out->w_rel + (r + tg * 4u) * nb + b * 4u, 4u * sizeof(int16_t));
+                        }
+                    }
+                    free(w_tiles);
+                }
+                packed_ok = 1;
+            } else {
+                free(out->amx_b); out->amx_b = NULL;
+                free(out->amx_wsum128); out->amx_wsum128 = NULL;
+                free(out->amx_wrel); out->amx_wrel = NULL;
+                out->n_rows16 = 0;
+            }
+        }
+        if (!packed_ok) {
+            const size_t n_tiles4 = n_rows4 / 4u;
+            out->raw_i8 = (int8_t *) malloc(n_tiles4 * nb * 128u);
+            if (out->raw_i8) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
+#endif
+                for (size_t tg = 0; tg < n_tiles4; ++tg) {
+                    const size_t r = tg * 4u;
+                    int8_t * dst = out->raw_i8 + tg * nb * 128u;
+                    ptlf_unpack_tile4_poly_i8(dst, out->q_u32 + (r * nb) * wpb, nb, B_poly);
+                    for (size_t ri = 0; ri < 4u; ++ri) {
+                        if (r + ri >= n_rows) {
+                            for (size_t b = 0; b < nb; ++b) memset(dst + b * 128u + ri * 32u, 0, 32u);
+                        }
+                    }
+                }
+                packed_ok = 1;
+            }
+        }
+    } else if (B >= 9 && n_rows4 > 0 && nb > 0) {
+        const size_t n_tiles4 = n_rows4 / 4u;
+        out->raw_i16 = (int16_t *) malloc(n_tiles4 * nb * 128u * sizeof(int16_t));
+        if (out->raw_i16) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
+#endif
+            for (size_t tg = 0; tg < n_tiles4; ++tg) {
+                const size_t r = tg * 4u;
+                int16_t * dst = out->raw_i16 + tg * nb * 128u;
+                ptlf_unpack_tile4_poly_m9_i16(dst, out->q_u32 + (r * nb) * wpb, nb);
+                for (size_t ri = 0; ri < 4u; ++ri) {
+                    if (r + ri >= n_rows) {
+                        for (size_t b = 0; b < nb; ++b) memset(dst + b * 128u + ri * 32u, 0, 32u * sizeof(int16_t));
+                    }
+                }
+            }
+            packed_ok = 1;
+        }
+    }
+
+    if (packed_ok) {
+        free(out->q_u32);
+        out->q_u32 = NULL;
     }
 }
 
