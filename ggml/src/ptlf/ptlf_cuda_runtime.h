@@ -85,6 +85,36 @@ int ptlf_cuda_adamw_m7_run(
     size_t           n,
     size_t           n_blocks);
 
+// Run stateless warmup-free rung-lattice update on CUDA GPU (0 bytes VRAM optimizer state).
+// Returns 1 on success, 0 to fall back to CPU.
+int ptlf_cuda_rung_step_run(
+    uint16_t       * w,
+    const uint16_t * g,
+    int32_t          delta_r,
+    size_t           n);
+
+// Run 2-phase causal GQA attention backward (sliding window + stop-grad Radix KV) on CUDA GPU.
+// Returns 1 on success, 0 to fall back to CPU.
+int ptlf_cuda_attn_bwd_sw_run(
+    uint16_t       * dq,
+    uint16_t       * dk,
+    uint16_t       * dv,
+    const uint16_t * dout,
+    const uint16_t * q,
+    const uint16_t * k,
+    const uint16_t * v,
+    const uint16_t * radix_k,
+    const uint16_t * radix_v,
+    size_t           radix_len,
+    const uint16_t * probs,
+    size_t           probs_stride,
+    size_t           attn_window,
+    int              n_head,
+    int              n_head_kv,
+    int              head_dim,
+    uint16_t         attn_scale,
+    size_t           n_tokens);
+
 #ifdef __cplusplus
 }
 #endif

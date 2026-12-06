@@ -1289,6 +1289,12 @@ static inline void ptlf_p16_causal_attn_bwd_sw(
         const uint16_t * radix_k, const uint16_t * radix_v, size_t radix_len,
         const uint16_t * probs, size_t probs_stride, size_t attn_window,
         int n_head, int n_head_kv, int head_dim, uint16_t attn_scale, size_t n_tokens) {
+#if defined(PTLF_HAVE_CUDA)
+    if (ptlf_cuda_attn_bwd_sw_run(dq, dk, dv, dout, q, k, v, radix_k, radix_v, radix_len,
+            probs, probs_stride, attn_window, n_head, n_head_kv, head_dim, attn_scale, n_tokens)) {
+        return;
+    }
+#endif
     const int q_dim = n_head * head_dim;
     const int kv_dim = n_head_kv * head_dim;
     const int n_rep = n_head / n_head_kv;
@@ -2385,6 +2391,11 @@ static inline void ptlf_p16_rung_step_stateless(
     if (delta_r <= 0 || n == 0) {
         return;
     }
+#if defined(PTLF_HAVE_CUDA)
+    if (ptlf_cuda_rung_step_run(w, g, delta_r, n)) {
+        return;
+    }
+#endif
     const int32_t dr_c = delta_r > 32767 ? 32767 : delta_r;
     const ptlf_isa_v16_t vdr = ptlf_isa_v16_set1((uint16_t)dr_c);
     const size_t n_vec = n - (n % (size_t)PTLF_ISA_V16_LANES);

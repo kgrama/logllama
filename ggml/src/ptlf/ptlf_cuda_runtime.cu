@@ -59,6 +59,22 @@ struct ptlf_cuda_state {
     size_t     cap_aw_w   = 0;
     uint16_t * d_aw_g     = nullptr;
     size_t     cap_aw_g   = 0;
+    uint16_t * d_bw_do    = nullptr;
+    size_t     cap_bw_do  = 0;
+    uint16_t * d_bw_pr    = nullptr;
+    size_t     cap_bw_pr  = 0;
+    uint16_t * d_bw_ds    = nullptr;
+    size_t     cap_bw_ds  = 0;
+    uint16_t * d_bw_rk    = nullptr;
+    size_t     cap_bw_rk  = 0;
+    uint16_t * d_bw_rv    = nullptr;
+    size_t     cap_bw_rv  = 0;
+    uint16_t * d_bw_dq    = nullptr;
+    size_t     cap_bw_dq  = 0;
+    uint16_t * d_bw_dk    = nullptr;
+    size_t     cap_bw_dk  = 0;
+    uint16_t * d_bw_dv    = nullptr;
+    size_t     cap_bw_dv  = 0;
     size_t     vram_used = 0;
     size_t     vram_cap  = 0;
 
@@ -94,6 +110,14 @@ struct ptlf_cuda_state {
         if (d_fa_sinks) cudaFree(d_fa_sinks);
         if (d_aw_w) cudaFree(d_aw_w);
         if (d_aw_g) cudaFree(d_aw_g);
+        if (d_bw_do) cudaFree(d_bw_do);
+        if (d_bw_pr) cudaFree(d_bw_pr);
+        if (d_bw_ds) cudaFree(d_bw_ds);
+        if (d_bw_rk) cudaFree(d_bw_rk);
+        if (d_bw_rv) cudaFree(d_bw_rv);
+        if (d_bw_dq) cudaFree(d_bw_dq);
+        if (d_bw_dk) cudaFree(d_bw_dk);
+        if (d_bw_dv) cudaFree(d_bw_dv);
     }
 };
 
@@ -132,6 +156,18 @@ extern "C" int ptlf_cuda_enabled(void) {
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         // Reserve 2 GB headroom for activations and driver
         get_state().vram_cap = (free_b > (2ULL << 30)) ? (free_b - (2ULL << 30)) : (free_b / 2);
+    }
+    // Upload Coq-proved bit-exact log1p/log1m LUTs to CUDA constant memory (11.3 KB)
+    uint16_t h_log1p[PTLF_D_LOG_LUT_N];
+    uint16_t h_log1m[PTLF_D_LOG_LUT_N];
+    for (int i = 0; i < PTLF_D_LOG_LUT_N; ++i) {
+        h_log1p[i] = (uint16_t) ptlf_ext_tbl_p16_log1p_lut_vals[i];
+        h_log1m[i] = (uint16_t) ptlf_ext_tbl_p16_log1m_lut_vals[i];
+    }
+    if (cudaMemcpyToSymbol(ptlf_d_log1p_lut, h_log1p, sizeof(h_log1p)) != cudaSuccess ||
+        cudaMemcpyToSymbol(ptlf_d_log1m_lut, h_log1m, sizeof(h_log1m)) != cudaSuccess) {
+        cached = 0;
+        return 0;
     }
     cached = 1;
     return 1;
@@ -480,4 +516,106 @@ extern "C" int ptlf_cuda_adamw_m7_run(
 
     cudaError_t err = cudaMemcpy(w, st.d_aw_w, n * sizeof(uint16_t), cudaMemcpyDeviceToHost);
     return (err == cudaSuccess) ? 1 : 0;
+}
+
+extern "C" int ptlf_cuda_rung_step_run(
+    uint16_t       * w,
+    const uint16_t * g,
+    int32_t          delta_r,
+    size_t           n) {
+    if (!ptlf_cuda_enabled() || !w || !g) return 0;
+    if (n == 0 || delta_r <= 0) return 1;
+
+    ptlf_cuda_state & st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    if (!ensure_buf(&st.d_aw_w, &st.cap_aw_w, n) ||
+        !ensure_buf(&st.d_aw_g, &st.cap_aw_g, n)) {
+        return 0;
+    }
+
+    cudaMemcpy(st.d_aw_w, w, n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_aw_g, g, n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    uint32_t grid = (uint32_t) ((n + 255) / 256);
+    ptlf_cuda_rung_step_kernel<<<grid, 256>>>(st.d_aw_w, st.d_aw_g, delta_r, n);
+
+    cudaError_t err = cudaMemcpy(w, st.d_aw_w, n * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    return (err == cudaSuccess) ? 1 : 0;
+}
+
+extern "C" int ptlf_cuda_attn_bwd_sw_run(
+    uint16_t       * dq,
+    uint16_t       * dk,
+    uint16_t       * dv,
+    const uint16_t * dout,
+    const uint16_t * q,
+    const uint16_t * k,
+    const uint16_t * v,
+    const uint16_t * radix_k,
+    const uint16_t * radix_v,
+    size_t           radix_len,
+    const uint16_t * probs,
+    size_t           probs_stride,
+    size_t           attn_window,
+    int              n_head,
+    int              n_head_kv,
+    int              head_dim,
+    uint16_t         attn_scale,
+    size_t           n_tokens) {
+    if (!ptlf_cuda_enabled() || !dq || !dk || !dv || !dout || !q || !k || !v || !probs) return 0;
+    if (head_dim <= 0 || head_dim > 256 || n_head <= 0 || n_head_kv <= 0 || n_tokens == 0) return 0;
+
+    const size_t q_elems  = n_tokens * (size_t) n_head * (size_t) head_dim;
+    const size_t kv_elems = n_tokens * (size_t) n_head_kv * (size_t) head_dim;
+    const size_t pr_elems = (size_t) n_head * n_tokens * probs_stride;
+    const size_t r_len    = (radix_k && radix_v && attn_window > 0) ? radix_len : 0;
+    const size_t rk_elems = r_len * (size_t) n_head_kv * (size_t) head_dim;
+
+    ptlf_cuda_state & st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    if (!ensure_buf(&st.d_fa_q,  &st.cap_fa_q,  q_elems)  ||
+        !ensure_buf(&st.d_fa_k,  &st.cap_fa_k,  kv_elems) ||
+        !ensure_buf(&st.d_fa_v,  &st.cap_fa_v,  kv_elems) ||
+        !ensure_buf(&st.d_bw_do, &st.cap_bw_do, q_elems)  ||
+        !ensure_buf(&st.d_bw_pr, &st.cap_bw_pr, pr_elems) ||
+        !ensure_buf(&st.d_bw_ds, &st.cap_bw_ds, pr_elems) ||
+        !ensure_buf(&st.d_bw_dq, &st.cap_bw_dq, q_elems)  ||
+        !ensure_buf(&st.d_bw_dk, &st.cap_bw_dk, kv_elems) ||
+        !ensure_buf(&st.d_bw_dv, &st.cap_bw_dv, kv_elems)) {
+        return 0;
+    }
+    if (rk_elems > 0) {
+        if (!ensure_buf(&st.d_bw_rk, &st.cap_bw_rk, rk_elems) ||
+            !ensure_buf(&st.d_bw_rv, &st.cap_bw_rv, rk_elems)) {
+            return 0;
+        }
+        cudaMemcpy(st.d_bw_rk, radix_k, rk_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(st.d_bw_rv, radix_v, rk_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    }
+
+    cudaMemcpy(st.d_fa_q,  q,     q_elems  * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_fa_k,  k,     kv_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_fa_v,  v,     kv_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_bw_do, dout,  q_elems  * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_bw_pr, probs, pr_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    dim3 grid1((uint32_t) n_head, (uint32_t) n_tokens);
+    ptlf_cuda_attn_bwd_phase1_kernel<<<grid1, 32>>>(
+        st.d_bw_dq, st.d_bw_ds, st.d_bw_do, st.d_fa_k, st.d_fa_v,
+        rk_elems ? st.d_bw_rk : nullptr, rk_elems ? st.d_bw_rv : nullptr, (uint32_t) r_len,
+        st.d_bw_pr, (uint32_t) probs_stride, (uint32_t) attn_window,
+        attn_scale, (uint32_t) n_tokens, (uint32_t) n_head, (uint32_t) n_head_kv, (uint32_t) head_dim);
+
+    dim3 grid2((uint32_t) n_head_kv, (uint32_t) n_tokens);
+    ptlf_cuda_attn_bwd_phase2_kernel<<<grid2, 32>>>(
+        st.d_bw_dk, st.d_bw_dv, st.d_bw_do, st.d_fa_q, st.d_bw_pr, st.d_bw_ds,
+        (uint32_t) probs_stride, (uint32_t) attn_window, (uint32_t) r_len,
+        (uint32_t) n_tokens, (uint32_t) n_head, (uint32_t) n_head_kv, (uint32_t) head_dim);
+
+    cudaError_t e1 = cudaMemcpy(dq, st.d_bw_dq, q_elems  * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    cudaError_t e2 = cudaMemcpy(dk, st.d_bw_dk, kv_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    cudaError_t e3 = cudaMemcpy(dv, st.d_bw_dv, kv_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    return (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) ? 1 : 0;
 }

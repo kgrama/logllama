@@ -16,6 +16,15 @@
 #define PTLF_ADD_CUTOFF 14
 #define PTLF_INV_LN_T16 16592
 #endif
+#define PTLF_D_LOG_LUT_N 2826
+#define PTLF_D_RUNG_INIT 14336
+#if defined(__CUDACC__)
+__device__ __constant__ uint16_t ptlf_d_log1p_lut[PTLF_D_LOG_LUT_N];
+__device__ __constant__ uint16_t ptlf_d_log1m_lut[PTLF_D_LOG_LUT_N];
+#else
+extern uint16_t ptlf_d_log1p_lut[PTLF_D_LOG_LUT_N];
+extern uint16_t ptlf_d_log1m_lut[PTLF_D_LOG_LUT_N];
+#endif
 __device__ __forceinline__ uint16_t ptlf_d_code_r(uint16_t c) {
     return ((uint16_t)((c & PTLF_CODE_MAX16)));
 }
@@ -182,6 +191,7 @@ __device__ __forceinline__ void ptlf_d_add_to_acc(int32_t * sum, int32_t * q, ui
     int32_t cs = (ptlf_d_code_neg(c) ? (-val) : val);
     ptlf_d_acc_merge(sum, q, cs, cq);
 }
+/* O(1) constant-memory LUT PTLF16 add (bit-exact with Coq p16_add_z) */
 __device__ __forceinline__ uint16_t ptlf_d_add(uint16_t c1, uint16_t c2) {
     uint16_t r1 = ptlf_d_code_r(c1);
     uint16_t r2 = ptlf_d_code_r(c2);
@@ -201,25 +211,52 @@ __device__ __forceinline__ uint16_t ptlf_d_add(uint16_t c1, uint16_t c2) {
         n1 = n2;
         n2 = tn;
     }
-    if (((r1 == r2) && (n1 != n2))) {
+    int32_t diff = ((int32_t)(r1)) - ((int32_t)(r2));
+    if (((diff == 0) && (n1 != n2))) {
         return 0;
     }
-    int32_t q1 = (((int32_t)((r1 >> 8))) - 64);
-    int32_t q2 = (((int32_t)((r2 >> 8))) - 64);
-    int32_t d = (q1 - q2);
-    if ((d >= PTLF_ADD_CUTOFF)) {
+    if ((diff >= 2825)) {
         return (n1 ? ((uint16_t)((PTLF_SIGN16 | r1))) : r1);
     }
-    int32_t v1 = (ptlf_d_mant_poly3(((int32_t)((r1 & 255)))) << 11);
-    int32_t v2 = (ptlf_d_mant_poly3(((int32_t)((r2 & 255)))) * ptlf_d_inv_q_binexp(d));
-    int32_t s = ((n1 == n2) ? (v1 + v2) : (v1 - v2));
-    if ((s <= 0)) {
+    if ((n1 == n2)) {
+        int32_t r_out = ((int32_t)(r1)) + ((int32_t)(ptlf_d_log1p_lut[diff]));
+        uint16_t rc = ((uint16_t)((r_out > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : r_out));
+        return (n1 ? ((uint16_t)((PTLF_SIGN16 | rc))) : rc);
+    }
+    int32_t r_out = ((int32_t)(r1)) - ((int32_t)(ptlf_d_log1m_lut[diff]));
+    if ((r_out <= 0)) {
         return 0;
     }
-    return ptlf_d_encode_mant(n1, q1, s);
+    uint16_t rc = ((uint16_t)(r_out));
+    return (n1 ? ((uint16_t)((PTLF_SIGN16 | rc))) : rc);
 }
 __device__ __forceinline__ uint16_t ptlf_d_sub(uint16_t c1, uint16_t c2) {
     return ptlf_d_add(c1, ptlf_d_neg(c2));
+}
+/* Coq-proved stateless warmup-free rung-lattice update (ptlf_rung_step_z) */
+__device__ __forceinline__ uint16_t ptlf_d_rung_step(uint16_t w, uint16_t g, int32_t delta_r) {
+    uint16_t rg = ptlf_d_code_r(g);
+    if (((rg == 0) || (delta_r <= 0))) {
+        return w;
+    }
+    uint16_t rw = ptlf_d_code_r(w);
+    int ng = ptlf_d_code_neg(g);
+    int32_t dr = ((delta_r > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : delta_r);
+    if ((rw == 0)) {
+        return (ng ? ((uint16_t)(PTLF_D_RUNG_INIT)) : ((uint16_t)((PTLF_SIGN16 | PTLF_D_RUNG_INIT))));
+    }
+    int nw = ptlf_d_code_neg(w);
+    if ((nw == ng)) {
+        int32_t r_out = ((int32_t)(rw)) - dr;
+        if ((r_out <= 0)) {
+            return 0;
+        }
+        uint16_t rc = ((uint16_t)(r_out));
+        return (nw ? ((uint16_t)((PTLF_SIGN16 | rc))) : rc);
+    }
+    int32_t r_out = ((int32_t)(rw)) + dr;
+    uint16_t rc = ((uint16_t)((r_out > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : r_out));
+    return (nw ? ((uint16_t)((PTLF_SIGN16 | rc))) : rc);
 }
 __device__ __forceinline__ uint16_t ptlf_d_of_pos_int(int32_t n) {
     if ((n <= 0)) {
@@ -938,6 +975,162 @@ __global__ void ptlf_cuda_flash_attn_kernel(uint16_t * dst, const uint16_t * q, 
         uint32_t d = ((ri * 32u) + lane);
         if ((d < hd)) {
             dst[(q_base + ((size_t)(d)))] = ptlf_d_div(o_reg[ri], l_cur);
+        }
+    }
+}
+
+/* Stateless warmup-free rung-lattice optimizer kernel (0 bytes VRAM opt state) */
+__global__ void ptlf_cuda_rung_step_kernel(
+        uint16_t * w, const uint16_t * g, int32_t delta_r, size_t n) {
+    size_t idx = ((size_t)(blockIdx.x) * (size_t)(blockDim.x)) + (size_t)(threadIdx.x);
+    if (idx < n) {
+        w[idx] = ptlf_d_rung_step(w[idx], g[idx], delta_r);
+    }
+}
+
+/* Coq-proved sliding-window helpers on device */
+__device__ __forceinline__ uint32_t ptlf_d_sw_start(uint32_t t, uint32_t win) {
+    if (win == 0u || t + 1u <= win) {
+        return 0u;
+    }
+    return (t + 1u) - win;
+}
+__device__ __forceinline__ uint32_t ptlf_d_sw_len(uint32_t t, uint32_t win) {
+    return (t + 1u) - ptlf_d_sw_start(t, win);
+}
+__device__ __forceinline__ uint32_t ptlf_d_radix_pfx_use(uint32_t t, uint32_t win, uint32_t r_len) {
+    if (win == 0u || r_len == 0u) {
+        return 0u;
+    }
+    if (t + 1u >= win) {
+        return 0u;
+    }
+    uint32_t need = win - (t + 1u);
+    return (need < r_len) ? need : r_len;
+}
+
+/* 2-phase causal GQA attention backward (Phase 1): grid (n_head, n_tokens), 32 lanes/block.
+ * Writes disjoint dscore_all[h, t, :] and dq[t, h, :] -> zero atomicAdd. */
+__global__ void ptlf_cuda_attn_bwd_phase1_kernel(
+        uint16_t * dq, uint16_t * dscore_all,
+        const uint16_t * dout, const uint16_t * k, const uint16_t * v,
+        const uint16_t * radix_k, const uint16_t * radix_v, uint32_t r_len,
+        const uint16_t * probs, uint32_t probs_stride, uint32_t attn_window,
+        uint16_t attn_scale, uint32_t n_tokens, uint32_t n_head, uint32_t n_head_kv, uint32_t hd) {
+    uint32_t h = blockIdx.x;
+    uint32_t t = blockIdx.y;
+    if ((h >= n_head) || (t >= n_tokens)) {
+        return;
+    }
+    uint32_t lane = threadIdx.x;
+    uint32_t kv_group = n_head / n_head_kv;
+    uint32_t kh = h / kv_group;
+    uint32_t q_dim = n_head * hd;
+    uint32_t kv_dim = n_head_kv * hd;
+    uint32_t n_regs = (hd + 31u) / 32u;
+    uint32_t sw_start = ptlf_d_sw_start(t, attn_window);
+    uint32_t sw_len   = ptlf_d_sw_len(t, attn_window);
+    uint32_t pfx_use  = ptlf_d_radix_pfx_use(t, attn_window, r_len);
+    uint32_t tot_len  = pfx_use + sw_len;
+    uint32_t r_off    = r_len - pfx_use;
+
+    uint16_t do_reg[8];
+    size_t q_base = ((size_t)t * (size_t)q_dim) + ((size_t)h * (size_t)hd);
+    for (uint32_t ri = 0u; ri < n_regs; ++ri) {
+        uint32_t d = ri * 32u + lane;
+        do_reg[ri] = (d < hd) ? dout[q_base + (size_t)d] : 0;
+    }
+    const uint16_t * pt = probs + (((size_t)h * (size_t)n_tokens + (size_t)t) * (size_t)probs_stride);
+    uint16_t * ds_out   = dscore_all + (((size_t)h * (size_t)n_tokens + (size_t)t) * (size_t)probs_stride);
+
+    /* Pass 1: compute dprobs[j] = dot(dout, v_j) and ds_t = sum_j pt[j] * dprobs[j] */
+    int32_t psum = 0;
+    int32_t pq = 0;
+    for (uint32_t j = 0u; j < tot_len; ++j) {
+        const uint16_t * vj = (j < pfx_use)
+            ? (radix_v + ((size_t)(r_off + j) * (size_t)kv_dim) + ((size_t)kh * (size_t)hd))
+            : (v + ((size_t)(sw_start + (j - pfx_use)) * (size_t)kv_dim) + ((size_t)kh * (size_t)hd));
+        int32_t dsum = 0;
+        int32_t dq_e = 0;
+        for (uint32_t ri = 0u; ri < n_regs; ++ri) {
+            uint32_t d = ri * 32u + lane;
+            if (d < hd) {
+                ptlf_d_add_to_acc(&dsum, &dq_e, ptlf_d_mul(do_reg[ri], vj[d]));
+            }
+        }
+        ptlf_d_warp_reduce_acc(&dsum, &dq_e);
+        if (lane == 0u) {
+            uint16_t dp = ptlf_d_acc_finish(dsum, dq_e);
+            ds_out[j] = dp;
+            ptlf_d_add_to_acc(&psum, &pq, ptlf_d_mul(pt[j], dp));
+        }
+    }
+    uint32_t ds_t_u = (lane == 0u) ? (uint32_t)ptlf_d_acc_finish(psum, pq) : 0u;
+    uint16_t ds_t = (uint16_t)__shfl_sync(4294967295u, ds_t_u, 0);
+
+    /* Pass 2: finalize dscore[j] and accumulate dq[t, h, d] = sum_j dscore[j] * k_j[d] */
+    for (uint32_t j = lane; j < tot_len; j += 32u) {
+        ds_out[j] = ptlf_d_mul(attn_scale, ptlf_d_mul(pt[j], ptlf_d_sub(ds_out[j], ds_t)));
+    }
+    __syncwarp(4294967295u);
+    for (uint32_t ri = 0u; ri < n_regs; ++ri) {
+        uint32_t d = ri * 32u + lane;
+        if (d < hd) {
+            int32_t qsum = 0;
+            int32_t qq = 0;
+            for (uint32_t j = 0u; j < tot_len; ++j) {
+                const uint16_t * kj = (j < pfx_use)
+                    ? (radix_k + ((size_t)(r_off + j) * (size_t)kv_dim) + ((size_t)kh * (size_t)hd))
+                    : (k + ((size_t)(sw_start + (j - pfx_use)) * (size_t)kv_dim) + ((size_t)kh * (size_t)hd));
+                ptlf_d_add_to_acc(&qsum, &qq, ptlf_d_mul(ds_out[j], kj[d]));
+            }
+            dq[q_base + (size_t)d] = ptlf_d_acc_finish(qsum, qq);
+        }
+    }
+}
+
+/* 2-phase causal GQA attention backward (Phase 2): grid (n_head_kv, n_tokens), 32 lanes/block.
+ * Writes disjoint dv[s, kh, :] and dk[s, kh, :] -> zero atomicAdd. */
+__global__ void ptlf_cuda_attn_bwd_phase2_kernel(
+        uint16_t * dk, uint16_t * dv,
+        const uint16_t * dout, const uint16_t * q,
+        const uint16_t * probs, const uint16_t * dscore_all,
+        uint32_t probs_stride, uint32_t attn_window, uint32_t r_len,
+        uint32_t n_tokens, uint32_t n_head, uint32_t n_head_kv, uint32_t hd) {
+    uint32_t kh = blockIdx.x;
+    uint32_t s  = blockIdx.y;
+    if ((kh >= n_head_kv) || (s >= n_tokens)) {
+        return;
+    }
+    uint32_t lane = threadIdx.x;
+    uint32_t kv_group = n_head / n_head_kv;
+    uint32_t h_beg = kh * kv_group;
+    uint32_t h_end = (h_beg + kv_group < n_head) ? (h_beg + kv_group) : n_head;
+    uint32_t q_dim = n_head * hd;
+    uint32_t kv_dim = n_head_kv * hd;
+    uint32_t n_regs = (hd + 31u) / 32u;
+    uint32_t t_end = (attn_window > 0u && s + attn_window < n_tokens) ? (s + attn_window) : n_tokens;
+    size_t kv_base = ((size_t)s * (size_t)kv_dim) + ((size_t)kh * (size_t)hd);
+
+    for (uint32_t ri = 0u; ri < n_regs; ++ri) {
+        uint32_t d = ri * 32u + lane;
+        if (d < hd) {
+            int32_t vsum = 0, vq = 0;
+            int32_t ksum = 0, kq = 0;
+            for (uint32_t h = h_beg; h < h_end; ++h) {
+                const uint16_t * ph_base  = probs      + ((size_t)h * (size_t)n_tokens * (size_t)probs_stride);
+                const uint16_t * dsh_base = dscore_all + ((size_t)h * (size_t)n_tokens * (size_t)probs_stride);
+                for (uint32_t t = s; t < t_end; ++t) {
+                    uint32_t sw_start = ptlf_d_sw_start(t, attn_window);
+                    uint32_t pfx_use  = ptlf_d_radix_pfx_use(t, attn_window, r_len);
+                    uint32_t slot = pfx_use + (s - sw_start);
+                    size_t q_off = ((size_t)t * (size_t)q_dim) + ((size_t)h * (size_t)hd) + (size_t)d;
+                    ptlf_d_add_to_acc(&vsum, &vq, ptlf_d_mul(ph_base[(size_t)t * (size_t)probs_stride + (size_t)slot], dout[q_off]));
+                    ptlf_d_add_to_acc(&ksum, &kq, ptlf_d_mul(dsh_base[(size_t)t * (size_t)probs_stride + (size_t)slot], q[q_off]));
+                }
+            }
+            dv[kv_base + (size_t)d] = ptlf_d_acc_finish(vsum, vq);
+            dk[kv_base + (size_t)d] = ptlf_d_acc_finish(ksum, kq);
         }
     }
 }

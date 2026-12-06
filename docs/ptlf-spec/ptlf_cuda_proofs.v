@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith Reals List Lra Lia.
-From PTLF Require Import ptlf_trib ptlf16 ptlf_amx_epilogue ptlf_train_amx_moe_ssm.
+From PTLF Require Import ptlf_trib ptlf16 ptlf_amx_epilogue ptlf_train_amx_moe_ssm ptlf_log_lut ptlf_stateless_train.
 Import ListNotations.
 
 Open Scope Z_scope.
@@ -297,4 +297,62 @@ Proof.
   - apply Z.mod_pos_bound; lia.
   - apply Z.mod_pos_bound; lia.
   - pose proof (Z.div_mod d 32 ltac:(lia)). lia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 7. CUDA Constant-Memory LUT, Stateless Rung Kernel, and 2-Phase Bwd   *)
+(* --------------------------------------------------------------------- *)
+
+(* Both 2826-entry uint16_t log1p/log1m LUTs (11304 bytes) fit in CUDA 64 KB constant cache *)
+Theorem cuda_log_lut_fits_constant_mem :
+  2 * P16_LOG1P_LUT_N * 2 <= 65536 /\ 2 * P16_LOG1M_LUT_N * 2 <= 65536.
+Proof.
+  unfold P16_LOG1P_LUT_N, P16_LOG1M_LUT_N. lia.
+Qed.
+
+(* 1D grid of ceil(n/256) blocks x 256 threads covers every param index uniquely with 0 VRAM opt state *)
+Theorem cuda_rung_step_grid_cover : forall n i,
+  0 < n -> 0 <= i < n ->
+  let grid := (n + 255) / 256 in
+  let bid := i / 256 in
+  let tid := i mod 256 in
+  0 <= bid < grid /\ 0 <= tid < 256 /\ bid * 256 + tid = i /\
+  opt_state_bytes_rung n = 0.
+Proof.
+  intros n i Hn Hi. cbv zeta.
+  pose proof (Z.div_mod i 256 ltac:(lia)).
+  pose proof (Z.mod_pos_bound i 256 ltac:(lia)).
+  pose proof (Z.div_mod (n + 255) 256 ltac:(lia)).
+  pose proof (Z.mod_pos_bound (n + 255) 256 ltac:(lia)).
+  unfold opt_state_bytes_rung. lia.
+Qed.
+
+(* 2-phase CUDA attention backward: Phase 1 (h, t) writes disjoint dq offsets;
+   Phase 2 (h_kv, s) writes disjoint dk/dv offsets -> zero atomicAdd required. *)
+Theorem cuda_attn_bwd_phase1_disjoint : forall n_head hd h1 t1 h2 t2 d1 d2,
+  0 < n_head -> 0 < hd ->
+  0 <= h1 < n_head -> 0 <= h2 < n_head ->
+  0 <= t1 -> 0 <= t2 ->
+  0 <= d1 < hd -> 0 <= d2 < hd ->
+  (h1 <> h2 \/ t1 <> t2) ->
+  (t1 * n_head + h1) * hd + d1 <> (t2 * n_head + h2) * hd + d2.
+Proof.
+  intros n_head hd h1 t1 h2 t2 d1 d2 Hnh Hhd Hh1 Hh2 Ht1 Ht2 Hd1 Hd2 Hne Heq.
+  assert (Hblk : t1 * n_head + h1 = t2 * n_head + h2) by nia.
+  assert (Ht : t1 = t2) by nia.
+  nia.
+Qed.
+
+Theorem cuda_attn_bwd_phase2_disjoint : forall n_head_kv hd kh1 s1 kh2 s2 d1 d2,
+  0 < n_head_kv -> 0 < hd ->
+  0 <= kh1 < n_head_kv -> 0 <= kh2 < n_head_kv ->
+  0 <= s1 -> 0 <= s2 ->
+  0 <= d1 < hd -> 0 <= d2 < hd ->
+  (kh1 <> kh2 \/ s1 <> s2) ->
+  (s1 * n_head_kv + kh1) * hd + d1 <> (s2 * n_head_kv + kh2) * hd + d2.
+Proof.
+  intros n_head_kv hd kh1 s1 kh2 s2 d1 d2 Hnh Hhd Hk1 Hk2 Hs1 Hs2 Hd1 Hd2 Hne Heq.
+  assert (Hblk : s1 * n_head_kv + kh1 = s2 * n_head_kv + kh2) by nia.
+  assert (Hs : s1 = s2) by nia.
+  nia.
 Qed.
