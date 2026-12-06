@@ -1,41 +1,179 @@
 # PTLF16 workflow, formats and implemented features
 
-What the `PTLF16` workflow stores, how the number formats are laid out, and which kernels and model features are implemented.
+What the `PTLF16` workflow stores, how each number format is laid out, and which kernels and model features are implemented.
+
+To run the tools, read [how to convert, run and train PTLF16 models](usage.md).
 
 ## Keep one file for training and serving
 
-The standard process keeps `FP32` training checkpoints, an `F16` / `BF16` export, and one post-training quantized file per serving width (`Q8_0`, `Q6_K`, `Q4_K_M`, optionally with `imatrix` calibration). The PTLF workflow keeps one file, `model-PTLF16.gguf`:
+A standard process keeps several files for one model. It keeps `FP32` training checkpoints, an `F16` or `BF16` export, and one quantized file for each serving size.
 
-1. Convert. Encode an `F16` / `BF16` GGUF to `model-PTLF16.gguf` with [scripts/f16_to_ptlf16.py](../../scripts/f16_to_ptlf16.py). One deterministic pass, no calibration data.
-2. Train. Run full-parameter integer training with `ptlf-train` on `model-PTLF16.gguf` (Intel AMX-INT8 or NVIDIA CUDA INT8) and export a `PTLF16` GGUF checkpoint. There are no `FP32` master weights and no loss scaling.
-3. Serve. Load the same file at `p16` (16-bit) or at any of `m7` (8-bit) down to `m2` (3-bit). Low-bit formats are packed from the `PTLF16` weights at load time.
+The `PTLF16` workflow keeps one file, `model-PTLF16.gguf`. You use it in 3 steps:
 
-Training state is 4.125 bytes per parameter for 2D projections (2 for the `PTLF16` weight, `1 + 2/32` for each of the two `m7` AdamW moments), plus one reused gradient buffer. See [Comparison with the Standard Process](benchmarks.md#comparison-with-the-standard-process-computed) for the standard figures and for cost per token.
+1. Convert. `ptlf-convert` encodes a GGUF file to `PTLF16` in one pass. It needs no calibration data.
+2. Train. `ptlf-train` updates every weight in the file and writes a `PTLF16` file. It keeps no `FP32` copy of the weights.
+3. Serve. You load the same file at 16 bits, or at a smaller size that the loader packs when it loads the file.
+
+Training holds 4.125 bytes of state for each weight in a 2-dimensional tensor:
+
+- 2 bytes for the `PTLF16` weight
+- 1.0625 bytes for the first AdamW moment, stored in `m7`
+- 1.0625 bytes for the second AdamW moment, stored in `m7`
+
+The trainer also holds one gradient buffer, which it reuses for every tensor. For the standard figures and the cost for each token, read the [comparison with the standard process](benchmarks.md#comparison-with-the-standard-process-computed).
 
 ## Number formats
 
-In a Logarithmic Number System (LNS), multiplication and division are integer addition and subtraction of log codes, and `sqrt` / `rsqrt` are single-bit shifts. `PTLF16` uses the Tribonacci constant `T = 1.839286755...` (the real root of `T^3 = T^2 + T + 1`) as its base:
+### PTLF16 stores a sign and a logarithm
 
-- Bit layout (`PTLF16` / `p16`): 16-bit unsigned integer (1 sign bit + 15 magnitude bits). Magnitude `r = 0` is exact zero; any non-zero code represents `(-1)^s * T^((r - 16384) / 256)`.
-- Rotated low-bit formats (`m7` down to `m2`): 32-element blocks rotated by a sign-masked Walsh-Hadamard transform and quantized to 2..7 magnitude bits + 1 sign bit with one `PTLF16` block scale, for AVX512-VNNI, AMX-INT8, CUDA `__dp4a`, and INT8 Tensor Cores.
+A `PTLF16` code is a 16-bit unsigned integer. Bit 15 is the sign. The other 15 bits are the magnitude field `r`.
 
-| Format | Relative step | Max rel. rounding error | Positive range |
+If `r` is 0, the value is exactly zero. For any other `r`, the value is `(-1)^s * T^((r - 16384) / 256)`.
+
+`T` is the tribonacci constant, about 1.839286755. It is the real solution of `T^3 = T^2 + T + 1`.
+
+In this format, the code multiplies 2 values by adding their codes and divides by subtracting them. It takes a square root by halving the exponent. All operations saturate, which means a result that is too large becomes the largest code. No code represents infinity or "not a number".
+
+This table compares `PTLF16` with 2 floating-point formats of the same size.
+
+| Format | Relative step | Largest relative rounding error | Positive range |
 | :--- | ---: | ---: | ---: |
 | `BF16` (7-bit mantissa) | `0.781%` (`2^-7`) | `0.391%` | `[1.18e-38, 3.39e+38]` |
-| `PTLF16` (256 codes per `T`) | `0.238%` (`T^(1/256) - 1`) | `0.119%` | `[1.16e-17, 8.64e+16]` |
+| `PTLF16` (256 codes for each power of `T`) | `0.238%` (`T^(1/256) - 1`) | `0.119%` | `[1.16e-17, 8.64e+16]` |
 | `FP16` (10-bit mantissa) | `0.098%` (`2^-10`) | `0.049%` | `[6.10e-5, 6.55e+4]` |
 
-All `PTLF16` operations saturate; no code represents NaN or infinity.
+### The packed formats store small integers in blocks of 32
+
+The loader builds the packed formats from the `PTLF16` weights. For each block of 32 weights, it:
+
+1. flips the signs of 16 of the values, using a fixed mask
+2. applies a Walsh-Hadamard transform to the block
+3. rounds each result to a signed integer
+4. stores the integers with one `PTLF16` scale for the block
+
+The number in a format name is the count of magnitude bits. Each value also has a sign.
+
+| Format | Value range | Storage for one block of 32 weights |
+| :--- | :--- | :--- |
+| `m9` | -511 to 511 | 11 words of 32 bits (44 bytes) |
+| `m7` | -127 to 127 | 8 words of 32 bits (32 bytes) |
+| `m5` | -31 to 31 | 7 words of 32 bits (28 bytes) |
+| `m3` | -7 to 7 | 4 words of 32 bits (16 bytes) |
+| `m2` | -3 to 3 | 3 bit planes of 32 bits (12 bytes) |
+
+`m9`, `m7`, `m5` and `m3` pack several values into each 32-bit word as digits of one number. `m2` stores a sign plane and 2 magnitude planes.
+
+The sign mask is `0x87777888`. It has 16 bits set. With this mask, a block of 32 equal values gives a first transform output of 0.
+
+`m3` and `m5` also store a correction for each row. `m3` keeps 4 correction terms and `m5` keeps 2. The correction terms are stored in `m7`.
+
+The definitions are in [ptlf_pure_log.v](../ptlf-spec/ptlf_pure_log.v) and [ptlf_loader.v](../ptlf-spec/ptlf_loader.v).
 
 ## Implemented features
 
-- Inference: a `PTLF16` GGUF is a complete inference format. It loads through `libllama` ([src/ptlf_load.cpp](../../src/ptlf_load.cpp)) and runs at `p16` or any of `m7` to `m2` from the same file, with activations, norms, attention, and the residual stream in `PTLF16` at every width.
-- Integer execution: zero `float`, zero `double`, and zero `int64_t` in `ggml/src/ptlf/ptlf_extracted.h`, `ptlf_extracted_simd.h`, `ptlf_lemmas.h`, `ptlf_simd.h`, `ptlf_loader.h`, `ptlf_train.h`, and `ptlf_cuda.cuh` (checked at generation time by `emit_ocaml_c.sh`). PTLF16 -> `m`-format packing is 100% pure integer; `double` is used only at the external GGUF/host API boundary (`ptlf-convert` and scalar hyperparameter loading in `src/ptlf_load.cpp`).
-- Formal verification in Rocq: 33 modules, zero `Admitted` lemmas in [docs/ptlf-spec/](../ptlf-spec/), including proved x86 AMX/VNNI ISA kernels ([ptlf_isa_amx.v](../ptlf-spec/ptlf_isa_amx.v)), ARMv8.6-A `i8mm`/`dotprod` NEON kernels ([ptlf_isa_neon_adv.v](../ptlf-spec/ptlf_isa_neon_adv.v)), and formal Radix KV -> Laurel/AltUp equivalence + AltUp session checkpoint specs ([ptlf_radix_kv_altup.v](../ptlf-spec/ptlf_radix_kv_altup.v)).
-- CPU kernels: load-time pre-packed AMX-INT8 panels (`16x16` single-config `tdpbusd` + ZMM epilogue across `gemm_op`, fused Gate/Up, and fused QKV), 16-row ZMM `vpdpbusd` GEMV (`ptlf_isa_amx_gemv_16x1`) for zero-unpack `tg`, 512-bit ZMM `b8_dpbusd_pair`, pre-unpacked `m9` (`raw_i16`), zero-unpack Radix KV decode (`qi16` + `isa_wsum_v_i16_mac_b32`), and ARMv8.6-A `smmla`/`sdot` NEON kernels.
-- CUDA kernels ([ggml/src/ptlf/ptlf_cuda.cuh](../../ggml/src/ptlf/ptlf_cuda.cuh)): signed `__dp4a` GEMV/GEMM, 16x16x32 INT8 Tensor Core WMMA GEMM, warp-parallel RMSNorm/Softmax, tiled online-softmax attention, and GPU `m7` AdamW, selected at runtime with `PTLF_CUDA=1`.
-- RoPE: 32-bit Binary Angular Measurement (BAM) partial RoPE (`NEOX`, `MROPE`, `IMROPE`) with zero float and zero 64-bit arithmetic.
-- Hadamard sign mask `0x87777888U`: 16 set bits, `WH[0] = 0`, spectrum of 16 zeros and 16 coefficients of magnitude 8.
-- `m3`: direct `int8` storage in AMX panel layout with cross-block Top-4 `m7` residual correction.
-- Tensor-presence dispatch: zero `LLM_ARCH_*` branches in [src/ptlf_load.cpp](../../src/ptlf_load.cpp) and `ptlf_graph.h`. Covers dense GQA, QK-norm, Q-gate, attention sinks, sparse MoE, Gated DeltaNet, AltUp / Laurel / PLE / Dual-FFN, GeGLU, logit softcapping, and an integer radix KV cache.
-- Training (`ptlf-train`): float-free and `int64_t`-free training in [tools/ptlf-train/ptlf-train.cpp](../../tools/ptlf-train/ptlf-train.cpp) with AMX-INT8 forward/backward (`dX` / `dW`), Hadamard-basis `m7`-state AdamW and SGD, held-out evaluation, a stopping target, and MLPerf-style `:::MLLOG` output.
+### Inference
+
+A `PTLF16` file is a complete format for running a model. The loader is [ptlf_load.cpp](../../src/ptlf_load.cpp). It is part of `libllama`, so the standard tools load the file.
+
+One file runs at `p16` or at any packed format. Activations, norms, attention and the residual stream use integer arithmetic at every size.
+
+### Integer arithmetic
+
+The generation script checks 7 generated headers for the types `float`, `double`, `int64_t` and `uint64_t`. It stops with an error if it finds one. The headers are:
+
+- `ptlf_extracted.h`
+- `ptlf_extracted_simd.h`
+- `ptlf_lemmas.h`
+- `ptlf_lemmas_tv.h`
+- `ptlf_simd.h`
+- `ptlf_loader.h`
+- `ptlf_train.h`
+
+Floating-point values appear in 3 places only:
+
+- `ptlf-convert`, which reads floating-point model files
+- the loader, when it reads settings from the model file and builds the position tables
+- one marked section of `ptlf_graph.h`, which converts results for the rest of `llama.cpp`
+
+### Proofs in Rocq
+
+The specification in [docs/ptlf-spec](../ptlf-spec/) contains no `Admitted` lemmas. An `Admitted` lemma is one that Rocq accepts without a proof.
+
+The proofs cover these areas:
+
+| Area | Specification file |
+| :--- | :--- |
+| The number format and its arithmetic | [ptlf16.v](../ptlf-spec/ptlf16.v) |
+| Vector instructions and block kernels | [ptlf_simd_isa.v](../ptlf-spec/ptlf_simd_isa.v) |
+| x86 AMX and VNNI kernels | [ptlf_isa_amx.v](../ptlf-spec/ptlf_isa_amx.v) |
+| ARM NEON kernels | [ptlf_isa_neon_adv.v](../ptlf-spec/ptlf_isa_neon_adv.v) |
+| Packed multiply kernels with guard bits | [ptlf_swar_guard.v](../ptlf-spec/ptlf_swar_guard.v) |
+| The `m2` bit-plane kernel | [ptlf_isa_m2_bitnet.v](../ptlf-spec/ptlf_isa_m2_bitnet.v) |
+| The key-value cache and its link to AltUp | [ptlf_radix_kv_altup.v](../ptlf-spec/ptlf_radix_kv_altup.v) |
+
+### CPU kernels
+
+The code checks which instructions the processor has when it runs. It then chooses a kernel.
+
+On x86 processors:
+
+- AMX: the loader packs weights into 16 by 16 panels when it loads the file, and the kernel multiplies whole panels
+- AVX-512 with VNNI: a kernel multiplies 16 rows by one token, for generating one token at a time
+- any x86 processor: a fallback kernel packs 2 values into one 32-bit multiply, with guard bits between them
+
+On ARM processors:
+
+- NEON with `i8mm`: a kernel multiplies 4 rows by 2 tokens
+- NEON with `dotprod`: a kernel uses the signed dot product instruction
+
+For `m9` weights, the loader also keeps an unpacked 16-bit copy, so the kernels do not unpack on every call.
+
+For `m2` weights, a bit-plane kernel adds and subtracts without multiplying. The code uses it when `PTLF_BPW` is 2 and there are fewer than 16 tokens.
+
+### CUDA kernels
+
+To use an NVIDIA graphics card, build with `-DGGML_CUDA=ON` and set `PTLF_CUDA=1`. The kernels are in [ptlf_cuda.cuh](../../ggml/src/ptlf/ptlf_cuda.cuh).
+
+The code uses the graphics card for 3 things:
+
+- matrix products in training, with the signed 8-bit dot product instruction `__dp4a` or with 8-bit Tensor Cores
+- the `m7` AdamW update in training, for tensors with 4,096 values or more
+- attention when you run a model at `PTLF_BPW=0`, for heads of 256 dimensions or fewer
+
+If a kernel cannot run, the code falls back to the CPU.
+
+The Tensor Core kernel needs a card with compute capability 7.5 or later.
+
+When you run a model at a packed format, the matrix products run on the CPU.
+
+### Model features
+
+The loader chooses most operations from the tensors that a model file contains. It checks the architecture name in 2 cases: Gemma models and Qwen3 mixture-of-experts models.
+
+The implemented features are:
+
+- grouped-query attention
+- QK-norm, Q-gate and attention sinks
+- sparse mixture-of-experts layers
+- Gated DeltaNet recurrent layers
+- AltUp, Laurel, per-layer embeddings and dual feed-forward layers
+- GeGLU activation and logit soft-capping
+- a key-value cache that shares common prompt prefixes
+- partial rotary position embeddings in the `NEOX`, `MROPE` and `IMROPE` layouts
+
+The position embeddings store angles as 32-bit integers, where 2^32 is one full turn.
+
+Some models do not yet run correctly. Read the [limits of these measurements](benchmarks.md#limits-of-these-measurements) for the list.
+
+### Training
+
+[ptlf-train](../../tools/ptlf-train/ptlf-train.cpp) trains every weight in a model. It includes:
+
+- forward and backward passes with the AMX or CUDA kernels
+- AdamW, and SGD with momentum
+- optimizer state stored in `m7`
+- evaluation on held-out text
+- a loss target that stops training
+- `:::MLLOG` log lines in the MLPerf style
+
+The trainer works on weights in the transformed basis. It does not apply the inverse transform to weights or gradients.

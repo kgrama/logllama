@@ -71,13 +71,22 @@ PTLF_BPW=7 ./build/bin/llama-perplexity -m /path/to/model-PTLF16.gguf -f /path/t
 PTLF_BPW=3 ./build/bin/llama-perplexity -m /path/to/model-PTLF16.gguf -f /path/to/wiki.test.raw --chunks 1 -c 128 -t 8
 ```
 
-## Run on an NVIDIA GPU
+## Use an NVIDIA graphics card
 
-Set `PTLF_CUDA=1` to use the CUDA kernels. If you do not set it, or you set it to `0`, the tools use the CPU.
+Build with CUDA turned on.
 
 ```sh
-PTLF_CUDA=1 PTLF_BPW=7 ./build/bin/llama-perplexity -m /path/to/model-PTLF16.gguf -f /path/to/wiki.test.raw --chunks 1 -c 128
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
+cmake --build build --target llama-perplexity llama-cli ptlf-convert ptlf-train -j
 ```
+
+Then set `PTLF_CUDA=1` when you run a tool. If you do not set it, or you set it to `0`, the tools use the CPU.
+
+```sh
+PTLF_CUDA=1 ./build/bin/ptlf-train -m /path/to/model-PTLF16.gguf -f /path/to/c4_train.txt --steps 3 --seq 64 --lr 1e-5
+```
+
+The graphics card runs the matrix products and the AdamW update in training. It also runs attention when you run a model at `PTLF_BPW=0`. At the packed formats, the matrix products run on the CPU.
 
 ## Train a model
 
