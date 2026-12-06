@@ -2311,6 +2311,66 @@ PTLF_FINLINE int ptlf_isa_amx_gemv_16x1_fast(
   return 0;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static __attribute__((unused, target("avx512f,avx512bw,avx512vl")))
+void ptlf_isa_m2_bitnet_gemv_4x1_hw(
+    int32_t out_hsum[4],
+    const uint32_t * bp_tile, const int16_t * wrel_tile,
+    const int8_t * xi8, const int16_t * xrel,
+    size_t nb, int sh_chunk) {
+  int32_t tot[4] = { 0, 0, 0, 0 };
+  const int sh = (sh_chunk <= 0) ? 0 : (sh_chunk >= 31 ? 31 : sh_chunk);
+  const __m512i vzero = _mm512_setzero_si512();
+  const __m512i vones = _mm512_set1_epi16(1);
+  for (size_t b0 = 0; b0 < nb; b0 += 16) {
+    const size_t bend = (b0 + 16 < nb) ? (b0 + 16) : nb;
+    int32_t c[4] = { 0, 0, 0, 0 };
+    for (size_t b = b0; b < bend; ++b) {
+      const __m256i vx8   = _mm256_loadu_si256((const __m256i *)(xi8 + b * 32));
+      const __m512i vx16  = _mm512_cvtepi8_epi16(vx8);
+      const __m512i vneg  = _mm512_sub_epi16(vzero, vx16);
+      const uint32_t * bp = bp_tile + b * 12;
+      const int16_t * wr  = wrel_tile + b * 4;
+      const int16_t xr    = xrel[b];
+      for (int ri = 0; ri < 4; ++ri) {
+        const __mmask32 ms = (__mmask32)bp[ri * 3 + 0];
+        const __mmask32 m1 = (__mmask32)bp[ri * 3 + 1];
+        const __mmask32 m0 = (__mmask32)bp[ri * 3 + 2];
+        const __m512i sx  = _mm512_mask_mov_epi16(vx16, ms, vneg);
+        const __m512i v1  = _mm512_maskz_mov_epi16(m1, sx);
+        const __m512i v0  = _mm512_maskz_mov_epi16(m0, sx);
+        const __m512i s16 = _mm512_add_epi16(_mm512_add_epi16(v1, v1), v0);
+        const __m512i d16 = _mm512_madd_epi16(s16, vones);
+        const __m256i d8  = _mm256_add_epi32(_mm512_castsi512_si256(d16), _mm512_extracti64x4_epi64(d16, 1));
+        const __m128i d4  = _mm_add_epi32(_mm256_castsi256_si128(d8), _mm256_extracti128_si256(d8, 1));
+        const __m128i d2  = _mm_add_epi32(d4, _mm_srli_si128(d4, 8));
+        const int32_t dot = _mm_cvtsi128_si32(_mm_add_epi32(d2, _mm_srli_si128(d2, 4)));
+        const int32_t sc  = ptlf_ext_m_mulhrs_s16((int32_t)wr[ri], (int32_t)xr);
+        c[ri] = ptlf_ext_m2_bitnet_epilogue(c[ri], dot, sc);
+      }
+    }
+    for (int ri = 0; ri < 4; ++ri) tot[ri] += (c[ri] >> sh);
+  }
+  for (int ri = 0; ri < 4; ++ri) out_hsum[ri] = tot[ri];
+}
+#endif
+
+PTLF_FINLINE int ptlf_isa_m2_bitnet_gemv_4x1_fast(
+    int32_t out_hsum[4],
+    const uint32_t * bp_tile, const int16_t * wrel_tile,
+    const int8_t * xi8, const int16_t * xrel,
+    size_t nb, int sh_chunk) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (ptlf_isa_x86_caps() & 2) {
+    ptlf_isa_m2_bitnet_gemv_4x1_hw(out_hsum, bp_tile, wrel_tile, xi8, xrel, nb, sh_chunk);
+    return 1;
+  }
+#endif
+  ((void)out_hsum); ((void)bp_tile); ((void)wrel_tile);
+  ((void)xi8); ((void)xrel); ((void)nb); ((void)sh_chunk);
+  return 0;
+}
+
 PTLF_FINLINE void ptlf_isa_amx_tdpbusd_chunk(int32_t dot_tiles[][16][16], const uint8_t * a_u8, const int8_t * b_amx, size_t cnt) {
   for (size_t k = 0; k < cnt; ++k) {
     const uint8_t * ablk = a_u8  + k * 512;

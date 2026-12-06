@@ -248,6 +248,7 @@ typedef struct {
     int32_t * amx_wsum128;
     int16_t * amx_wrel;
     int16_t * raw_i16;
+    uint32_t * m2_bp;
 } ptlf_quant_tensor_t;
 
 static inline void ptlf_m7_vec_free(ptlf_m7_vec_t * v) {
@@ -285,6 +286,8 @@ static inline void ptlf_quant_tensor_free(ptlf_quant_tensor_t * t) {
         t->amx_wrel = NULL;
         free(t->raw_i16);
         t->raw_i16 = NULL;
+        free(t->m2_bp);
+        t->m2_bp = NULL;
         t->n_rows16 = 0;
     }
 }
@@ -1167,7 +1170,8 @@ static inline void ptlf_gemm_raw_buf_core(
     const int32_t r_sT_off = (int32_t)r_sT - PTLF_BIAS16;
     const int has_srms = (s_rms != NULL);
     size_t r0 = 0, r1 = 0;
-    if (W->amx_b != NULL) {
+    const int use_m2_bp_tg = (W->bpw == 2 && W->m2_bp != NULL && n_tokens < 16);
+    if (!use_m2_bp_tg && W->amx_b != NULL) {
         ptlf_thread_row_bounds_16(n_rows, ith, nth, &r0, &r1);
     } else {
         ptlf_thread_row_bounds_4(n_rows, ith, nth, &r0, &r1);
@@ -1182,7 +1186,35 @@ static inline void ptlf_gemm_raw_buf_core(
         }
         ++r;
     }
-    if (W->amx_b != NULL && (r & 15u) == 0u) {
+    if (use_m2_bp_tg && r + 4u <= r1 && r + 4u <= W->n_rows4) {
+        const int sh_tot = sh_chunk + 3;
+        for (; r + 4u <= r1 && r + 4u <= W->n_rows4; r += 4u) {
+            const uint32_t * bp_tile = W->m2_bp + (r / 4u) * nb * 12u;
+            const int16_t * wrel_tile = W->w_rel + r * nb;
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const uint8_t * base = x_buf + (size_t)t * stride;
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                uint16_t * dst_m = dst_p16 + (size_t)t * n_rows + r;
+                if (r_sT == 0 || (has_srms && rs0 == 0) || !ptlf_m8_tok_nz_c(base, nb)) {
+                    memset(dst_m, 0, 4u * sizeof(uint16_t));
+                    continue;
+                }
+                const int32_t rsm_off = (int32_t)rs0 - PTLF_BIAS16;
+                const int32_t base_off = r_sT_off + rsm_off + ((int32_t)ptlf_m8_tok_q_c(base, nb)) * 256;
+                int32_t hsum4[4];
+                ptlf_isa_m2_bitnet_gemv_4x1(hsum4, bp_tile, wrel_tile, ptlf_m8_tok_i8_c(base, nb), ptlf_m8_tok_rel_c(base, nb), nb, sh_chunk);
+                const int16_t * hxi16 = W->corr_i8 ? ptlf_m8_tok_hxi16_c(base, nb) : NULL;
+                const uint16_t * hxsc = W->corr_i8 ? ptlf_m8_tok_hxscales_c(base, nb, nb_pow2) : NULL;
+                for (int ri = 0; ri < 4; ++ri) {
+                    const size_t rr = r + (size_t)ri;
+                    uint16_t v = ptlf_m_q8_encode_hsum(hsum4[ri], W->row_r_bias[rr] + base_off, sh_tot);
+                    if (W->corr_i8 != NULL) v = p16_add(v, ptlf_corr_row_p16(W, rr, r_sT_off, rsm_off, hxi16, hxsc));
+                    dst_m[ri] = v;
+                }
+            }
+        }
+    }
+    if (!use_m2_bp_tg && W->amx_b != NULL && (r & 15u) == 0u) {
         size_t r_amx_end = (r1 < W->n_rows16) ? r1 : W->n_rows16;
         r_amx_end = (r_amx_end / 16u) * 16u;
         if (r + 16u <= r_amx_end) {
@@ -3074,13 +3106,53 @@ static inline void ptlf_graph_ffn_glu_fused_op(struct ggml_tensor * dst, const s
     const int has_srms = (s_rms != NULL);
     uint16_t * dst_p16 = (uint16_t *)dst->data;
     size_t r0 = 0, r1 = 0;
-    if (Wg->amx_b && Wu->amx_b) {
+    const int use_m2_bp_tg = (Wg->bpw == 2 && Wu->bpw == 2 && Wg->m2_bp != NULL && Wu->m2_bp != NULL && n_tokens < 16);
+    if (!use_m2_bp_tg && Wg->amx_b && Wu->amx_b) {
         ptlf_thread_row_bounds_16(n_rows, ith, nth, &r0, &r1);
     } else {
         ptlf_thread_row_bounds_4(n_rows, ith, nth, &r0, &r1);
     }
     size_t r = r0;
-    if (Wg->amx_b && Wu->amx_b && (r & 15u) == 0u) {
+    if (use_m2_bp_tg && r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4) {
+        const int sh_tot_g = sh_g + 3;
+        const int sh_tot_u = sh_u + 3;
+        for (; r + 4u <= r1 && r + 4u <= Wg->n_rows4 && r + 4u <= Wu->n_rows4; r += 4u) {
+            const uint32_t * bpg = Wg->m2_bp + (r / 4u) * nb * 12u;
+            const uint32_t * bpu = Wu->m2_bp + (r / 4u) * nb * 12u;
+            const int16_t * wrg = Wg->w_rel + r * nb;
+            const int16_t * wru = Wu->w_rel + r * nb;
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const uint8_t * base = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
+                const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                uint16_t * dst_m = dst_p16 + (size_t)t * n_rows + r;
+                if ((has_srms && rs0 == 0) || !ptlf_m8_tok_nz_c(base, nb)) {
+                    uint16_t zv = use_geglu ? p16_geglu(0, 0) : p16_swiglu(0, 0);
+                    for (int ri = 0; ri < 4; ++ri) dst_m[ri] = zv;
+                    continue;
+                }
+                const int32_t rsm_off = (int32_t)rs0 - PTLF_BIAS16;
+                const int32_t q256 = ((int32_t)ptlf_m8_tok_q_c(base, nb)) * 256;
+                const int8_t * xi8 = ptlf_m8_tok_i8_c(base, nb);
+                const int16_t * xrel = ptlf_m8_tok_rel_c(base, nb);
+                int32_t hg[4], hu[4];
+                ptlf_isa_m2_bitnet_gemv_4x1(hg, bpg, wrg, xi8, xrel, nb, sh_g);
+                ptlf_isa_m2_bitnet_gemv_4x1(hu, bpu, wru, xi8, xrel, nb, sh_u);
+                const int16_t * hxi_g = Wg->corr_i8 ? ptlf_m8_tok_hxi16_c(base, nb) : NULL;
+                const uint16_t * hxs_g = Wg->corr_i8 ? ptlf_m8_tok_hxscales_c(base, nb, nb_pow2) : NULL;
+                const int16_t * hxi_u = Wu->corr_i8 ? ptlf_m8_tok_hxi16_c(base, nb) : NULL;
+                const uint16_t * hxs_u = Wu->corr_i8 ? ptlf_m8_tok_hxscales_c(base, nb, nb_pow2) : NULL;
+                for (int ri = 0; ri < 4; ++ri) {
+                    const size_t rr = r + (size_t)ri;
+                    uint16_t gv = (r_sTg == 0) ? 0 : ptlf_m_q8_encode_hsum(hg[ri], Wg->row_r_bias[rr] + q256 + off_sTg + rsm_off, sh_tot_g);
+                    if (r_sTg != 0 && Wg->corr_i8 != NULL) gv = p16_add(gv, ptlf_corr_row_p16(Wg, rr, off_sTg, rsm_off, hxi_g, hxs_g));
+                    uint16_t uv = (r_sTu == 0) ? 0 : ptlf_m_q8_encode_hsum(hu[ri], Wu->row_r_bias[rr] + q256 + off_sTu + rsm_off, sh_tot_u);
+                    if (r_sTu != 0 && Wu->corr_i8 != NULL) uv = p16_add(uv, ptlf_corr_row_p16(Wu, rr, off_sTu, rsm_off, hxi_u, hxs_u));
+                    dst_m[ri] = use_geglu ? p16_geglu(gv, uv) : p16_swiglu(gv, uv);
+                }
+            }
+        }
+    }
+    if (!use_m2_bp_tg && Wg->amx_b && Wu->amx_b && (r & 15u) == 0u) {
         size_t r_amx_end = r1;
         if (Wg->n_rows16 < r_amx_end) r_amx_end = Wg->n_rows16;
         if (Wu->n_rows16 < r_amx_end) r_amx_end = Wu->n_rows16;
@@ -3326,7 +3398,9 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
     const uint16_t * s_rms = ((const uint16_t *)(s_rms_t->data));
     const int has_srms = (s_rms != NULL);
     size_t r0 = 0, r1 = 0;
-    if (ly->wq.amx_b && ly->wk.amx_b && ly->wv.amx_b &&
+    const int use_m2_bp_tg = (n_tokens < 16 && ly->wq.bpw == 2 && ly->wk.bpw == 2 && ly->wv.bpw == 2 &&
+                              ly->wq.m2_bp != NULL && ly->wk.m2_bp != NULL && ly->wv.m2_bp != NULL);
+    if (!use_m2_bp_tg && ly->wq.amx_b && ly->wk.amx_b && ly->wv.amx_b &&
         ly->wq.n_blocks_per_row == ly->wk.n_blocks_per_row && ly->wq.n_blocks_per_row == ly->wv.n_blocks_per_row &&
         ly->wq.n_cols == ly->wk.n_cols && ly->wq.n_cols == ly->wv.n_cols) {
         ptlf_thread_row_bounds_16(n_tot, ith, nth, &r0, &r1);
@@ -3337,7 +3411,7 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
     uint16_t * dst_k = (dst_q + (nq * (size_t)n_tokens));
     uint16_t * dst_v = (dst_k + (nk * (size_t)n_tokens));
     size_t rg = r0;
-    if (ly->wq.amx_b && ly->wk.amx_b && ly->wv.amx_b &&
+    if (!use_m2_bp_tg && ly->wq.amx_b && ly->wk.amx_b && ly->wv.amx_b &&
         ly->wq.n_blocks_per_row == ly->wk.n_blocks_per_row && ly->wq.n_blocks_per_row == ly->wv.n_blocks_per_row &&
         ly->wq.n_cols == ly->wk.n_cols && ly->wq.n_cols == ly->wv.n_cols) {
         size_t rg_amx_end = rg;
@@ -3493,7 +3567,33 @@ static inline void ptlf_graph_qkv_fused_op(struct ggml_tensor * dst, const struc
         const uint16_t r_sT = p16_code_r(W->s_T);
         const int32_t off_sT = (int32_t)r_sT - PTLF_BIAS16;
         if (((lr & 3u) == 0u) && (rg + 4u <= r1) && (lr + 4u <= W->n_rows4)) {
-            if (W->bpw >= 9 && W->raw_i16 != NULL) {
+            if (W->bpw == 2 && W->m2_bp != NULL && n_tokens < 16) {
+                const uint32_t * bp_tile = W->m2_bp + (lr / 4u) * nb * 12u;
+                const int16_t * wrel_tile = W->w_rel + lr * nb;
+                const int sh_tot = sh_c + 3;
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    const uint8_t * base = ((const uint8_t *)x_m7->data) + (size_t)t * stride;
+                    const uint16_t rs0 = has_srms ? p16_code_r(s_rms[t]) : PTLF_ONE16;
+                    uint16_t * dst_m = out_base + (size_t)t * out_stride + lr;
+                    if (r_sT == 0 || (has_srms && rs0 == 0) || !ptlf_m8_tok_nz_c(base, nb)) {
+                        for (int ri = 0; ri < 4; ++ri) dst_m[ri] = bias ? bias[lr + (size_t)ri] : 0;
+                        continue;
+                    }
+                    const int32_t rsm_off = (int32_t)rs0 - PTLF_BIAS16;
+                    const int32_t base_off = off_sT + rsm_off + ((int32_t)ptlf_m8_tok_q_c(base, nb)) * 256;
+                    int32_t hsum4[4];
+                    ptlf_isa_m2_bitnet_gemv_4x1(hsum4, bp_tile, wrel_tile, ptlf_m8_tok_i8_c(base, nb), ptlf_m8_tok_rel_c(base, nb), nb, sh_c);
+                    const int16_t * hxi16 = W->corr_i8 ? ptlf_m8_tok_hxi16_c(base, nb) : NULL;
+                    const uint16_t * hxsc = W->corr_i8 ? ptlf_m8_tok_hxscales_c(base, nb, nb_pow2) : NULL;
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const size_t rr = lr + (size_t)ri;
+                        uint16_t v = ptlf_m_q8_encode_hsum(hsum4[ri], W->row_r_bias[rr] + base_off, sh_tot);
+                        if (W->corr_i8 != NULL) v = p16_add(v, ptlf_corr_row_p16(W, rr, off_sT, rsm_off, hxi16, hxsc));
+                        if (bias) v = p16_add(v, bias[rr]);
+                        dst_m[ri] = v;
+                    }
+                }
+            } else if (W->bpw >= 9 && W->raw_i16 != NULL) {
                 const void * w_unp = (const void *)(W->raw_i16 + (lr / 4u) * nb * 128u);
                 int64_t t = 0;
                 for (; t + 2 <= n_tokens; t += 2) {
@@ -3705,7 +3805,14 @@ static inline void ptlf_graph_tg_lmhead_compute_op(struct ggml_tensor * dst, con
     const size_t stride = ptlf_m7_packed_stride((size_t)pm->n_embd);
     const size_t n_vocab = (size_t)pm->n_vocab;
     size_t r0 = 0, r1 = 0;
-    ptlf_thread_row_bounds_4(n_vocab, ith, nth, &r0, &r1);
+    const ptlf_quant_tensor_t * W_active = (!pm->tg_do_verify) ? &pm->output_w_m3 : &pm->output_w;
+    const int64_t n_tok_active = (!pm->tg_do_verify) ? 1 : 8;
+    const int active_use_m2_bp = (W_active->bpw == 2 && W_active->m2_bp != NULL && n_tok_active < 16);
+    if (!active_use_m2_bp && W_active->amx_b != NULL) {
+        ptlf_thread_row_bounds_16(n_vocab, ith, nth, &r0, &r1);
+    } else {
+        ptlf_thread_row_bounds_4(n_vocab, ith, nth, &r0, &r1);
+    }
     const int t_idx = (ith < 256) ? ith : 255;
 
     if (!pm->tg_do_verify) {

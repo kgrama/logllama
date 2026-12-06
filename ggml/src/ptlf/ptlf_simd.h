@@ -1562,6 +1562,63 @@ static inline void ptlf_isa_amx_gemv_16x1(
     ptlf_isa_b8_storeu_i32(out_hsum + 8, tot_hi);
 }
 
+/* Proved m2 3-bit BitNet/XOR bit-plane pack & multiplier-free GEMV (ptlf_isa_m2_bitnet.v) */
+static inline void ptlf_isa_m2_bitnet_pack_tile4(uint32_t * bp_tile, const int8_t * w_tile4, size_t nb) {
+    for (size_t b = 0; b < nb; ++b) {
+        const int8_t * wp = w_tile4 + b * 128u;
+        uint32_t * dst = bp_tile + b * 12u;
+        for (int ri = 0; ri < 4; ++ri) {
+            const int8_t * row = wp + ri * 32;
+            uint32_t ms = 0u, m1 = 0u, m0 = 0u;
+            for (int i = 0; i < 32; ++i) {
+                const int32_t w = (int32_t)row[i];
+                if (ptlf_ext_m2_bitnet_sign_bit(w)) ms |= (1u << i);
+                if (ptlf_ext_m2_bitnet_b1_bit(w))   m1 |= (1u << i);
+                if (ptlf_ext_m2_bitnet_b0_bit(w))   m0 |= (1u << i);
+            }
+            dst[ri * 3 + 0] = ms;
+            dst[ri * 3 + 1] = m1;
+            dst[ri * 3 + 2] = m0;
+        }
+    }
+}
+
+static inline void ptlf_isa_m2_bitnet_gemv_4x1(
+        int32_t out_hsum[4],
+        const uint32_t * bp_tile, const int16_t * wrel_tile,
+        const int8_t * xi8, const int16_t * xrel,
+        size_t nb, int sh_chunk) {
+    if (ptlf_isa_m2_bitnet_gemv_4x1_fast(out_hsum, bp_tile, wrel_tile, xi8, xrel, nb, sh_chunk)) {
+        return;
+    }
+    int32_t tot[4] = { 0, 0, 0, 0 };
+    const int sh = (sh_chunk <= 0) ? 0 : (sh_chunk >= 31 ? 31 : sh_chunk);
+    for (size_t b0 = 0; b0 < nb; b0 += 16) {
+        const size_t bend = (b0 + 16 < nb) ? (b0 + 16) : nb;
+        int32_t c[4] = { 0, 0, 0, 0 };
+        for (size_t b = b0; b < bend; ++b) {
+            const int8_t * xb = xi8 + b * 32u;
+            const uint32_t * bp = bp_tile + b * 12u;
+            int32_t sc[4];
+            ptlf_isa_mulhrs4(sc, wrel_tile + b * 4u, xrel[b]);
+            for (int ri = 0; ri < 4; ++ri) {
+                const uint32_t ms = bp[ri * 3 + 0];
+                const uint32_t m1 = bp[ri * 3 + 1];
+                const uint32_t m0 = bp[ri * 3 + 2];
+                int32_t s1 = 0, s0 = 0;
+                for (int i = 0; i < 32; ++i) {
+                    const int32_t sx = ((ms >> i) & 1u) ? -(int32_t)xb[i] : (int32_t)xb[i];
+                    if ((m1 >> i) & 1u) s1 += sx;
+                    if ((m0 >> i) & 1u) s0 += sx;
+                }
+                c[ri] = ptlf_ext_m2_bitnet_epilogue(c[ri], 2 * s1 + s0, sc[ri]);
+            }
+        }
+        for (int ri = 0; ri < 4; ++ri) tot[ri] += (c[ri] >> sh);
+    }
+    for (int ri = 0; ri < 4; ++ri) out_hsum[ri] = tot[ri];
+}
+
 /* Parseval RMS scale & Polynomial-packed m9 KV Attention Kernels */
 static inline uint16_t ptlf_m9_dot_q8_simd(
         const int16_t * ax_i16, const int16_t * a_rel, int16_t a_q, uint16_t a_nz,

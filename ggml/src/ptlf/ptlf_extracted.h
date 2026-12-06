@@ -2000,4 +2000,50 @@ PTLF_FINLINE int32_t ptlf_ext_altup_ckpt_active_idx(void) {
   return INT32_C(0);
 }
 
+PTLF_FINLINE int32_t ptlf_ext_m2_bitnet_clamp(int32_t w) {
+  if (w < INT32_C(-3)) {
+    return INT32_C(-3);
+  } else {
+    if (INT32_C(3) < w) {
+      return INT32_C(3);
+    } else {
+      return w;
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m2_bitnet_sign_bit(int32_t w) {
+  if (ptlf_ext_m2_bitnet_clamp(w) < INT32_C(0)) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m2_bitnet_b1_bit(int32_t w) {
+  const int32_t a = ptlf_ext_abs(ptlf_ext_m2_bitnet_clamp(w));
+  if (INT32_C(2) <= a) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m2_bitnet_b0_bit(int32_t w) {
+  const int32_t a = ptlf_ext_abs(ptlf_ext_m2_bitnet_clamp(w));
+  if (a == INT32_C(1)) {
+    return INT32_C(1);
+  } else {
+    if (a == INT32_C(3)) {
+      return INT32_C(1);
+    } else {
+      return INT32_C(0);
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m2_bitnet_epilogue(int32_t acc, int32_t dot32, int32_t sc) {
+  return (acc + ptlf_ext_asr((dot32 * sc), INT32_C(3)));
+}
+
 #endif /* PTLF_EXTRACTED_H */

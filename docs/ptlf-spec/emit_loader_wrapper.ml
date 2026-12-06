@@ -280,6 +280,24 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
             }
         }
     }
+
+    if (B == 2 && n_rows4 > 0 && nb > 0) {
+        const size_t n_tiles4 = n_rows4 / 4;
+        out->m2_bp = (uint32_t *) malloc(n_tiles4 * nb * 12u * sizeof(uint32_t));
+        if (out->m2_bp) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_tiles4 >= 16)
+#endif
+            for (size_t tg = 0; tg < n_tiles4; ++tg) {
+                const size_t r = tg * 4u;
+                int8_t * w_tile = (int8_t *) malloc(nb * 128u);
+                if (!w_tile) continue;
+                ptlf_unpack_tile4_poly_i8(w_tile, out->q_u32 + (r * nb) * wpb, nb, B);
+                ptlf_isa_m2_bitnet_pack_tile4(out->m2_bp + tg * nb * 12u, w_tile, nb);
+                free(w_tile);
+            }
+        }
+    }
 }
 
 static inline void ptlf_pack_tensor_from_ptlf16_gamma(
