@@ -21,6 +21,8 @@ cmake --build build --target llama-perplexity llama-cli llama-bench ptlf-convert
 ./build/bin/ptlf-convert /path/to/model.gguf /path/to/model-PTLF16.gguf -t 8 -v
 ```
 
+It copies `PTLF16`, integer and `F64` tensors without changing them.
+
 To convert other quantized types, such as `Q4_K` or `Q6_K`, add `--allow-any-quant`.
 
 ```sh
@@ -58,7 +60,7 @@ Set the `PTLF_BPW` environment variable before you start a tool. The loader pack
 
 The number in a format name is the count of magnitude bits. Each weight also has a sign bit.
 
-The width you choose applies to the 2-dimensional linear weights. The loader packs all other tensors at `m9`. These include embeddings, the output layer, norms, mixture-of-experts tensors and 3-dimensional tensors. The rule is `ptlf_select_bpw_z` in [ptlf_pure_log.v](../ptlf-spec/ptlf_pure_log.v).
+The width you choose applies to the 2-dimensional linear weights. The loader packs the output layer, mixture-of-experts tensors and 3-dimensional tensors at `m9`. Embeddings and norms stay at 16 bits. The rule is `ptlf_select_bpw_z` in [ptlf_pure_log.v](../ptlf-spec/ptlf_pure_log.v).
 
 ```sh
 # 16-bit
@@ -86,7 +88,7 @@ Then set `PTLF_CUDA=1` when you run a tool. If you do not set it, or you set it 
 PTLF_CUDA=1 ./build/bin/ptlf-train -m /path/to/model-PTLF16.gguf -f /path/to/c4_train.txt --steps 3 --seq 64 --lr 1e-5
 ```
 
-The graphics card runs the matrix products and the AdamW update in training. It also runs attention when you run a model at `PTLF_BPW=0`. At the packed formats, the matrix products run on the CPU.
+The graphics card runs the matrix products in training. It also runs the AdamW update for tensors with 4,096 values or more. It also runs attention when you run a model at `PTLF_BPW=0`. At the packed formats, the matrix products run on the CPU.
 
 ## Train a model
 
@@ -105,11 +107,13 @@ The graphics card runs the matrix products and the AdamW update in training. It 
 
 | Option | What it does |
 | :--- | :--- |
-| `--opt adamw` or `--opt sgd` | Chooses AdamW or SGD with momentum. AdamW is the default. |
-| `--lr <float>` | Sets the learning rate. A value of 0 runs evaluation only. |
+| `--opt adamw`, `--opt sgd` or `--opt rung` | Chooses AdamW, SGD with momentum, or the rung update. AdamW is the default. |
+| `--delta-r <N>` | Sets the number of codes that the rung update moves each weight. The default is 1. |
+| `--lr <float>` | Sets the learning rate for AdamW and SGD. A value of 0 runs evaluation only. |
 | `--wd <float>` | Sets the weight decay. |
 | `--steps <N>` | Sets the number of steps. |
 | `--seq <N>` | Sets the sequence length in tokens. |
+| `--token-offset <N>` | Starts at token N of the training file. The default is 0. |
 | `--repeat` | Trains on the same window of text at every step. |
 | `--seed <N>` | Sets the random seed. |
 | `--eval-file <path>` | Names the held-out text file. |
@@ -117,6 +121,8 @@ The graphics card runs the matrix products and the AdamW update in training. It 
 | `--eval-batches <N>` | Sets the number of held-out batches for each evaluation. |
 | `--target-loss <float>` | Stops when the loss is at or below this value. It uses the held-out loss if you set `--eval-file`, and the training loss if not. |
 | `--mllog` | Prints `:::MLLOG` events. |
+| `--window <N>` | Limits attention in training to the last N tokens. The default is 0, which means no limit. |
+| `--radix-kv` | Carries keys and values from the previous step into the window. It has an effect only with `--window`. |
 | `--save-out <path>` | Writes the trained `PTLF16` file. |
 | `--altup` | Writes an AltUp session checkpoint when training reaches the target, or when you set no target. |
 | `--altup-out <path>` | Sets the path of the AltUp checkpoint. It turns on `--altup`. |
@@ -126,6 +132,7 @@ The graphics card runs the matrix products and the AdamW update in training. It 
 For the steps from preparing data to checking the result, read [how to train a PTLF16 model](training.md).
 
 `ptlf-train` has no learning-rate warmup and no gradient clipping.
+
 ## Check the proofs and regenerate the C headers
 
 You need `rocq`, `ocamlopt` with `compiler-libs`, `gcc` and `g++`. If `clang` is installed, the script also checks the ARM build.
@@ -136,8 +143,8 @@ sh docs/ptlf-spec/emit_ocaml_c.sh
 
 The script does 4 things:
 
-1. It compiles the Rocq modules, which checks the proofs.
-2. It extracts the specification to OCaml and translates the OCaml to C.
+1. It compiles the Rocq modules, which checks the proofs and extracts the specification to OCaml.
+2. It compiles the OCaml, then translates it to C.
 3. It writes the headers in [ggml/src/ptlf](../../ggml/src/ptlf/).
 4. It checks that the headers contain no floating-point types and that they compile as C99 and C++17.
 

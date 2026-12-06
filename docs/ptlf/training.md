@@ -49,7 +49,7 @@ The order of the windows depends on 2 options:
 | :--- | :--- |
 | Neither option | The order they appear in the file |
 | `--seed <N>` | A shuffled order, fixed by the seed |
-| `--repeat` | The first window at every step |
+| `--repeat`, with or without `--seed` | The first window at every step |
 
 ## Measure the starting loss
 
@@ -95,8 +95,11 @@ If you leave an option out, the trainer uses these values:
 | `--steps` | 10 |
 | `--seq` | 8 |
 | `--lr` | 0.0001 |
+| `--delta-r` | 1 |
 | `--wd` | 0 |
 | `--opt` | `adamw` |
+| `--token-offset` | 0 |
+| `--window` | 0, which means no limit |
 | `--eval-every` | 10 |
 | `--eval-batches` | 4 |
 | `--target-loss` | 0, which means no target |
@@ -106,13 +109,15 @@ If you leave an option out, the trainer uses these values:
 
 On a CPU with AMX, set `-t` to the number of physical cores. The trainer uses AMX when the processor has it.
 
-On other processors, the trainer uses AVX-512, AVX2 or NEON kernels. It checks which instructions the processor has when it runs.
+On other processors, the trainer uses AVX-512, AVX2 or NEON kernels. The compiler settings choose between them when you build.
 
 To train on an NVIDIA graphics card, build with CUDA and set `PTLF_CUDA=1`. Read [how to use an NVIDIA graphics card](usage.md#use-an-nvidia-graphics-card).
 
 ### Check that the model fits in memory
 
-Training holds about 4.125 bytes for each weight, plus one gradient buffer the size of the largest tensor. An 8 billion weight model needs about 35 GB.
+With AdamW, training holds about 4.125 bytes for each weight, plus one gradient buffer the size of the largest tensor. An 8 billion weight model needs about 35 GB.
+
+With `--opt rung`, the trainer keeps no optimizer state. It holds 2 bytes for each weight, plus the gradient buffer.
 
 For the figures behind this, read [how the workflow keeps one file for training and serving](implementation.md#keep-one-file-for-training-and-serving).
 
@@ -132,6 +137,51 @@ The trainer has no learning-rate schedule, no warmup and no gradient clipping. T
 
 Weight decay from `--wd` applies to the matrix weights. It does not apply to norm weights or biases.
 
+### The rung update keeps no optimizer state
+
+With `--opt rung`, the trainer moves each weight by a fixed number of codes at each step. You set the number with `--delta-r`. The default is 1.
+
+One code is one step of the `PTLF16` scale, so a step of 1 changes the size of a weight by about 0.24%.
+
+The update uses the sign of the gradient and not its size:
+
+- if the gradient is zero, the weight does not change
+- if the gradient has the same sign as the weight, the weight moves `--delta-r` codes towards zero
+- if the gradient has the opposite sign, the weight moves `--delta-r` codes away from zero
+- if the weight is zero, it becomes a small value with the opposite sign to the gradient
+
+The small value is the code 14,336, which is `T^-8`. A weight that moves past the smallest code becomes zero.
+
+With this update, `--lr` has no effect. The rung update does not apply weight decay.
+
+The definition is `ptlf_rung_step_z` in [ptlf_stateless_train.v](../ptlf-spec/ptlf_stateless_train.v). The same file proves that:
+
+- the result is always a valid code (`ptlf_rung_step_valid_code`)
+- one step moves a weight that is not zero by `--delta-r` codes at most (`ptlf_rung_step_no_warmup_bounded_drift`)
+- 2 gradients with the same sign give the same result (`ptlf_rung_step_scale_invariant`)
+
+### Continue a training run from a saved file
+
+The rung update depends only on the weights and the tokens. You can stop a run, save the file, and start again from the saved file.
+
+Use `--token-offset <N>` to start at token N of the training file. This example trains on the first 2,560 tokens, then on the next 2,560.
+
+```sh
+./build/bin/ptlf-train -m model-PTLF16.gguf -f train.txt \
+  --opt rung --delta-r 1 --seq 256 --steps 10 \
+  --save-out run1-PTLF16.gguf -t 8
+
+./build/bin/ptlf-train -m run1-PTLF16.gguf -f train.txt \
+  --opt rung --delta-r 1 --seq 256 --steps 10 --token-offset 2560 \
+  --save-out run2-PTLF16.gguf -t 8
+```
+
+The header line of each run prints `delta_r` and `token_offset`, so you can check the values the trainer used. If fewer than `--seq` plus 2 tokens remain after N, the trainer ignores the offset.
+
+The theorem `st_exact_resume` states the property for a trainer whose step depends only on the model and the token. For that trainer, one run over 2 lists of tokens gives the same model as 2 runs, one after the other. The theorem does not model the windows or the options of `ptlf-train`.
+
+AdamW and SGD keep moments that the trainer does not save. A run that starts from a saved file starts with moments of zero.
+
 The trainer always trains at 16 bits. It sets `PTLF_BPW=0` itself, so any value you set has no effect.
 
 ## Read the output
@@ -139,7 +189,7 @@ The trainer always trains at 16 bits. It sets `PTLF_BPW=0` itself, so any value 
 The first line shows the settings the trainer used. The values in the examples below show the layout only.
 
 ```text
-ptlf-train: model=model-PTLF16.gguf layers=28 embd=1024 vocab=151936 tokens=20480 eval_tokens=4096 seq=64 steps=15 opt=adamw repeat=0 lr=1e-05 threads=8 inplace=1
+ptlf-train: model=model-PTLF16.gguf layers=28 embd=1024 vocab=151936 tokens=20480 eval_tokens=4096 seq=64 steps=15 opt=adamw repeat=0 lr=1e-05 delta_r=1 token_offset=0 threads=8 inplace=1
 ```
 
 `inplace=1` means the trainer updates the loaded weights without making a second copy. `inplace=0` means it made a copy.
@@ -165,6 +215,10 @@ Each evaluation prints a line that starts `eval step`. The trainer evaluates:
 - after the last step
 
 Each evaluation uses the first `--eval-batches` windows of the held-out file. It uses the same windows every time, so you can compare one evaluation with the next.
+
+If the held-out file is shorter than the windows need, the trainer starts again from the beginning of the file.
+
+If you set `--eval-every 0`, the trainer evaluates once before the first step and does not check the target.
 
 When training reaches the target, the trainer prints a line that starts `TARGET_REACHED` and stops.
 
@@ -196,6 +250,8 @@ Add `--save-out <path>` to save the result. If you leave it out, the trainer doe
 The trainer copies the input file to the new path. It then writes the trained weights over the old ones in the copy. All metadata and any tensor it did not train stay the same.
 
 If `--save-out` names the input file, the trainer writes the trained weights into that file. It does not make a copy first.
+
+If the file stores a tensor as `F32`, the trainer writes that tensor back as `F32`.
 
 The saved file is a standard `PTLF16` file. The trainer works on transformed weights, and it reverses the transform before it writes them.
 
@@ -234,7 +290,8 @@ The checkpoint contains:
 
 - every tensor from the trained model
 - the AltUp tensors, set to starting values, if the model does not already have them
-- metadata that records the stream count, the steps done, the tokens processed, the target loss, the final loss and the seed
+- metadata that records the stream count, the active stream and whether training reached the target
+- metadata that records the steps done, the tokens processed, the target loss, the final loss and the seed
 
 The starting values make the AltUp tensors pass the hidden state through unchanged. The definitions are in [ptlf_radix_kv_altup.v](../ptlf-spec/ptlf_radix_kv_altup.v).
 

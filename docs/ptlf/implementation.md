@@ -11,14 +11,16 @@ A standard process keeps several files for one model. It keeps `FP32` training c
 The `PTLF16` workflow keeps one file, `model-PTLF16.gguf`. You use it in 3 steps:
 
 1. Convert. `ptlf-convert` encodes a GGUF file to `PTLF16` in one pass. It needs no calibration data.
-2. Train. `ptlf-train` updates every weight in the file and writes a `PTLF16` file. It keeps no `FP32` copy of the weights.
+2. Train. `ptlf-train` updates every weight in the file and writes a file in the same format. It keeps no `FP32` copy of the weights.
 3. Serve. You load the same file at 16 bits, or at a smaller size that the loader packs when it loads the file.
 
-Training holds 4.125 bytes of state for each weight in a 2-dimensional tensor:
+With AdamW, training holds 4.125 bytes of state for each weight in a 2-dimensional tensor:
 
 - 2 bytes for the `PTLF16` weight
 - 1.0625 bytes for the first AdamW moment, stored in `m7`
 - 1.0625 bytes for the second AdamW moment, stored in `m7`
+
+With the rung update, training holds the 2 bytes for the weight and no moments.
 
 The trainer also holds one gradient buffer, which it reuses for every tensor.
 
@@ -49,7 +51,7 @@ The loader builds the packed formats from the `PTLF16` weights. For each block o
 1. flips the signs of 16 of the values, using a fixed mask
 2. applies a Walsh-Hadamard transform to the block
 3. rounds each result to a signed integer
-4. stores the integers with one `PTLF16` scale for the block
+4. stores the integers with a `PTLF16` scale for the block and a `PTLF16` scale for the row
 
 The number in a format name is the count of magnitude bits. Each value also has a sign.
 
@@ -61,7 +63,14 @@ The number in a format name is the count of magnitude bits. Each value also has 
 | `m3` | -7 to 7 | 4 words of 32 bits (16 bytes) |
 | `m2` | -3 to 3 | 3 bit planes of 32 bits (12 bytes) |
 
-`m9`, `m7`, `m5` and `m3` pack several values into each 32-bit word as digits of one number. `m2` stores a sign plane and 2 magnitude planes.
+In these layouts, `m9`, `m7`, `m5` and `m3` pack several values into each 32-bit word as digits of one number. `m2` stores a sign plane and 2 magnitude planes.
+
+The table gives the layouts that the specification defines. In memory, the loader stores 2 formats in a different way:
+
+- `m9` as one 16-bit integer for each value, which is 64 bytes for a block
+- `m7` as one 8-bit integer for each value, which is 32 bytes for a block
+
+For these 2 formats, the loader does not build the 32-bit words. For `m7`, this applies when the loader does not build AMX panels.
 
 The sign mask is `0x87777888`. It has 16 bits set. With this mask, a block of 32 equal values gives a first transform output of 0.
 
@@ -115,6 +124,8 @@ The proofs cover these areas:
 | Combined feed-forward and residual operations | [ptlf_graph_ffn.v](../ptlf-spec/ptlf_graph_ffn.v) |
 | The cost model for inference | [ptlf_infer_cost.v](../ptlf-spec/ptlf_infer_cost.v) |
 | The cost model for training | [ptlf_train_cost.v](../ptlf-spec/ptlf_train_cost.v) |
+| The rung update and training that continues from a saved file | [ptlf_stateless_train.v](../ptlf-spec/ptlf_stateless_train.v) |
+| The tables that addition uses | [ptlf_log_lut.v](../ptlf-spec/ptlf_log_lut.v) |
 
 ### Cost models
 
@@ -125,7 +136,7 @@ The specification has a cost model for inference and one for training. Each mode
 
 The models do not measure time. The counts are constants in the specification, not measurements from a processor.
 
-The specification also defines rules that replace 2 or 3 operations with one combined operation. The theorems about these rules compare counts in the model. They are:
+The specification also defines rules that replace 2 or 3 operations with one combined operation. The theorems about these rules compare counts in the model. They include:
 
 | Theorem | What it states |
 | :--- | :--- |
@@ -145,7 +156,7 @@ The graph builder replaces some groups of operations with one operation. Each co
 | Rule | What it combines | When the code uses it |
 | :--- | :--- | :--- |
 | Rule 2 | The gate and up matrix products, the SwiGLU or GeGLU activation, and the `m7` pack | 8 tokens or more, no AMX panels, no CUDA, and a feed-forward width that is a multiple of 32 |
-| Rule 3 | A matrix product and the residual add that follows it | 8 tokens or more, no AMX panels, and a layer with no post-norm, Laurel, AltUp or bias |
+| Rule 3 | A matrix product and the residual add that follows it | 8 tokens or more, no AMX panels, a layer with no post-norm, Laurel, AltUp or bias, and no 16-bit copy of the residual stream |
 | Rule G4 | The RMS scale and the matrix product that follows it | 1 to 4 tokens, no Laurel and no CUDA |
 | Rule G5 | The position embeddings for the query and the key | The combined query, key and value product is in use, and the layer has no query norm, key norm, query gate or shared cache |
 
@@ -172,7 +183,7 @@ The block sizes for inference come from `ptlf_infer_block_m` and `ptlf_infer_blo
 
 ### CPU kernels
 
-The code checks which instructions the processor has when it runs. It then chooses a kernel.
+The code checks for AMX and VNNI when it runs. The compiler settings choose between the AVX-512, AVX2 and NEON kernels when you build.
 
 On x86 processors:
 
@@ -185,7 +196,7 @@ On ARM processors:
 - NEON with `i8mm`: a kernel multiplies 4 rows by 2 tokens
 - NEON with `dotprod`: a kernel uses the signed dot product instruction
 
-For `m9` weights, the loader also keeps an unpacked 16-bit copy, so the kernels do not unpack on every call.
+For `m9` and `m7` weights, the kernels read the unpacked integers that the loader stores. They do not unpack on every call.
 
 For `m2` weights, a bit-plane kernel adds and subtracts without multiplying. The code uses it when `PTLF_BPW` is 2 and there are fewer than 16 tokens.
 
@@ -230,15 +241,18 @@ Measurements cover one model. Read the [limits of these measurements](benchmarks
 
 - forward and backward passes with the CPU kernels or the CUDA kernels
 - matrix products on signed 8-bit values, worked through in blocks
-- AdamW, and SGD with momentum
-- optimizer state stored in `m7`
+- AdamW, and SGD with momentum, with optimizer state stored in `m7`
+- a rung update that keeps no optimizer state
+- attention limited to a window of tokens
 - evaluation on held-out text
 - a loss target that stops training
 - `:::MLLOG` log lines in the MLPerf style
 
 The trainer keeps every weight as a 16-bit `PTLF16` code. For each matrix product, it converts both inputs to signed 8-bit values in temporary buffers. It does this when each matrix has 4 rows or more and the shared dimension is 32 or more. Smaller products use 16-bit values.
 
-The trainer works through each matrix product in blocks of 64 by 64. With no vector instructions, the blocks are 32 by 32. The rule is `ptlf_train_gemm_bpw` in [ptlf_train_cost.v](../ptlf-spec/ptlf_train_cost.v).
+The trainer works through each matrix product in blocks of 64 by 64. With no vector instructions, the blocks are 32 by 32. The block sizes are `ptlf_train_block_m` and `ptlf_train_block_n` in [ptlf_train_cost.v](../ptlf-spec/ptlf_train_cost.v). The rule for 8-bit values is `ptlf_train_gemm_bpw` in the same file.
+
+With `--window`, attention in training reads a limited number of earlier tokens. The theorem `ptlf_train_sw_bounds` states that each token reads at least 1 key and at most the window size.
 
 The trainer works on weights in the transformed basis. It does not apply the inverse transform to weights or gradients during training. It applies it once when it saves the file.
 

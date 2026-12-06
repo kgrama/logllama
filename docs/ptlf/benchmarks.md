@@ -8,9 +8,9 @@ To run the tools yourself, read [how to convert, run and train PTLF16 models](us
 
 All runs use one model, `Qwen2.5-0.5B-Instruct`, converted to `PTLF16`. The file is 942.35 MiB and has 494.03 million weights.
 
-All runs use the CPU with 6 threads.
+All runs use the CPU. The inference runs use 6 threads and the training runs use 12.
 
-The logs do not record the processor, the commands or the build. The model path in the training log is on a machine with an AMD Ryzen 5 PRO 5675U. That processor has 6 cores, AVX2 and no AVX-512.
+The logs do not record the processor, the commands or the build. The model path in the training logs is on a machine with an AMD Ryzen 5 PRO 5675U. That processor has 6 cores, 12 threads, AVX2 and no AVX-512.
 
 The logs are not in the repository.
 
@@ -44,32 +44,42 @@ The log does not record the text file or the context length.
 
 ## Training
 
-These figures are from `ptlf-train`. The run used:
+These figures are from 2 runs of `ptlf-train`. Both runs used:
 
-- AdamW with a learning rate of 0.0001
-- sequences of 64 tokens
-- 5 steps
-- `--repeat`, so every step trained on the same 64 tokens
+- SGD with a learning rate of 0.0001
+- sequences of 256 tokens
+- 3 steps
+- 12 threads
+- windows in the order they appear in the training file
 - no held-out file and no target
 
-| Step | Training loss (nats) | Loss code | Step time (s) |
-| ---: | ---: | ---: | ---: |
-| 1 | 3.1498 | 16866 | 12.13 |
-| 2 | 1.9474 | 16664 | 16.07 |
-| 3 | 2.3060 | 16735 | 16.19 |
-| 4 | 2.5851 | 16783 | 16.11 |
-| 5 | 0.6423 | 16198 | 15.47 |
+The runs differ in the attention setting. The log does not print this setting. It comes from the names of the log files:
 
-The total is 75.97 s for 320 tokens. The mean step time is 15.19 s. The time does not include loading the model.
+- `qwen05b_seq256_full_causal_12t.log`: each token reads every earlier token
+- `qwen05b_seq256_w64_radix_12t.log`: a window of 64 tokens, with keys and values carried from the previous step
 
-The loss code is the loss as a `PTLF16` code.
+| Step | Loss, full attention (nats) | Step time (s) | Loss, window of 64 (nats) | Step time (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.8843 | 9.23 | 6.0327 | 8.58 |
+| 2 | 3.0466 | 9.89 | 5.1067 | 10.48 |
+| 3 | 3.3034 | 10.59 | 4.9159 | 9.40 |
+
+| Run | Total time (s) | Tokens | Mean step time (s) |
+| :--- | ---: | ---: | ---: |
+| Full attention | 29.71 | 768 | 9.90 |
+| Window of 64 | 28.46 | 768 | 9.49 |
+
+The time does not include loading the model.
+
+Each step trains on a different window of text. The loss at each step is on that step's window, before the update from that step.
 
 ## Limits of these measurements
 
 - The runs cover one model on one processor.
 - There is no `F16` result for this model, so the perplexity figures have no reference.
 - The perplexity figures score one chunk of text.
-- The training loss is on the tokens the model trained on. No run measures loss on held-out text.
+- No run measures loss on held-out text. The training runs have 3 steps each.
+- The 2 training runs are one run each. The logs give no spread for the step times.
 - No run measures `p16`, `m2`, AMX, AVX-512, NEON or CUDA.
 - The logs do not record the commands, so you cannot repeat the runs exactly.
 

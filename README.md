@@ -36,7 +36,7 @@ Storing logarithms makes some operations cheap. To multiply 2 numbers, the code 
 
 ### The loader packs weights into smaller formats
 
-A `PTLF16` file holds every weight at 16 bits. When you load the file, you can ask for a smaller format. The loader then splits each row of weights into blocks of 32. It applies a Walsh-Hadamard transform to each block. It then rounds each value to a small integer and keeps one scale for the block.
+A `PTLF16` file holds every weight at 16 bits. When you load the file, you can ask for a smaller format. The loader then splits each row of weights into blocks of 32. It applies a Walsh-Hadamard transform to each block. It then rounds each value to a small integer. It keeps a scale for each block and a scale for each row.
 
 The smaller formats are called `m9`, `m7`, `m5`, `m3` and `m2`. The number is the count of bits for the size of each weight. Each weight also has a sign bit.
 
@@ -66,7 +66,9 @@ The proofs cover the integer arithmetic. They do not cover the learned weights o
 
 ### Training updates the 16-bit weights directly
 
-`ptlf-train` reads a `PTLF16` file, updates every weight, and writes a `PTLF16` file. It uses the AdamW or SGD method. It keeps the AdamW state in the `m7` format, which takes about 2 bytes for each weight.
+`ptlf-train` reads a `PTLF16` file, updates every weight, and writes a file in the same format. It uses the AdamW or SGD method. It keeps the AdamW state in the `m7` format, which takes about 2 bytes for each weight.
+
+A third method, the rung update, keeps no state. It moves each weight by a fixed number of codes, in the direction the gradient gives.
 
 ## Get started
 
