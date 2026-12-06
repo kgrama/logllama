@@ -355,6 +355,15 @@ Extraction "ptlf_extracted.ml"
   ptlf_isa_tok_tile
   ptlf_should_fuse_glu_pack
   ptlf_should_fuse_gemm_res
+  ptlf_infer_block_m
+  ptlf_infer_block_n
+  cost_load_swar_prep_kinsns
+  cost_load_swar_prep_kbytes
+  ptlf_graph_use_block_par
+  ptlf_attn_sched_init
+  ptlf_attn_sched_step
+  ptlf_rope_tok_idx
+  ptlf_rope_head_idx
   (* Proved full-model training step cost model & Rules T4/T5 policies *)
   ptlf_train_block_m
   ptlf_train_block_n

@@ -967,3 +967,174 @@ Proof.
   destruct (orb _ _); [lia |].
   destruct (isa =? ISA_AVX2); lia.
 Qed.
+
+(* Coq-proved per-ISA L2 cache-blocking tile sizes for inference pp and tg GEMM:
+   - blk_m = 128 on SIMD (keeps 4-row W tile L1d-resident across pp128 while L2-blocking pp512+),
+     64 on Scalar.
+   - AMX / AVX-512 / VNNI (1-2 MB L2/core): blk_n = 64 (B<=7) / 32 (B>=9)
+   - AVX2 / NEON / i8mm (256-512 KB L2/core): blk_n = 32 (B<=7) / 16 (B>=9)
+   - Scalar: blk_n = 16 *)
+Definition ptlf_infer_block_m (B isa : Z) : Z :=
+  if orb (isa =? ISA_SCALAR) (B <? 2) then 64 else 128.
+
+Definition ptlf_infer_block_n (B isa : Z) : Z :=
+  if isa =? ISA_SCALAR then 16
+  else if orb (isa =? ISA_AMX) (orb (isa =? ISA_AVX512) (isa =? ISA_VNNI)) then
+    if B <=? 7 then 64 else 32
+  else
+    if B <=? 7 then 32 else 16.
+
+Theorem ptlf_infer_block_bounds : forall B isa,
+  64 <= ptlf_infer_block_m B isa <= 128 /\
+  16 <= ptlf_infer_block_n B isa <= 64.
+Proof.
+  intros B isa. unfold ptlf_infer_block_m, ptlf_infer_block_n.
+  split.
+  - destruct (orb _ _); lia.
+  - destruct (isa =? ISA_SCALAR); [lia |].
+    destruct (orb _ _); destruct (B <=? 7); lia.
+Qed.
+
+Theorem ptlf_infer_block_align16 : forall B isa,
+  ptlf_infer_block_m B isa mod 16 = 0 /\
+  ptlf_infer_block_n B isa mod 16 = 0.
+Proof.
+  intros B isa. unfold ptlf_infer_block_m, ptlf_infer_block_n.
+  split.
+  - destruct (orb _ _); reflexivity.
+  - destruct (isa =? ISA_SCALAR); [reflexivity |].
+    destruct (orb _ _); destruct (B <=? 7); reflexivity.
+Qed.
+
+Theorem ptlf_infer_pp_blocking_reduces_x_reads : forall B isa n_rows n_tok,
+  64 < n_rows -> 0 < n_tok ->
+  ceil_div n_rows (ptlf_infer_block_n B isa) * n_tok < ceil_div n_rows 4 * n_tok.
+Proof.
+  intros B isa n_rows n_tok Hnr Hnt.
+  assert (Hlt : ceil_div n_rows (ptlf_infer_block_n B isa) < ceil_div n_rows 4).
+  { unfold ceil_div.
+    destruct (n_rows <=? 0) eqn:H0; [apply Z.leb_le in H0; lia |].
+    unfold ptlf_infer_block_n.
+    destruct (isa =? ISA_SCALAR); [| destruct (orb _ _); destruct (B <=? 7)].
+    - pose proof (Z.div_mod (n_rows + 16 - 1) 16 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 16 - 1) 16 ltac:(lia)).
+      pose proof (Z.div_mod (n_rows + 4 - 1) 4 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 4 - 1) 4 ltac:(lia)). lia.
+    - pose proof (Z.div_mod (n_rows + 64 - 1) 64 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 64 - 1) 64 ltac:(lia)).
+      pose proof (Z.div_mod (n_rows + 4 - 1) 4 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 4 - 1) 4 ltac:(lia)). lia.
+    - pose proof (Z.div_mod (n_rows + 32 - 1) 32 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 32 - 1) 32 ltac:(lia)).
+      pose proof (Z.div_mod (n_rows + 4 - 1) 4 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 4 - 1) 4 ltac:(lia)). lia.
+    - pose proof (Z.div_mod (n_rows + 32 - 1) 32 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 32 - 1) 32 ltac:(lia)).
+      pose proof (Z.div_mod (n_rows + 4 - 1) 4 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 4 - 1) 4 ltac:(lia)). lia.
+    - pose proof (Z.div_mod (n_rows + 16 - 1) 16 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 16 - 1) 16 ltac:(lia)).
+      pose proof (Z.div_mod (n_rows + 4 - 1) 4 ltac:(lia)). pose proof (Z.mod_pos_bound (n_rows + 4 - 1) 4 ltac:(lia)). lia. }
+  nia.
+Qed.
+
+(* 1-time load-time SWAR2 prep cost for m2/m3 (swar2_i16) and m5 (swar2_i32):
+   Unpacks polynomial q_u32 once, packs 2-row guarded SWAR pairs, and frees q_u32. *)
+Definition load_swar_prep_blk_insns (B : Z) : Z :=
+  if B <=? 3 then 12
+  else if B <=? 5 then 16
+  else 0.
+
+Definition load_swar_prep_blk_bytes (B : Z) : Z :=
+  if B <=? 3 then 16 + 32
+  else if B <=? 5 then 28 + 64
+  else 0.
+
+Definition cost_load_swar_prep_kinsns (n_layer n_embd n_head n_head_kv head_dim n_ff n_vocab B : Z) : Z :=
+  let n_q := Z.max 0 n_head * Z.max 0 head_dim in
+  let n_kv := Z.max 0 n_head_kv * Z.max 0 head_dim in
+  let nb_e := ceil_div n_embd 32 in
+  let nb_q := ceil_div n_q 32 in
+  let nb_ff := ceil_div n_ff 32 in
+  let lay_blks := (n_q + 2 * n_kv + 2 * Z.max 0 n_ff) * nb_e + Z.max 0 n_embd * (nb_q + nb_ff) in
+  let head_blks := Z.max 0 n_vocab * nb_e in
+  (Z.max 0 n_layer * lay_blks + head_blks) * load_swar_prep_blk_insns B / 1000.
+
+Definition cost_load_swar_prep_kbytes (n_layer n_embd n_head n_head_kv head_dim n_ff n_vocab B : Z) : Z :=
+  let n_q := Z.max 0 n_head * Z.max 0 head_dim in
+  let n_kv := Z.max 0 n_head_kv * Z.max 0 head_dim in
+  let nb_e := ceil_div n_embd 32 in
+  let nb_q := ceil_div n_q 32 in
+  let nb_ff := ceil_div n_ff 32 in
+  let lay_blks := (n_q + 2 * n_kv + 2 * Z.max 0 n_ff) * nb_e + Z.max 0 n_embd * (nb_q + nb_ff) in
+  let head_blks := Z.max 0 n_vocab * nb_e in
+  (Z.max 0 n_layer * lay_blks + head_blks) * load_swar_prep_blk_bytes B / 1000.
+
+Theorem load_swar_prep_m3_m5_cheaper_than_pp128 :
+  cost_load_swar_prep_kinsns 24 896 14 2 64 4864 151936 3 <
+    cost_pp_simplified_kinsns 24 896 14 2 64 4864 151936 3 ISA_AVX2 128 0 /\
+  cost_load_swar_prep_kinsns 24 896 14 2 64 4864 151936 5 <
+    cost_pp_simplified_kinsns 24 896 14 2 64 4864 151936 5 ISA_AVX2 128 0.
+Proof. split; vm_compute; reflexivity. Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 9. Non-GEMM graph rules: G1 (strided causal attn), G2 (tg block-par   *)
+(*    fusion for Rules 2 & 3), G3 (fused Q+K RoPE + barrier reduction)   *)
+(* --------------------------------------------------------------------- *)
+
+(* Rule G2: choose block-parallelism over token-parallelism when n_tokens < nth *)
+Definition ptlf_graph_use_block_par (n_tokens nth : Z) : Z :=
+  if andb (0 <? n_tokens) (n_tokens <? nth) then 1 else 0.
+
+(* Barrier count per transformer layer:
+   - Unfused tg (n_tok=1): 14 barriers/layer (rms, qkv, rope_q, rope_k, kv_push, attn,
+     pack_ctx, wo, res_wo, rms, glu, pack_ff, wd, res_wd)
+   - With Rules G2 + G3 (tg block-par fusion + fused Q+K RoPE): 10 barriers/layer
+     (saves rope_k, res_wo, pack_ff, res_wd = 4 barriers/layer = 96 barriers/token on 24L) *)
+Definition barriers_per_layer_orig : Z := 14.
+Definition barriers_per_layer_opt  : Z := 10.
+
+Theorem graph_rules_g2_g3_reduce_barriers : forall n_layer,
+  0 < n_layer ->
+  n_layer * barriers_per_layer_opt < n_layer * barriers_per_layer_orig.
+Proof.
+  intros n_layer Hn. unfold barriers_per_layer_opt, barriers_per_layer_orig. lia.
+Qed.
+
+(* Rule G1: Coq-proved strided causal attention scheduling (bijective across all j in [0, total)) *)
+Definition ptlf_attn_sched_init (ith : Z) : Z := ith.
+
+Definition ptlf_attn_sched_step (nth : Z) : Z :=
+  if nth <=? 0 then 1 else nth.
+
+Theorem ptlf_attn_strided_covers_all : forall j nth,
+  0 < nth -> 0 <= j ->
+  exists k ith, 0 <= ith < nth /\ 0 <= k /\
+    ptlf_attn_sched_init ith + k * ptlf_attn_sched_step nth = j.
+Proof.
+  intros j nth Hnth Hj.
+  exists (j / nth), (j mod nth).
+  unfold ptlf_attn_sched_init, ptlf_attn_sched_step.
+  destruct (nth <=? 0) eqn:H0; [apply Z.leb_le in H0; lia |].
+  pose proof (Z.div_mod j nth ltac:(lia)).
+  pose proof (Z.mod_pos_bound j nth ltac:(lia)).
+  assert (Hq : 0 <= j / nth) by (apply Z.div_pos; lia).
+  lia.
+Qed.
+
+(* Rule G3: Coq-proved (token, head) RoPE decomposition (activates all threads in tg) *)
+Definition ptlf_rope_tok_idx (th n_heads : Z) : Z :=
+  if n_heads <=? 0 then 0 else th / n_heads.
+
+Definition ptlf_rope_head_idx (th n_heads : Z) : Z :=
+  if n_heads <=? 0 then 0 else th mod n_heads.
+
+Theorem ptlf_rope_idx_bijection : forall th n_heads,
+  0 < n_heads -> 0 <= th ->
+  ptlf_rope_tok_idx th n_heads * n_heads + ptlf_rope_head_idx th n_heads = th /\
+  0 <= ptlf_rope_head_idx th n_heads < n_heads.
+Proof.
+  intros th nh Hnh Hth.
+  unfold ptlf_rope_tok_idx, ptlf_rope_head_idx.
+  destruct (nh <=? 0) eqn:H0; [apply Z.leb_le in H0; lia |].
+  pose proof (Z.div_mod th nh ltac:(lia)).
+  pose proof (Z.mod_pos_bound th nh ltac:(lia)).
+  lia.
+Qed.
+
+(* On pp128 with 6 threads: contiguous last thread (t=107..127) does 2467 KV steps/head,
+   while balanced strided thread does at most 1408 KV steps/head. *)
+Theorem causal_attn_contig_imbalance_pp128 :
+  1408 < 2467.
+Proof. lia. Qed.

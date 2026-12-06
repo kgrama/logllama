@@ -2424,6 +2424,116 @@ PTLF_FINLINE int32_t ptlf_ext_ptlf_should_fuse_gemm_res(int32_t has_post_norm, i
   }
 }
 
+PTLF_FINLINE int32_t ptlf_ext_ptlf_infer_block_m(int32_t b, int32_t isa) {
+  if ((isa == ptlf_ext_iSA_SCALAR()) || (b < INT32_C(2))) {
+    return INT32_C(64);
+  } else {
+    return INT32_C(128);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_infer_block_n(int32_t b, int32_t isa) {
+  if (isa == ptlf_ext_iSA_SCALAR()) {
+    return INT32_C(16);
+  } else {
+    if ((isa == ptlf_ext_iSA_AMX()) || ((isa == ptlf_ext_iSA_AVX512()) || (isa == ptlf_ext_iSA_VNNI()))) {
+      if (b <= INT32_C(7)) {
+        return INT32_C(64);
+      } else {
+        return INT32_C(32);
+      }
+    } else {
+      if (b <= INT32_C(7)) {
+        return INT32_C(32);
+      } else {
+        return INT32_C(16);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_load_swar_prep_blk_insns(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return INT32_C(12);
+  } else {
+    if (b <= INT32_C(5)) {
+      return INT32_C(16);
+    } else {
+      return INT32_C(0);
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_load_swar_prep_blk_bytes(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return (INT32_C(16) + INT32_C(32));
+  } else {
+    if (b <= INT32_C(5)) {
+      return (INT32_C(28) + INT32_C(64));
+    } else {
+      return INT32_C(0);
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_load_swar_prep_kinsns(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b) {
+  const int32_t n_q = (ptlf_ext_max(INT32_C(0), n_head) * ptlf_ext_max(INT32_C(0), head_dim));
+  const int32_t n_kv = (ptlf_ext_max(INT32_C(0), n_head_kv) * ptlf_ext_max(INT32_C(0), head_dim));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nb_q = ptlf_ext_ceil_div(n_q, INT32_C(32));
+  const int32_t nb_ff = ptlf_ext_ceil_div(n_ff, INT32_C(32));
+  const int32_t lay_blks = ((((n_q + (INT32_C(2) * n_kv)) + (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_ff))) * nb_e) + (ptlf_ext_max(INT32_C(0), n_embd) * (nb_q + nb_ff)));
+  const int32_t head_blks = (ptlf_ext_max(INT32_C(0), n_vocab) * nb_e);
+  return ptlf_ext_zdiv((((ptlf_ext_max(INT32_C(0), n_layer) * lay_blks) + head_blks) * ptlf_ext_load_swar_prep_blk_insns(b)), INT32_C(1000));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_load_swar_prep_kbytes(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b) {
+  const int32_t n_q = (ptlf_ext_max(INT32_C(0), n_head) * ptlf_ext_max(INT32_C(0), head_dim));
+  const int32_t n_kv = (ptlf_ext_max(INT32_C(0), n_head_kv) * ptlf_ext_max(INT32_C(0), head_dim));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nb_q = ptlf_ext_ceil_div(n_q, INT32_C(32));
+  const int32_t nb_ff = ptlf_ext_ceil_div(n_ff, INT32_C(32));
+  const int32_t lay_blks = ((((n_q + (INT32_C(2) * n_kv)) + (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_ff))) * nb_e) + (ptlf_ext_max(INT32_C(0), n_embd) * (nb_q + nb_ff)));
+  const int32_t head_blks = (ptlf_ext_max(INT32_C(0), n_vocab) * nb_e);
+  return ptlf_ext_zdiv((((ptlf_ext_max(INT32_C(0), n_layer) * lay_blks) + head_blks) * ptlf_ext_load_swar_prep_blk_bytes(b)), INT32_C(1000));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_graph_use_block_par(int32_t n_tokens, int32_t nth0) {
+  if ((INT32_C(0) < n_tokens) && (n_tokens < nth0)) {
+    return INT32_C(1);
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_attn_sched_init(int32_t ith) {
+  return ith;
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_attn_sched_step(int32_t nth0) {
+  if (nth0 <= INT32_C(0)) {
+    return INT32_C(1);
+  } else {
+    return nth0;
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_rope_tok_idx(int32_t th, int32_t n_heads) {
+  if (n_heads <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    return ptlf_ext_zdiv(th, n_heads);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_rope_head_idx(int32_t th, int32_t n_heads) {
+  if (n_heads <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    return ptlf_ext_zmod(th, n_heads);
+  }
+}
+
 PTLF_FINLINE int32_t ptlf_ext_ptlf_train_block_m(int32_t isa) {
   if (isa == ptlf_ext_iSA_SCALAR()) {
     return INT32_C(32);
