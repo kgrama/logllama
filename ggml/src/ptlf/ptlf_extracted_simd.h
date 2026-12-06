@@ -903,6 +903,59 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_mac_m9(ptlf_isa_b8_t acc, ptlf_isa_b32_i1
   __m256i q = _mm256_srai_epi32(ptlf_isa_b8_dot_i16(x, w), 1);
   return _mm256_add_epi32(acc, _mm256_mullo_epi32(q, _mm256_set1_epi32(sc)));
 }
+/* Guarded SWAR2 4-pair dot (8 elements -> 4 int32 pair dots) via vpmuludq (ptlf_swar_guard.v) */
+PTLF_FINLINE __m128i ptlf_isa_swar2_pair4_m7_avx2(__m128i x8, __m128i w8) {
+  __m256i m   = _mm256_set1_epi32(127);
+  __m256i u32 = _mm256_add_epi32(_mm256_cvtepi16_epi32(w8), m);
+  __m256i v32 = _mm256_add_epi32(_mm256_cvtepi16_epi32(x8), m);
+  __m256i uo  = _mm256_srli_epi64(u32, 32);
+  __m256i vo  = _mm256_srli_epi64(v32, 32);
+  __m256i wp  = _mm256_or_si256(uo, _mm256_slli_epi32(u32, 17));
+  __m256i xp  = _mm256_or_si256(v32, _mm256_slli_epi32(vo, 17));
+  __m256i raw = _mm256_and_si256(_mm256_srli_epi64(_mm256_mul_epu32(wp, xp), 17), _mm256_set1_epi32(131071));
+  __m256i suv = _mm256_add_epi32(_mm256_add_epi32(u32, uo), _mm256_add_epi32(v32, vo));
+  __m256i dot = _mm256_add_epi32(_mm256_sub_epi32(raw, _mm256_mullo_epi32(m, suv)), _mm256_set1_epi32(32258));
+  __m128i lo  = _mm_shuffle_epi32(_mm256_castsi256_si128(dot), 0x08);
+  __m128i hi  = _mm_shuffle_epi32(_mm256_extracti128_si256(dot, 1), 0x08);
+  return _mm_unpacklo_epi64(lo, hi);
+}
+PTLF_FINLINE __m128i ptlf_isa_swar2_pair4_m9_avx2(__m128i x8, __m128i w8) {
+  __m256i m   = _mm256_set1_epi32(511);
+  __m256i u32 = _mm256_add_epi32(_mm256_cvtepi16_epi32(w8), m);
+  __m256i v32 = _mm256_add_epi32(_mm256_cvtepi16_epi32(x8), m);
+  __m256i uo  = _mm256_srli_epi64(u32, 32);
+  __m256i vo  = _mm256_srli_epi64(v32, 32);
+  __m256i wp  = _mm256_or_si256(uo, _mm256_slli_epi32(u32, 21));
+  __m256i xp  = _mm256_or_si256(v32, _mm256_slli_epi32(vo, 21));
+  __m256i raw = _mm256_and_si256(_mm256_srli_epi64(_mm256_mul_epu32(wp, xp), 21), _mm256_set1_epi32(2097151));
+  __m256i suv = _mm256_add_epi32(_mm256_add_epi32(u32, uo), _mm256_add_epi32(v32, vo));
+  __m256i dot = _mm256_add_epi32(_mm256_sub_epi32(raw, _mm256_mullo_epi32(m, suv)), _mm256_set1_epi32(522242));
+  __m128i lo  = _mm_shuffle_epi32(_mm256_castsi256_si128(dot), 0x08);
+  __m128i hi  = _mm_shuffle_epi32(_mm256_extracti128_si256(dot, 1), 0x08);
+  return _mm_unpacklo_epi64(lo, hi);
+}
+PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_swar2_mac_m7(ptlf_isa_b8_t acc, ptlf_isa_b32_t vx, ptlf_isa_b32_t w, int32_t sc) {
+  __m256i xl = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vx));
+  __m256i xh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vx, 1));
+  __m256i wl = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w));
+  __m256i wh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w, 1));
+  __m128i p0 = ptlf_isa_swar2_pair4_m7_avx2(_mm256_castsi256_si128(xl), _mm256_castsi256_si128(wl));
+  __m128i p1 = ptlf_isa_swar2_pair4_m7_avx2(_mm256_extracti128_si256(xl, 1), _mm256_extracti128_si256(wl, 1));
+  __m128i p2 = ptlf_isa_swar2_pair4_m7_avx2(_mm256_castsi256_si128(xh), _mm256_castsi256_si128(wh));
+  __m128i p3 = ptlf_isa_swar2_pair4_m7_avx2(_mm256_extracti128_si256(xh, 1), _mm256_extracti128_si256(wh, 1));
+  __m128i qlo = _mm_hadd_epi32(p0, p1);
+  __m128i qhi = _mm_hadd_epi32(p2, p3);
+  __m256i q   = _mm256_inserti128_si256(_mm256_castsi128_si256(qlo), qhi, 1);
+  return _mm256_add_epi32(acc, _mm256_mullo_epi32(q, _mm256_set1_epi32(sc)));
+}
+PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_swar2_mac_m9(ptlf_isa_b8_t acc, ptlf_isa_b32_i16_t x, ptlf_isa_b32_i16_t w, int32_t sc) {
+  __m128i pl0 = ptlf_isa_swar2_pair4_m9_avx2(_mm256_castsi256_si128(x.b32_i16_lo), _mm256_castsi256_si128(w.b32_i16_lo));
+  __m128i ph0 = ptlf_isa_swar2_pair4_m9_avx2(_mm256_castsi256_si128(x.b32_i16_hi), _mm256_castsi256_si128(w.b32_i16_hi));
+  __m128i pl1 = ptlf_isa_swar2_pair4_m9_avx2(_mm256_extracti128_si256(x.b32_i16_lo, 1), _mm256_extracti128_si256(w.b32_i16_lo, 1));
+  __m128i ph1 = ptlf_isa_swar2_pair4_m9_avx2(_mm256_extracti128_si256(x.b32_i16_hi, 1), _mm256_extracti128_si256(w.b32_i16_hi, 1));
+  __m256i q   = _mm256_srai_epi32(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_add_epi32(pl0, ph0)), _mm_add_epi32(pl1, ph1), 1), 1);
+  return _mm256_add_epi32(acc, _mm256_mullo_epi32(q, _mm256_set1_epi32(sc)));
+}
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dot_i16_i8(ptlf_isa_b32_i16_t x, ptlf_isa_b32_t w) {
   __m256i wl = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w));
   __m256i wh = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w, 1));
@@ -1300,6 +1353,57 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_mac_m9(ptlf_isa_b8_t acc, ptlf_isa_b32_i1
   ptlf_isa_b8_t r = { vmlaq_n_s32(acc.lo, vshrq_n_s32(q.lo, 1), sc), vmlaq_n_s32(acc.hi, vshrq_n_s32(q.hi, 1), sc) };
   return r;
 }
+/* Guarded SWAR2 4-pair dot on ARM NEON via vmull_u32 (ptlf_swar_guard.v) */
+PTLF_FINLINE int32x4_t ptlf_isa_swar2_pair4_m7_neon(int16x8_t x8, int16x8_t w8) {
+  int16x8_t m16 = vdupq_n_s16(127);
+  uint16x8_t u16 = vreinterpretq_u16_s16(vaddq_s16(w8, m16));
+  uint16x8_t v16 = vreinterpretq_u16_s16(vaddq_s16(x8, m16));
+  uint16x4x2_t uz_u = vuzp_u16(vget_low_u16(u16), vget_high_u16(u16));
+  uint16x4x2_t uz_v = vuzp_u16(vget_low_u16(v16), vget_high_u16(v16));
+  uint32x4_t ue = vmovl_u16(uz_u.val[0]), uo = vmovl_u16(uz_u.val[1]);
+  uint32x4_t ve = vmovl_u16(uz_v.val[0]), vo = vmovl_u16(uz_v.val[1]);
+  uint32x4_t wp = vorrq_u32(uo, vshlq_n_u32(ue, 17));
+  uint32x4_t xp = vorrq_u32(ve, vshlq_n_u32(vo, 17));
+  uint32x2_t rlo = vand_u32(vshrn_n_u64(vmull_u32(vget_low_u32(wp), vget_low_u32(xp)), 17), vdup_n_u32(131071u));
+  uint32x2_t rhi = vand_u32(vshrn_n_u64(vmull_u32(vget_high_u32(wp), vget_high_u32(xp)), 17), vdup_n_u32(131071u));
+  int32x4_t raw = vreinterpretq_s32_u32(vcombine_u32(rlo, rhi));
+  int32x4_t suv = vreinterpretq_s32_u32(vaddq_u32(vaddq_u32(ue, uo), vaddq_u32(ve, vo)));
+  return vaddq_s32(vmlsq_n_s32(raw, suv, 127), vdupq_n_s32(32258));
+}
+PTLF_FINLINE int32x4_t ptlf_isa_swar2_pair4_m9_neon(int16x8_t x8, int16x8_t w8) {
+  int16x8_t m16 = vdupq_n_s16(511);
+  uint16x8_t u16 = vreinterpretq_u16_s16(vaddq_s16(w8, m16));
+  uint16x8_t v16 = vreinterpretq_u16_s16(vaddq_s16(x8, m16));
+  uint16x4x2_t uz_u = vuzp_u16(vget_low_u16(u16), vget_high_u16(u16));
+  uint16x4x2_t uz_v = vuzp_u16(vget_low_u16(v16), vget_high_u16(v16));
+  uint32x4_t ue = vmovl_u16(uz_u.val[0]), uo = vmovl_u16(uz_u.val[1]);
+  uint32x4_t ve = vmovl_u16(uz_v.val[0]), vo = vmovl_u16(uz_v.val[1]);
+  uint32x4_t wp = vorrq_u32(uo, vshlq_n_u32(ue, 21));
+  uint32x4_t xp = vorrq_u32(ve, vshlq_n_u32(vo, 21));
+  uint32x2_t rlo = vand_u32(vshrn_n_u64(vmull_u32(vget_low_u32(wp), vget_low_u32(xp)), 21), vdup_n_u32(2097151u));
+  uint32x2_t rhi = vand_u32(vshrn_n_u64(vmull_u32(vget_high_u32(wp), vget_high_u32(xp)), 21), vdup_n_u32(2097151u));
+  int32x4_t raw = vreinterpretq_s32_u32(vcombine_u32(rlo, rhi));
+  int32x4_t suv = vreinterpretq_s32_u32(vaddq_u32(vaddq_u32(ue, uo), vaddq_u32(ve, vo)));
+  return vaddq_s32(vmlsq_n_s32(raw, suv, 511), vdupq_n_s32(522242));
+}
+PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_swar2_mac_m7(ptlf_isa_b8_t acc, ptlf_isa_b32_t vx, ptlf_isa_b32_t w, int32_t sc) {
+  int32x4_t p0 = ptlf_isa_swar2_pair4_m7_neon(vmovl_s8(vget_low_s8(vx.lo)), vmovl_s8(vget_low_s8(w.lo)));
+  int32x4_t p1 = ptlf_isa_swar2_pair4_m7_neon(vmovl_s8(vget_high_s8(vx.lo)), vmovl_s8(vget_high_s8(w.lo)));
+  int32x4_t p2 = ptlf_isa_swar2_pair4_m7_neon(vmovl_s8(vget_low_s8(vx.hi)), vmovl_s8(vget_low_s8(w.hi)));
+  int32x4_t p3 = ptlf_isa_swar2_pair4_m7_neon(vmovl_s8(vget_high_s8(vx.hi)), vmovl_s8(vget_high_s8(w.hi)));
+  int32x4_t qlo = vcombine_s32(vpadd_s32(vget_low_s32(p0), vget_high_s32(p0)), vpadd_s32(vget_low_s32(p1), vget_high_s32(p1)));
+  int32x4_t qhi = vcombine_s32(vpadd_s32(vget_low_s32(p2), vget_high_s32(p2)), vpadd_s32(vget_low_s32(p3), vget_high_s32(p3)));
+  ptlf_isa_b8_t r = { vmlaq_n_s32(acc.lo, qlo, sc), vmlaq_n_s32(acc.hi, qhi, sc) };
+  return r;
+}
+PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_swar2_mac_m9(ptlf_isa_b8_t acc, ptlf_isa_b32_i16_t x, ptlf_isa_b32_i16_t w, int32_t sc) {
+  int32x4_t qlo = vaddq_s32(ptlf_isa_swar2_pair4_m9_neon(x.b32_i16_lo.lo, w.b32_i16_lo.lo),
+                            ptlf_isa_swar2_pair4_m9_neon(x.b32_i16_hi.lo, w.b32_i16_hi.lo));
+  int32x4_t qhi = vaddq_s32(ptlf_isa_swar2_pair4_m9_neon(x.b32_i16_lo.hi, w.b32_i16_lo.hi),
+                            ptlf_isa_swar2_pair4_m9_neon(x.b32_i16_hi.hi, w.b32_i16_hi.hi));
+  ptlf_isa_b8_t r = { vmlaq_n_s32(acc.lo, vshrq_n_s32(qlo, 1), sc), vmlaq_n_s32(acc.hi, vshrq_n_s32(qhi, 1), sc) };
+  return r;
+}
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dot_i16_i8(ptlf_isa_b32_i16_t x, ptlf_isa_b32_t w) {
 #if defined(__aarch64__)
   ptlf_isa_b32_i16_t w16 = {
@@ -1643,6 +1747,12 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_mac_m9(ptlf_isa_b8_t acc, ptlf_isa_b32_i1
   ptlf_isa_b8_t q = ptlf_isa_b8_dot_i16(x, w);
   for (int k = 0; k < 8; ++k) acc.v[k] += ptlf_ext_asr(q.v[k], 1) * sc;
   return acc;
+}
+PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_swar2_mac_m7(ptlf_isa_b8_t acc, ptlf_isa_b32_t vx, ptlf_isa_b32_t w, int32_t sc) {
+  return ptlf_isa_b8_mac_i8(acc, vx, w, sc);
+}
+PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_swar2_mac_m9(ptlf_isa_b8_t acc, ptlf_isa_b32_i16_t x, ptlf_isa_b32_i16_t w, int32_t sc) {
+  return ptlf_isa_b8_mac_m9(acc, x, w, sc);
 }
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dot_i16_i8(ptlf_isa_b32_i16_t x, ptlf_isa_b32_t w) {
   ptlf_isa_b32_i16_t w16;
@@ -2215,6 +2325,14 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_ext_isa_neon_sdot_mac_i8_b8(ptlf_isa_b8_t acc, p
 PTLF_FINLINE ptlf_isa_b32_i32_t ptlf_ext_isa_neon_sdot_mac2x2_i8_b8(ptlf_isa_b32_i32_t acc, ptlf_isa_b32_t vx0, ptlf_isa_b32_t vx1, ptlf_isa_b32_t wa, ptlf_isa_b32_t wb, int32_t sc0a, int32_t sc0b, int32_t sc1a, int32_t sc1b) {
   ptlf_isa_b32_i32_t _t0 = { ptlf_ext_isa_neon_sdot_mac_i8_b8(acc.b32_i32_0, vx0, wa, sc0a), ptlf_ext_isa_neon_sdot_mac_i8_b8(acc.b32_i32_1, vx0, wb, sc0b), ptlf_ext_isa_neon_sdot_mac_i8_b8(acc.b32_i32_2, vx1, wa, sc1a), ptlf_ext_isa_neon_sdot_mac_i8_b8(acc.b32_i32_3, vx1, wb, sc1b) };
   return _t0;
+}
+
+PTLF_FINLINE ptlf_isa_b8_t ptlf_ext_isa_swar2_mac_m7_b8(ptlf_isa_b8_t _eta0, ptlf_isa_b32_t _eta1, ptlf_isa_b32_t _eta2, int32_t _eta3) {
+  return ptlf_isa_b8_swar2_mac_m7(_eta0, _eta1, _eta2, _eta3);
+}
+
+PTLF_FINLINE ptlf_isa_b8_t ptlf_ext_isa_swar2_mac_m9_b8(ptlf_isa_b8_t _eta0, ptlf_isa_b32_i16_t _eta1, ptlf_isa_b32_i16_t _eta2, int32_t _eta3) {
+  return ptlf_isa_b8_swar2_mac_m9(_eta0, _eta1, _eta2, _eta3);
 }
 
 /* =====================================================================

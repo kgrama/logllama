@@ -976,17 +976,17 @@ static inline void ptlf_q8_tile4x2_raw_i16_simd(
             const ptlf_isa_b32_i16_t vx0 = ptlf_isa_b32_i16_loadu(xi16_0 + b * 32);
             const ptlf_isa_b32_i16_t vx1 = ptlf_isa_b32_i16_loadu(xi16_1 + b * 32);
             ptlf_isa_b32_i16_t vw0 = ptlf_isa_b32_i16_loadu(wp +  0);
-            c00 = ptlf_ext_isa_mac_m9_b8(c00, vx0, vw0, sc0[0]);
-            c10 = ptlf_ext_isa_mac_m9_b8(c10, vx1, vw0, sc1[0]);
+            c00 = ptlf_ext_isa_swar2_mac_m9_b8(c00, vx0, vw0, sc0[0]);
+            c10 = ptlf_ext_isa_swar2_mac_m9_b8(c10, vx1, vw0, sc1[0]);
             ptlf_isa_b32_i16_t vw1 = ptlf_isa_b32_i16_loadu(wp + 32);
-            c01 = ptlf_ext_isa_mac_m9_b8(c01, vx0, vw1, sc0[1]);
-            c11 = ptlf_ext_isa_mac_m9_b8(c11, vx1, vw1, sc1[1]);
+            c01 = ptlf_ext_isa_swar2_mac_m9_b8(c01, vx0, vw1, sc0[1]);
+            c11 = ptlf_ext_isa_swar2_mac_m9_b8(c11, vx1, vw1, sc1[1]);
             ptlf_isa_b32_i16_t vw2 = ptlf_isa_b32_i16_loadu(wp + 64);
-            c02 = ptlf_ext_isa_mac_m9_b8(c02, vx0, vw2, sc0[2]);
-            c12 = ptlf_ext_isa_mac_m9_b8(c12, vx1, vw2, sc1[2]);
+            c02 = ptlf_ext_isa_swar2_mac_m9_b8(c02, vx0, vw2, sc0[2]);
+            c12 = ptlf_ext_isa_swar2_mac_m9_b8(c12, vx1, vw2, sc1[2]);
             ptlf_isa_b32_i16_t vw3 = ptlf_isa_b32_i16_loadu(wp + 96);
-            c03 = ptlf_ext_isa_mac_m9_b8(c03, vx0, vw3, sc0[3]);
-            c13 = ptlf_ext_isa_mac_m9_b8(c13, vx1, vw3, sc1[3]);
+            c03 = ptlf_ext_isa_swar2_mac_m9_b8(c03, vx0, vw3, sc0[3]);
+            c13 = ptlf_ext_isa_swar2_mac_m9_b8(c13, vx1, vw3, sc1[3]);
         }
         tot00 = ptlf_ext_isa_chunk_acc_b8(tot00, c00, sh_chunk);
         tot01 = ptlf_ext_isa_chunk_acc_b8(tot01, c01, sh_chunk);
@@ -1024,10 +1024,10 @@ static inline void ptlf_q8_tile4x1_raw_i16_simd(
             ptlf_isa_mulhrs4(sc, wrel_tile + b * 4, xrel[b]);
             const int16_t * wp = wi16_tile + b * 128;
             const ptlf_isa_b32_i16_t vx = ptlf_isa_b32_i16_loadu(xi16 + b * 32);
-            c0 = ptlf_ext_isa_mac_m9_b8(c0, vx, ptlf_isa_b32_i16_loadu(wp +  0), sc[0]);
-            c1 = ptlf_ext_isa_mac_m9_b8(c1, vx, ptlf_isa_b32_i16_loadu(wp + 32), sc[1]);
-            c2 = ptlf_ext_isa_mac_m9_b8(c2, vx, ptlf_isa_b32_i16_loadu(wp + 64), sc[2]);
-            c3 = ptlf_ext_isa_mac_m9_b8(c3, vx, ptlf_isa_b32_i16_loadu(wp + 96), sc[3]);
+            c0 = ptlf_ext_isa_swar2_mac_m9_b8(c0, vx, ptlf_isa_b32_i16_loadu(wp +  0), sc[0]);
+            c1 = ptlf_ext_isa_swar2_mac_m9_b8(c1, vx, ptlf_isa_b32_i16_loadu(wp + 32), sc[1]);
+            c2 = ptlf_ext_isa_swar2_mac_m9_b8(c2, vx, ptlf_isa_b32_i16_loadu(wp + 64), sc[2]);
+            c3 = ptlf_ext_isa_swar2_mac_m9_b8(c3, vx, ptlf_isa_b32_i16_loadu(wp + 96), sc[3]);
         }
         tot0 = ptlf_ext_isa_chunk_acc_b8(tot0, c0, sh_chunk);
         tot1 = ptlf_ext_isa_chunk_acc_b8(tot1, c1, sh_chunk);
@@ -1044,7 +1044,7 @@ static inline ptlf_isa_b8_t ptlf_isa_mac1_i8_dispatch(
         ptlf_isa_b8_t acc, ptlf_isa_b32_t vx, ptlf_isa_b32_t w, int32_t sc) {
     if (ptlf_isa_has_vnni()) return ptlf_ext_isa_vnni_mac_i8_b8(acc, vx, w, sc);
     if (ptlf_isa_has_sdot()) return ptlf_ext_isa_neon_sdot_mac_i8_b8(acc, vx, w, sc);
-    return ptlf_ext_isa_mac_i8_b8(acc, vx, w, sc);
+    return ptlf_ext_isa_swar2_mac_m7_b8(acc, vx, w, sc);
 }
 
 static inline ptlf_isa_b32_i32_t ptlf_isa_mac2x2_i8_dispatch(
@@ -1053,7 +1053,12 @@ static inline ptlf_isa_b32_i32_t ptlf_isa_mac2x2_i8_dispatch(
         int32_t sc0a, int32_t sc0b, int32_t sc1a, int32_t sc1b) {
     if (ptlf_isa_has_vnni()) return ptlf_ext_isa_vnni_mac2x2_i8_b8(acc, vx0, vx1, wa, wb, sc0a, sc0b, sc1a, sc1b);
     if (ptlf_isa_has_sdot()) return ptlf_ext_isa_neon_sdot_mac2x2_i8_b8(acc, vx0, vx1, wa, wb, sc0a, sc0b, sc1a, sc1b);
-    return ptlf_ext_isa_mac2x2_i8_b8(acc, vx0, vx1, wa, wb, sc0a, sc0b, sc1a, sc1b);
+    ptlf_isa_b32_i32_t r;
+    r.b32_i32_0 = ptlf_ext_isa_swar2_mac_m7_b8(acc.b32_i32_0, vx0, wa, sc0a);
+    r.b32_i32_1 = ptlf_ext_isa_swar2_mac_m7_b8(acc.b32_i32_1, vx0, wb, sc0b);
+    r.b32_i32_2 = ptlf_ext_isa_swar2_mac_m7_b8(acc.b32_i32_2, vx1, wa, sc1a);
+    r.b32_i32_3 = ptlf_ext_isa_swar2_mac_m7_b8(acc.b32_i32_3, vx1, wb, sc1b);
+    return r;
 }
 
 static inline void ptlf_q8_tile4x2_raw_i8_simd(
@@ -1168,7 +1173,7 @@ static inline int32_t ptlf_q8_row1_i16_simd(
         ptlf_isa_b8_t c = ptlf_isa_b8_set1(0);
         for (size_t b = b0; b < bend; ++b) {
             const int32_t sc = ptlf_ext_m_mulhrs_s16(wrel_base[b * blk_stride], xrel[b]);
-            c = ptlf_ext_isa_mac_m9_b8(
+            c = ptlf_ext_isa_swar2_mac_m9_b8(
                 c, ptlf_isa_b32_i16_loadu(xi16 + b * 32),
                 ptlf_isa_b32_i16_loadu(wi16_base + b * blk_stride * 32), sc);
         }
@@ -1202,17 +1207,17 @@ static inline void ptlf_q8_tile4x2_poly_i16_simd(
             const ptlf_isa_b32_i16_t vx0 = ptlf_isa_b32_i16_loadu(xi16_0 + b * 32);
             const ptlf_isa_b32_i16_t vx1 = ptlf_isa_b32_i16_loadu(xi16_1 + b * 32);
             ptlf_isa_b32_i16_t vw0 = ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp +  0), ptlf_isa_b8_load_m9_tail(wp +  0));
-            c00 = ptlf_ext_isa_mac_m9_b8(c00, vx0, vw0, sc0[0]);
-            c10 = ptlf_ext_isa_mac_m9_b8(c10, vx1, vw0, sc1[0]);
+            c00 = ptlf_ext_isa_swar2_mac_m9_b8(c00, vx0, vw0, sc0[0]);
+            c10 = ptlf_ext_isa_swar2_mac_m9_b8(c10, vx1, vw0, sc1[0]);
             ptlf_isa_b32_i16_t vw1 = ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 11), ptlf_isa_b8_load_m9_tail(wp + 11));
-            c01 = ptlf_ext_isa_mac_m9_b8(c01, vx0, vw1, sc0[1]);
-            c11 = ptlf_ext_isa_mac_m9_b8(c11, vx1, vw1, sc1[1]);
+            c01 = ptlf_ext_isa_swar2_mac_m9_b8(c01, vx0, vw1, sc0[1]);
+            c11 = ptlf_ext_isa_swar2_mac_m9_b8(c11, vx1, vw1, sc1[1]);
             ptlf_isa_b32_i16_t vw2 = ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 22), ptlf_isa_b8_load_m9_tail(wp + 22));
-            c02 = ptlf_ext_isa_mac_m9_b8(c02, vx0, vw2, sc0[2]);
-            c12 = ptlf_ext_isa_mac_m9_b8(c12, vx1, vw2, sc1[2]);
+            c02 = ptlf_ext_isa_swar2_mac_m9_b8(c02, vx0, vw2, sc0[2]);
+            c12 = ptlf_ext_isa_swar2_mac_m9_b8(c12, vx1, vw2, sc1[2]);
             ptlf_isa_b32_i16_t vw3 = ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 33), ptlf_isa_b8_load_m9_tail(wp + 33));
-            c03 = ptlf_ext_isa_mac_m9_b8(c03, vx0, vw3, sc0[3]);
-            c13 = ptlf_ext_isa_mac_m9_b8(c13, vx1, vw3, sc1[3]);
+            c03 = ptlf_ext_isa_swar2_mac_m9_b8(c03, vx0, vw3, sc0[3]);
+            c13 = ptlf_ext_isa_swar2_mac_m9_b8(c13, vx1, vw3, sc1[3]);
         }
         ptlf_isa_b8_storeu_i32(tot_mem[0], ptlf_ext_isa_chunk_acc_b8(ptlf_isa_b8_loadu_i32(tot_mem[0]), c00, sh_chunk));
         ptlf_isa_b8_storeu_i32(tot_mem[1], ptlf_ext_isa_chunk_acc_b8(ptlf_isa_b8_loadu_i32(tot_mem[1]), c01, sh_chunk));
@@ -1246,10 +1251,10 @@ static inline void ptlf_q8_tile4x1_poly_i16_simd(
             ptlf_isa_mulhrs4(sc, wrel_tile + b * 4, xrel[b]);
             const uint32_t * wp = wu32_tile + b * 44;
             const ptlf_isa_b32_i16_t vx = ptlf_isa_b32_i16_loadu(xi16 + b * 32);
-            c0 = ptlf_ext_isa_mac_m9_b8(c0, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp +  0), ptlf_isa_b8_load_m9_tail(wp +  0)), sc[0]);
-            c1 = ptlf_ext_isa_mac_m9_b8(c1, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 11), ptlf_isa_b8_load_m9_tail(wp + 11)), sc[1]);
-            c2 = ptlf_ext_isa_mac_m9_b8(c2, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 22), ptlf_isa_b8_load_m9_tail(wp + 22)), sc[2]);
-            c3 = ptlf_ext_isa_mac_m9_b8(c3, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 33), ptlf_isa_b8_load_m9_tail(wp + 33)), sc[3]);
+            c0 = ptlf_ext_isa_swar2_mac_m9_b8(c0, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp +  0), ptlf_isa_b8_load_m9_tail(wp +  0)), sc[0]);
+            c1 = ptlf_ext_isa_swar2_mac_m9_b8(c1, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 11), ptlf_isa_b8_load_m9_tail(wp + 11)), sc[1]);
+            c2 = ptlf_ext_isa_swar2_mac_m9_b8(c2, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 22), ptlf_isa_b8_load_m9_tail(wp + 22)), sc[2]);
+            c3 = ptlf_ext_isa_swar2_mac_m9_b8(c3, vx, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp + 33), ptlf_isa_b8_load_m9_tail(wp + 33)), sc[3]);
         }
         tot0 = ptlf_ext_isa_chunk_acc_b8(tot0, c0, sh_chunk);
         tot1 = ptlf_ext_isa_chunk_acc_b8(tot1, c1, sh_chunk);
@@ -1273,7 +1278,7 @@ static inline int32_t ptlf_q8_row1_poly_i16_simd(
         for (size_t b = b0; b < bend; ++b) {
             const int32_t sc = ptlf_ext_m_mulhrs_s16(wrel_base[b * blk_stride], xrel[b]);
             const uint32_t * wp = wu32_base + b * blk_stride * 11;
-            c = ptlf_ext_isa_mac_m9_b8(
+            c = ptlf_ext_isa_swar2_mac_m9_b8(
                 c, ptlf_isa_b32_i16_loadu(xi16 + b * 32),
                 ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(wp), ptlf_isa_b8_load_m9_tail(wp)), sc);
         }

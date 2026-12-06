@@ -225,22 +225,32 @@ Proof.
   ring.
 Qed.
 
-(* Concrete proved PTLF guard-bit widths (B = 2^g): *)
+(* Concrete proved PTLF guard-bit widths (B = 2^g) for rotated m7/m9 activations: *)
 
-(* m2 weights (Mw=3) x q8 activations (Mx=127): g=12 (B=4096), 36-bit product -> 1x 64-bit mul *)
-Theorem ptlf_m2_q8_swar2_guard :
+(* m2 weights (Mw=3) x rotated m7 activations (Mx=127): g=12 (B=4096), 36-bit product -> 1x 32x32->64 mul *)
+Theorem ptlf_m2_m7_swar2_guard :
   8 * 3 * 127 < 4096 /\ 4096 = 2 ^ 12.
 Proof. split; lia. Qed.
 
-(* m3 weights (Mw=7) x q8 activations (Mx=127): g=13 (B=8192), 39-bit product -> 1x 64-bit mul *)
-Theorem ptlf_m3_q8_swar2_guard :
+(* m3 weights (Mw=7) x rotated m7 activations (Mx=127): g=13 (B=8192), 39-bit product -> 1x 32x32->64 mul *)
+Theorem ptlf_m3_m7_swar2_guard :
   8 * 7 * 127 < 8192 /\ 8192 = 2 ^ 13.
 Proof. split; lia. Qed.
 
-(* m5 weights (Mw=31) x q8 activations (Mx=127): g=15 (B=32768), 45-bit product -> 1x 64-bit mul *)
-Theorem ptlf_m5_q8_swar2_guard :
+(* m5 weights (Mw=31) x rotated m7 activations (Mx=127): g=15 (B=32768), 45-bit product -> 1x 32x32->64 mul *)
+Theorem ptlf_m5_m7_swar2_guard :
   8 * 31 * 127 < 32768 /\ 32768 = 2 ^ 15.
 Proof. split; lia. Qed.
+
+(* m7 weights (Mw=127) x rotated m7 activations (Mx=127): g=17 (B=131072), 51-bit product -> 1x 32x32->64 mul *)
+Theorem ptlf_m7_m7_swar2_guard :
+  8 * 127 * 127 < 131072 /\ 131072 = 2 ^ 17 /\ 254 + 131072 * 254 < 2 ^ 32.
+Proof. repeat split; lia. Qed.
+
+(* m9 weights (Mw=511) x rotated m9 activations (Mx=511): g=21 (B=2097152), 62-bit product -> 1x 32x32->64 mul *)
+Theorem ptlf_m9_m9_swar2_guard :
+  8 * 511 * 511 < 2097152 /\ 2097152 = 2 ^ 21 /\ 1022 + 2097152 * 1022 < 2 ^ 32.
+Proof. repeat split; lia. Qed.
 
 (* m2 weights (Mw=3) x m3 activations (Mx=7): g=8 (B=256), 24-bit product -> 1x 32-bit mul! *)
 Theorem ptlf_m2_m3_swar2_guard_u32 :
@@ -505,3 +515,120 @@ Proof.
     rewrite Z.add_comm, Z.mul_comm, Z.div_add_l by lia.
     rewrite Z.div_small by exact Hlo. lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 7. Proved 32-element block-SIMD guarded SWAR2 MAC ISA ops             *)
+(*    (m7 x m7 with g = 17, m9 x m9 with g = 21)                         *)
+(* --------------------------------------------------------------------- *)
+
+Definition b8_in_range (M : Z) (v : b8_t) : Prop :=
+  -M <= b8_0 v <= M /\ -M <= b8_1 v <= M /\ -M <= b8_2 v <= M /\ -M <= b8_3 v <= M /\
+  -M <= b8_4 v <= M /\ -M <= b8_5 v <= M /\ -M <= b8_6 v <= M /\ -M <= b8_7 v <= M.
+
+Definition b32_in_range (M : Z) (v : b32_t) : Prop :=
+  b8_in_range M (b16_lo (b32_lo v)) /\ b8_in_range M (b16_hi (b32_lo v)) /\
+  b8_in_range M (b16_lo (b32_hi v)) /\ b8_in_range M (b16_hi (b32_hi v)).
+
+Definition b32_i16_in_range (M : Z) (v : b32_i16_t) : Prop :=
+  b8_in_range M (b16_lo (b32_i16_lo v)) /\ b8_in_range M (b16_hi (b32_i16_lo v)) /\
+  b8_in_range M (b16_lo (b32_i16_hi v)) /\ b8_in_range M (b16_hi (b32_i16_hi v)).
+
+Definition b8_swar2_quad_m7 (x w : b8_t) : Z * Z :=
+  (swar2_signed_dot 131072 127 127 (b8_0 w) (b8_1 w) (b8_0 x) (b8_1 x) +
+   swar2_signed_dot 131072 127 127 (b8_2 w) (b8_3 w) (b8_2 x) (b8_3 x),
+   swar2_signed_dot 131072 127 127 (b8_4 w) (b8_5 w) (b8_4 x) (b8_5 x) +
+   swar2_signed_dot 131072 127 127 (b8_6 w) (b8_7 w) (b8_6 x) (b8_7 x)).
+
+Definition b8_swar2_dot_m7_quads (vx w : b32_t) : b8_t :=
+  let '(q0, q1) := b8_swar2_quad_m7 (b16_lo (b32_lo vx)) (b16_lo (b32_lo w)) in
+  let '(q2, q3) := b8_swar2_quad_m7 (b16_hi (b32_lo vx)) (b16_hi (b32_lo w)) in
+  let '(q4, q5) := b8_swar2_quad_m7 (b16_lo (b32_hi vx)) (b16_lo (b32_hi w)) in
+  let '(q6, q7) := b8_swar2_quad_m7 (b16_hi (b32_hi vx)) (b16_hi (b32_hi w)) in
+  mk_b8 q0 q1 q2 q3 q4 q5 q6 q7.
+
+Definition b8_swar2_mac_m7 (acc : b8_t) (vx w : b32_t) (sc : Z) : b8_t :=
+  b8_add acc (b8_mullo (b8_swar2_dot_m7_quads vx w) (b8_set1 sc)).
+
+Definition b8_swar2_dot_m9_quads (x w : b32_i16_t) : b8_t :=
+  let xl0 := b16_lo (b32_i16_lo x) in let xl1 := b16_hi (b32_i16_lo x) in
+  let xh0 := b16_lo (b32_i16_hi x) in let xh1 := b16_hi (b32_i16_hi x) in
+  let wl0 := b16_lo (b32_i16_lo w) in let wl1 := b16_hi (b32_i16_lo w) in
+  let wh0 := b16_lo (b32_i16_hi w) in let wh1 := b16_hi (b32_i16_hi w) in
+  mk_b8
+    (swar2_signed_dot 2097152 511 511 (b8_0 wl0) (b8_1 wl0) (b8_0 xl0) (b8_1 xl0) +
+     swar2_signed_dot 2097152 511 511 (b8_0 wh0) (b8_1 wh0) (b8_0 xh0) (b8_1 xh0))
+    (swar2_signed_dot 2097152 511 511 (b8_2 wl0) (b8_3 wl0) (b8_2 xl0) (b8_3 xl0) +
+     swar2_signed_dot 2097152 511 511 (b8_2 wh0) (b8_3 wh0) (b8_2 xh0) (b8_3 xh0))
+    (swar2_signed_dot 2097152 511 511 (b8_4 wl0) (b8_5 wl0) (b8_4 xl0) (b8_5 xl0) +
+     swar2_signed_dot 2097152 511 511 (b8_4 wh0) (b8_5 wh0) (b8_4 xh0) (b8_5 xh0))
+    (swar2_signed_dot 2097152 511 511 (b8_6 wl0) (b8_7 wl0) (b8_6 xl0) (b8_7 xl0) +
+     swar2_signed_dot 2097152 511 511 (b8_6 wh0) (b8_7 wh0) (b8_6 xh0) (b8_7 xh0))
+    (swar2_signed_dot 2097152 511 511 (b8_0 wl1) (b8_1 wl1) (b8_0 xl1) (b8_1 xl1) +
+     swar2_signed_dot 2097152 511 511 (b8_0 wh1) (b8_1 wh1) (b8_0 xh1) (b8_1 xh1))
+    (swar2_signed_dot 2097152 511 511 (b8_2 wl1) (b8_3 wl1) (b8_2 xl1) (b8_3 xl1) +
+     swar2_signed_dot 2097152 511 511 (b8_2 wh1) (b8_3 wh1) (b8_2 xh1) (b8_3 xh1))
+    (swar2_signed_dot 2097152 511 511 (b8_4 wl1) (b8_5 wl1) (b8_4 xl1) (b8_5 xl1) +
+     swar2_signed_dot 2097152 511 511 (b8_4 wh1) (b8_5 wh1) (b8_4 xh1) (b8_5 xh1))
+    (swar2_signed_dot 2097152 511 511 (b8_6 wl1) (b8_7 wl1) (b8_6 xl1) (b8_7 xl1) +
+     swar2_signed_dot 2097152 511 511 (b8_6 wh1) (b8_7 wh1) (b8_6 xh1) (b8_7 xh1)).
+
+Definition b8_swar2_mac_m9 (acc : b8_t) (x w : b32_i16_t) (sc : Z) : b8_t :=
+  b8_add acc (b8_mullo (b8_srai (b8_swar2_dot_m9_quads x w) 1) (b8_set1 sc)).
+
+Lemma b8_swar2_quad_m7_exact : forall x w,
+  b8_in_range 127 x ->
+  b8_in_range 127 w ->
+  b8_swar2_quad_m7 x w = quad4_b8 x w.
+Proof.
+  intros x w Hx Hw.
+  destruct Hx as [Hx0 [Hx1 [Hx2 [Hx3 [Hx4 [Hx5 [Hx6 Hx7]]]]]]].
+  destruct Hw as [Hw0 [Hw1 [Hw2 [Hw3 [Hw4 [Hw5 [Hw6 Hw7]]]]]]].
+  unfold b8_swar2_quad_m7, quad4_b8.
+  rewrite !swar2_signed_dot_exact by lia.
+  f_equal; ring.
+Qed.
+
+Theorem b8_swar2_mac_m7_exact : forall acc vx w sc,
+  b32_in_range 127 vx ->
+  b32_in_range 127 w ->
+  b8_swar2_mac_m7 acc vx w sc = b8_mac_i8 acc vx w sc.
+Proof.
+  intros acc vx w sc Hx Hw.
+  destruct Hx as [Hx0 [Hx1 [Hx2 Hx3]]].
+  destruct Hw as [Hw0 [Hw1 [Hw2 Hw3]]].
+  unfold b8_swar2_mac_m7, b8_mac_i8, b8_swar2_dot_m7_quads, b8_dot_i8_quads.
+  rewrite (b8_swar2_quad_m7_exact _ _ Hx0 Hw0).
+  rewrite (b8_swar2_quad_m7_exact _ _ Hx1 Hw1).
+  rewrite (b8_swar2_quad_m7_exact _ _ Hx2 Hw2).
+  rewrite (b8_swar2_quad_m7_exact _ _ Hx3 Hw3).
+  reflexivity.
+Qed.
+
+Theorem b8_swar2_mac_m9_exact : forall acc x w sc,
+  b32_i16_in_range 511 x ->
+  b32_i16_in_range 511 w ->
+  b8_swar2_mac_m9 acc x w sc = b8_mac_m9 acc x w sc.
+Proof.
+  intros acc x w sc Hx Hw.
+  destruct Hx as [Hxl0 [Hxl1 [Hxh0 Hxh1]]].
+  destruct Hw as [Hwl0 [Hwl1 [Hwh0 Hwh1]]].
+  destruct Hxl0 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hxl1 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hxh0 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hxh1 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hwl0 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hwl1 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hwh0 as [? [? [? [? [? [? [? ?]]]]]]].
+  destruct Hwh1 as [? [? [? [? [? [? [? ?]]]]]]].
+  unfold b8_swar2_mac_m9, b8_mac_m9, b8_swar2_dot_m9_quads, b8_dot_i16_quads.
+  f_equal. f_equal. f_equal.
+  rewrite !swar2_signed_dot_exact by lia.
+  f_equal; ring.
+Qed.
+
+(* Exported portable block-SIMD SWAR2 MAC kernels *)
+Definition isa_swar2_mac_m7_b8 (acc : b8_t) (vx w : b32_t) (sc : Z) : b8_t :=
+  b8_swar2_mac_m7 acc vx w sc.
+
+Definition isa_swar2_mac_m9_b8 (acc : b8_t) (x w : b32_i16_t) (sc : Z) : b8_t :=
+  b8_swar2_mac_m9 acc x w sc.
