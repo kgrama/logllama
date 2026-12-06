@@ -74,10 +74,20 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
     const int corr_k    = (int) ptlf_ext_select_corr_k(enable_corr != 0, (int32_t) B);
     const size_t total_blks = (n_rows4 && nb) ? (n_rows4 * nb) : 1;
 
+    const int use_amx_m7 = (B == 7 && (ptlf_isa_amx_available() || ptlf_isa_has_vnni()) && n_rows >= 16 && (n_rows % 16u == 0u));
+    const int direct_m9 = (B >= 9 && corr_k == 0 && n_rows4 > 0 && nb > 0);
+    const int direct_m7 = (B == 7 && corr_k == 0 && !use_amx_m7 && n_rows4 > 0 && nb > 0);
+    const int direct_fast = (direct_m9 || direct_m7);
+
     out->row_scales  = (uint16_t *) calloc(n_rows4 ? n_rows4 : 1, sizeof(uint16_t));
     out->row_r_bias  = (int32_t  *) calloc(n_rows4 ? n_rows4 : 1, sizeof(int32_t));
     out->w_rel       = (int16_t  *) calloc(total_blks, sizeof(int16_t));
-    out->q_u32       = (uint32_t *) calloc(total_blks * wpb, sizeof(uint32_t));
+    out->q_u32       = direct_fast ? NULL : (uint32_t *) calloc(total_blks * wpb, sizeof(uint32_t));
+    if (direct_m9) {
+        out->raw_i16 = (int16_t *) calloc((n_rows4 / 4u) * nb * 128u, sizeof(int16_t));
+    } else if (direct_m7) {
+        out->raw_i8  = (int8_t  *) calloc((n_rows4 / 4u) * nb * 128u, sizeof(int8_t));
+    }
     out->corr_k      = corr_k;
     out->corr_modes  = (corr_k > 0 && n_rows && nb) ? (uint16_t *) calloc(n_rows * (size_t) corr_k, sizeof(uint16_t)) : NULL;
     out->corr_i8     = (corr_k > 0 && n_rows && nb) ? (int8_t *)   calloc(n_rows * (size_t) corr_k * 32, sizeof(int8_t)) : NULL;
@@ -103,13 +113,14 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
     for (size_t r = 0; r < n_rows; ++r) {
         const uint16_t * row_in = data + r * n_cols;
         if (gamma) {
-            for (size_t c = 0; c < n_cols; ++c) r1[c] = p16_div(p16_mul(row_in[c], gamma[c]), out->s_T);
+            ptlf_p16_mul_vec(r1, row_in, gamma, n_cols);
+            ptlf_p16_div_scalar_vec(r1, r1, out->s_T, n_cols);
         } else {
-            for (size_t c = 0; c < n_cols; ++c) r1[c] = p16_div(row_in[c], out->s_T);
+            ptlf_p16_div_scalar_vec(r1, row_in, out->s_T, n_cols);
         }
         uint16_t s_r = p16_add(ptlf_p16_max_r_vec_simd(r1, n_cols), PTLF_ONE16);
         out->row_scales[r] = s_r;
-        for (size_t c = 0; c < n_cols; ++c) r2[c] = p16_div(r1[c], s_r);
+        ptlf_p16_div_scalar_vec(r2, r1, s_r, n_cols);
 
         for (size_t b = 0; b < nb; ++b) {
             const size_t off = b * 32;
@@ -117,11 +128,19 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
             const size_t blk_idx = (size_t) ptlf_ext_repack_blk_idx(
                 (int32_t) n_rows4, (int32_t) nb, (int32_t) r, (int32_t) b);
             uint16_t sc = 0;
-            ptlf_rot32_to_m_exact(
-                out->q_u32 + blk_idx * wpb,
-                &sc,
-                res_all ? (res_all + b * 32) : NULL,
-                r2 + off, len, B);
+            if (direct_m9) {
+                ptlf_rot32_to_m9_act_simd(NULL, out->raw_i16 + blk_idx * 32u, &sc, r2 + off, len);
+            } else if (direct_m7) {
+                int16_t tmp16[32];
+                ptlf_rot32_to_m9_act_simd(NULL, tmp16, &sc, r2 + off, len);
+                ptlf_m9_to_i8_block_simd(out->raw_i8 + blk_idx * 32u, tmp16);
+            } else {
+                ptlf_rot32_to_m_exact(
+                    out->q_u32 + blk_idx * wpb,
+                    &sc,
+                    res_all ? (res_all + b * 32) : NULL,
+                    r2 + off, len, B);
+            }
             row_sc[b] = sc;
         }
 
@@ -232,10 +251,12 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
        m7    -> AMX/VNNI amx_b or vector raw_i8 (vpmaddubsw/vpdpbusd/sdot/smmla)
        m9    -> vector raw_i16 (vpmaddwd/vpdpwssd)
        Then free out->q_u32 immediately (zero duplicate weight RAM). */
-    int packed_ok = 0;
+    int packed_ok = direct_fast ? 1 : 0;
     const int B_poly = (B <= 2) ? 3 : B;
 
-    if (B <= 3 && n_rows4 > 0 && nb > 0) {
+    if (direct_fast) {
+        /* Already packed directly into out->raw_i16 / out->raw_i8 with zero q_u32 round-trip */
+    } else if (B <= 3 && n_rows4 > 0 && nb > 0) {
         const size_t n_tiles4 = n_rows4 / 4u;
         const int g_swar = (B <= 2) ? 11 : 12;
         out->swar2_i16 = (int16_t *) malloc(n_tiles4 * nb * 64u * sizeof(int16_t));

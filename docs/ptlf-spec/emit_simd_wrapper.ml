@@ -59,6 +59,17 @@ static inline void ptlf_p16_div_vec(uint16_t * dst, const uint16_t * a, const ui
     }
 }
 
+static inline void ptlf_p16_div_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n) {
+    size_t i = 0;
+    const ptlf_isa_v16_t vs = ptlf_isa_v16_set1((int32_t)s);
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_div_v16(ptlf_isa_v16_loadu(a + i), vs));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_div(a[i], s);
+    }
+}
+
 static inline void ptlf_p16_relu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
     size_t i = 0;
     for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
