@@ -150,6 +150,52 @@ Values are PPL +/- standard error; baseline is the converted file before trainin
 | SmolLM2-1.7B | `m7` | 9.3145 +/- 1.51 | 9.2006 +/- 1.50 | 9.2071 +/- 1.49 | 9.2129 +/- 1.51 |
 | | `m3` | 70.4252 +/- 17.07 | 69.1673 +/- 17.24 | 66.2754 +/- 16.02 | 79.7567 +/- 20.69 |
 
+## Inference and training on an AVX2 processor: `Qwen2.5-0.5B-Instruct`
+
+These runs use the CPU with 6 threads. The model file is 942.35 MiB and has 494.03 million weights.
+
+The logs do not record the processor, the commands or the build. The model path in the training log is on a machine with an AMD Ryzen 5 PRO 5675U. That processor has 6 cores, AVX2 and no AVX-512. The logs are not in the results directory.
+
+### Speed from `llama-bench`
+
+`pp128` is the speed of processing a prompt of 128 tokens. `tg32` is the speed of generating 32 tokens. Values are tokens for each second, with the spread that `llama-bench` reports.
+
+| Format | `pp128`, run 1 | `pp128`, run 2 | `tg32`, run 1 | `tg32`, run 2 |
+| :--- | ---: | ---: | ---: | ---: |
+| `m3` | 66.96 +/- 0.04 | 66.18 +/- 1.07 | 32.86 +/- 1.27 | 32.60 +/- 0.79 |
+| `m5` | 82.47 +/- 1.06 | 83.30 +/- 0.24 | 29.45 +/- 0.19 | 29.98 +/- 0.02 |
+| `m7` | 137.58 +/- 0.36 | 141.47 +/- 1.34 | 46.06 +/- 0.25 | 46.95 +/- 0.22 |
+| `m9` | 207.27 +/- 11.93 | 221.35 +/- 2.12 | 31.91 +/- 0.03 | 32.29 +/- 0.05 |
+
+Run 1 is `llama_bench_g1_g3.log`. Run 2 is `llama_bench_m3_m5_m7_m9_latest.log`. The logs do not record which code version each run used.
+
+### Perplexity
+
+Each row is one chunk from `llama-perplexity`. The log does not record the text file or the context length. It has no `F16` result for this model.
+
+| Format | PPL | Time to the result (s) |
+| :--- | ---: | ---: |
+| `m7` | 11.1664 +/- 1.98066 | 6.30 |
+| `m9` | 11.1061 +/- 1.97109 | 5.16 |
+
+The time is the timestamp on the result line. It counts from the start of the process, so it includes loading the model.
+
+### Training
+
+The run used AdamW, a learning rate of 0.0001, 64-token sequences and 5 steps. It used `--repeat`, so every step trained on the same 64 tokens. It had no held-out file and no target.
+
+| Step | Training loss (nats) | Loss code | Step time (s) |
+| ---: | ---: | ---: | ---: |
+| 1 | 3.1498 | 16866 | 12.13 |
+| 2 | 1.9474 | 16664 | 16.07 |
+| 3 | 2.3060 | 16735 | 16.19 |
+| 4 | 2.5851 | 16783 | 16.11 |
+| 5 | 0.6423 | 16198 | 15.47 |
+
+The total is 75.97 s for 320 tokens. The mean step time is 15.19 s.
+
+The loss is on the tokens the model trained on. This run does not measure loss on held-out text.
+
 ## Comparison with the standard process (computed)
 
 No standard-process run was made. Standard figures are computed from parameter counts, vendor peak throughput, and AWS `us-east-1` Linux on-demand list prices (December 2026). Parameter counts are computed from the published layer dimensions with tied embeddings counted once.
@@ -191,6 +237,7 @@ The datasheet mixed-precision peaks are 65 TFLOPS (T4) and 362 TFLOPS (L40S, `FP
 ## Limits of these measurements
 
 - Sample sizes: inference rows score 63 tokens; training runs process 192 to 768 tokens and evaluate on 128 or 256.
+- The AVX2 runs have no `F16` reference, no held-out loss and no record of the commands used.
 - Run A versus run B KLD on the Qwen models is unexplained; the AMX latency figures come from run B.
 - In the benchmark runs, `ptlf-train` exited with a segmentation fault on `gpt-oss-20b`, `Qwen3.8-27B`, and `Gemma-4-26B-A4B-it`. All training results are on dense models.
 - `ptlf-train` has no learning-rate warmup or gradient clipping. In a 10-step run with 8-token sequences and learning rate 3e-5 on `Llama-3.1-8B-Instruct`, held-out loss rose from 6.2779 to 8.2361 nats.

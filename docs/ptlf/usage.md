@@ -142,6 +142,8 @@ The script does 4 things:
 3. It writes the headers in [ggml/src/ptlf](../../ggml/src/ptlf/).
 4. It checks that the headers contain no floating-point types and that they compile as C99 and C++17.
 
+When it finishes, the script prints a line that starts `OK:`. In the latest run, it wrote 250 functions and constants to `ptlf_extracted.h` and 110 vector kernels to `ptlf_extracted_simd.h`.
+
 The script keeps its build files in `/tmp/ptlf-rocq-cache`. To use a different directory, set `PTLF_ROCQ_CACHE`.
 
 The script writes these headers:
