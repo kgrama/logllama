@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost.
 
 Extraction Language OCaml.
 
@@ -338,4 +338,17 @@ Extraction "ptlf_extracted.ml"
   isa_swar2_mac_m9_b8
   isa_swar2_mac2_m2_b8
   isa_swar2_mac2_m3_b8
-  isa_swar2_mac2_m5_b8.
+  isa_swar2_mac2_m5_b8
+  (* Proved full-model pp & tg inference cost model *)
+  weight_blk_bytes
+  weight_blk_bytes_dup
+  gemm_blk_insns
+  gemm_tok_tile
+  cost_tg_step_kinsns
+  cost_tg_step_kbytes
+  cost_pp_step_kinsns
+  cost_pp_step_kbytes
+  cost_tg_simplified_kinsns
+  cost_tg_simplified_kbytes
+  cost_pp_simplified_kinsns
+  cost_pp_simplified_kbytes.

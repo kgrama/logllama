@@ -2090,4 +2090,302 @@ PTLF_FINLINE int32_t ptlf_ext_swar2_row_lo(int32_t g, int32_t acc) {
   return (acc - ptlf_ext_lsl(ptlf_ext_swar2_row_hi(g, acc), g));
 }
 
+PTLF_FINLINE int32_t ptlf_ext_iSA_SCALAR(void) {
+  return INT32_C(0);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_iSA_AVX512(void) {
+  return INT32_C(2);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_iSA_VNNI(void) {
+  return INT32_C(3);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_iSA_AMX(void) {
+  return INT32_C(4);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_iSA_NEON(void) {
+  return INT32_C(5);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_iSA_I8MM(void) {
+  return INT32_C(6);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ceil_div(int32_t n0, int32_t d) {
+  if (n0 <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    return ptlf_ext_zdiv(((n0 + d) - INT32_C(1)), d);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_weight_blk_bytes(int32_t b) {
+  if (b <= INT32_C(3)) {
+    return INT32_C(34);
+  } else {
+    if (b <= INT32_C(5)) {
+      return INT32_C(66);
+    } else {
+      if (b <= INT32_C(7)) {
+        return INT32_C(34);
+      } else {
+        return INT32_C(66);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_weight_blk_bytes_dup(int32_t b) {
+  return (ptlf_ext_weight_blk_bytes(b) + (((b <= INT32_C(3))) ? (INT32_C(16)) : ((((b <= INT32_C(5))) ? (INT32_C(28)) : ((((b <= INT32_C(7))) ? (INT32_C(32)) : (INT32_C(44))))))));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_gemm_blk_insns(int32_t b, int32_t isa) {
+  if (isa == ptlf_ext_iSA_SCALAR()) {
+    return INT32_C(64);
+  } else {
+    if (b <= INT32_C(3)) {
+      if (isa == ptlf_ext_iSA_AVX512()) {
+        return INT32_C(4);
+      } else {
+        if (isa == ptlf_ext_iSA_NEON()) {
+          return INT32_C(8);
+        } else {
+          return INT32_C(6);
+        }
+      }
+    } else {
+      if (b <= INT32_C(5)) {
+        if (isa == ptlf_ext_iSA_AVX512()) {
+          return INT32_C(6);
+        } else {
+          if (isa == ptlf_ext_iSA_NEON()) {
+            return INT32_C(12);
+          } else {
+            return INT32_C(9);
+          }
+        }
+      } else {
+        if (b <= INT32_C(7)) {
+          if (isa == ptlf_ext_iSA_AMX()) {
+            return INT32_C(1);
+          } else {
+            if (isa == ptlf_ext_iSA_I8MM()) {
+              return INT32_C(2);
+            } else {
+              if (isa == ptlf_ext_iSA_VNNI()) {
+                return INT32_C(3);
+              } else {
+                if (isa == ptlf_ext_iSA_AVX512()) {
+                  return INT32_C(4);
+                } else {
+                  return INT32_C(6);
+                }
+              }
+            }
+          }
+        } else {
+          if (isa == ptlf_ext_iSA_AVX512()) {
+            return INT32_C(4);
+          } else {
+            if (isa == ptlf_ext_iSA_NEON()) {
+              return INT32_C(10);
+            } else {
+              return INT32_C(7);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_gemm_tok_tile(int32_t b, int32_t isa) {
+  if ((isa == ptlf_ext_iSA_AMX()) && (b == INT32_C(7))) {
+    return INT32_C(16);
+  } else {
+    return INT32_C(2);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_linear_proj_insns_z(int32_t b, int32_t isa, int32_t n_tok, int32_t n_out, int32_t n_in) {
+  return ((ptlf_ext_max(INT32_C(0), n_tok) * ptlf_ext_max(INT32_C(0), n_out)) * ((ptlf_ext_ceil_div(n_in, INT32_C(32)) * ptlf_ext_gemm_blk_insns(b, isa)) + INT32_C(8)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_linear_proj_bytes_z(int32_t b, int32_t isa, int32_t n_tok, int32_t n_out, int32_t n_in) {
+  const int32_t nb = ptlf_ext_ceil_div(n_in, INT32_C(32));
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t no = ptlf_ext_max(INT32_C(0), n_out);
+  const int32_t act_blk = (((b <= INT32_C(7))) ? (INT32_C(34)) : (INT32_C(66)));
+  return (((((ptlf_ext_ceil_div(nt, ptlf_ext_gemm_tok_tile(b, isa)) * no) * nb) * ptlf_ext_weight_blk_bytes(b)) + ((nt * nb) * act_blk)) + ((nt * no) * INT32_C(2)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dense_layer_insns_z(int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t b, int32_t isa, int32_t n_tok, int32_t kv_len) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t kl = ptlf_ext_max(INT32_C(0), kv_len);
+  const int32_t n_q = (n_head * head_dim);
+  const int32_t n_kv = (n_head_kv * head_dim);
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nb_hd = ptlf_ext_ceil_div(head_dim, INT32_C(32));
+  const int32_t nb_ff = ptlf_ext_ceil_div(n_ff, INT32_C(32));
+  const int32_t c_rms = (nt * ((nb_e * INT32_C(4)) + INT32_C(12)));
+  const int32_t c_qkv = ptlf_ext_linear_proj_insns_z(b, isa, nt, (ptlf_ext_max(INT32_C(0), n_q) + (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_kv))), n_embd);
+  const int32_t c_bias = ((nt * ptlf_ext_ceil_div(ptlf_ext_max(INT32_C(0), (n_q + (INT32_C(2) * n_kv))), INT32_C(16))) * INT32_C(6));
+  const int32_t c_rope = (((nt * ptlf_ext_max(INT32_C(0), (n_head + n_head_kv))) * ptlf_ext_ceil_div(ptlf_ext_max(INT32_C(0), head_dim), INT32_C(2))) * INT32_C(10));
+  const int32_t c_kvpush = ((((nt * ptlf_ext_max(INT32_C(0), n_head_kv)) * nb_hd) * INT32_C(2)) * INT32_C(48));
+  const int32_t c_attn = ((nt * ptlf_ext_max(INT32_C(0), n_head)) * ((kl * ((nb_hd * INT32_C(15)) + INT32_C(14))) + (nb_hd * INT32_C(48))));
+  const int32_t c_wo = ptlf_ext_linear_proj_insns_z(b, isa, nt, n_embd, n_q);
+  const int32_t c_res = ((nt * nb_e) * INT32_C(64));
+  const int32_t c_glu = (ptlf_ext_linear_proj_insns_z(b, isa, nt, (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_ff)), n_embd) + ((nt * ptlf_ext_max(INT32_C(0), n_ff)) * INT32_C(18)));
+  const int32_t c_pack = ((nt * nb_ff) * INT32_C(48));
+  const int32_t c_wd = ptlf_ext_linear_proj_insns_z(b, isa, nt, n_embd, n_ff);
+  return (((((((((((INT32_C(2) * c_rms) + c_qkv) + c_bias) + c_rope) + c_kvpush) + c_attn) + c_wo) + (INT32_C(2) * c_res)) + c_glu) + c_pack) + c_wd);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dense_layer_bytes_z(int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t b, int32_t isa, int32_t n_tok, int32_t kv_len) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t kl = ptlf_ext_max(INT32_C(0), kv_len);
+  const int32_t n_q = (n_head * head_dim);
+  const int32_t n_kv = (n_head_kv * head_dim);
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nb_hd = ptlf_ext_ceil_div(head_dim, INT32_C(32));
+  const int32_t nb_ff = ptlf_ext_ceil_div(n_ff, INT32_C(32));
+  const int32_t c_rms = (nt * ((nb_e * INT32_C(4)) + INT32_C(2)));
+  const int32_t c_qkv = ptlf_ext_linear_proj_bytes_z(b, isa, nt, (ptlf_ext_max(INT32_C(0), n_q) + (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_kv))), n_embd);
+  const int32_t c_bias = (((nt * ptlf_ext_max(INT32_C(0), (n_q + (INT32_C(2) * n_kv)))) * INT32_C(4)) + (ptlf_ext_max(INT32_C(0), (n_q + (INT32_C(2) * n_kv))) * INT32_C(2)));
+  const int32_t c_rope = (((nt * ptlf_ext_max(INT32_C(0), (n_head + n_head_kv))) * ptlf_ext_max(INT32_C(0), head_dim)) * INT32_C(4));
+  const int32_t c_kvpush = ((((nt * ptlf_ext_max(INT32_C(0), n_head_kv)) * nb_hd) * INT32_C(2)) * INT32_C(130));
+  const int32_t c_attn = ((nt * ptlf_ext_max(INT32_C(0), n_head)) * (((kl * nb_hd) * INT32_C(132)) + (nb_hd * INT32_C(128))));
+  const int32_t c_wo = ptlf_ext_linear_proj_bytes_z(b, isa, nt, n_embd, n_q);
+  const int32_t c_res = ((nt * nb_e) * INT32_C(264));
+  const int32_t c_glu = (ptlf_ext_linear_proj_bytes_z(b, isa, nt, (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_ff)), n_embd) + ((nt * ptlf_ext_max(INT32_C(0), n_ff)) * INT32_C(2)));
+  const int32_t c_pack = ((nt * nb_ff) * INT32_C(164));
+  const int32_t c_wd = ptlf_ext_linear_proj_bytes_z(b, isa, nt, n_embd, n_ff);
+  return (((((((((((INT32_C(2) * c_rms) + c_qkv) + c_bias) + c_rope) + c_kvpush) + c_attn) + c_wo) + (INT32_C(2) * c_res)) + c_glu) + c_pack) + c_wd);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_tg_step_kinsns(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t isa, int32_t kv_len) {
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t emb = ptlf_ext_zdiv((nb_e * INT32_C(48)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_insns_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, isa, INT32_C(1), kv_len), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv(((((nb_e * INT32_C(4)) + INT32_C(12)) + ptlf_ext_linear_proj_insns_z(INT32_C(9), isa, INT32_C(1), n_vocab, n_embd)) + (ptlf_ext_max(INT32_C(0), n_vocab) * INT32_C(6))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_tg_step_kbytes(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t isa, int32_t kv_len) {
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t emb = ptlf_ext_zdiv((nb_e * INT32_C(164)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_bytes_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, isa, INT32_C(1), kv_len), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv(((((nb_e * INT32_C(4)) + INT32_C(2)) + ptlf_ext_linear_proj_bytes_z(INT32_C(9), isa, INT32_C(1), n_vocab, n_embd)) + (ptlf_ext_max(INT32_C(0), n_vocab) * INT32_C(6))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_pp_step_kinsns(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t isa, int32_t n_tok, int32_t kv_start) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t avg_kv = (ptlf_ext_max(INT32_C(0), kv_start) + ptlf_ext_ceil_div((nt + INT32_C(1)), INT32_C(2)));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t emb = ptlf_ext_zdiv(((nt * nb_e) * INT32_C(48)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_insns_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, isa, nt, avg_kv), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv(((((nb_e * INT32_C(4)) + INT32_C(12)) + ptlf_ext_linear_proj_insns_z(INT32_C(9), isa, INT32_C(1), n_vocab, n_embd)) + (ptlf_ext_max(INT32_C(0), n_vocab) * INT32_C(6))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_pp_step_kbytes(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t isa, int32_t n_tok, int32_t kv_start) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t avg_kv = (ptlf_ext_max(INT32_C(0), kv_start) + ptlf_ext_ceil_div((nt + INT32_C(1)), INT32_C(2)));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t emb = ptlf_ext_zdiv(((nt * nb_e) * INT32_C(164)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_bytes_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, isa, nt, avg_kv), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv(((((nb_e * INT32_C(4)) + INT32_C(2)) + ptlf_ext_linear_proj_bytes_z(INT32_C(9), isa, INT32_C(1), n_vocab, n_embd)) + (ptlf_ext_max(INT32_C(0), n_vocab) * INT32_C(6))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_linear_proj_tiled_bytes_z(int32_t b, int32_t n_tok, int32_t n_out, int32_t n_in) {
+  const int32_t nb = ptlf_ext_ceil_div(n_in, INT32_C(32));
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t no = ptlf_ext_max(INT32_C(0), n_out);
+  const int32_t act_blk = (((b <= INT32_C(7))) ? (INT32_C(34)) : (INT32_C(66)));
+  return (((((ptlf_ext_ceil_div(nt, INT32_C(16)) * no) * nb) * ptlf_ext_weight_blk_bytes(b)) + ((nt * nb) * act_blk)) + ((nt * no) * INT32_C(2)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dense_layer_simplified_insns_z(int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t b, int32_t isa, int32_t n_tok, int32_t kv_len) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t kl = ptlf_ext_max(INT32_C(0), kv_len);
+  const int32_t n_q = (n_head * head_dim);
+  const int32_t n_kv = (n_head_kv * head_dim);
+  const int32_t d_qkv = ptlf_ext_max(INT32_C(0), (ptlf_ext_max(INT32_C(0), n_q) + (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_kv))));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nb_hd = ptlf_ext_ceil_div(head_dim, INT32_C(32));
+  const int32_t nb_ff = ptlf_ext_ceil_div(n_ff, INT32_C(32));
+  const int32_t c_rms0 = (nt * ((nb_e * INT32_C(4)) + INT32_C(12)));
+  const int32_t c_qkvb = (ptlf_ext_linear_proj_insns_z(b, isa, nt, d_qkv, n_embd) + ((nt * ptlf_ext_ceil_div(d_qkv, INT32_C(16))) * INT32_C(2)));
+  const int32_t c_rope = (((nt * ptlf_ext_max(INT32_C(0), (n_head + n_head_kv))) * ptlf_ext_ceil_div(ptlf_ext_max(INT32_C(0), head_dim), INT32_C(2))) * INT32_C(10));
+  const int32_t c_kvpush = ((((nt * ptlf_ext_max(INT32_C(0), n_head_kv)) * nb_hd) * INT32_C(2)) * INT32_C(48));
+  const int32_t c_attn = ((nt * ptlf_ext_max(INT32_C(0), n_head)) * ((kl * ((nb_hd * INT32_C(15)) + INT32_C(14))) + (nb_hd * INT32_C(48))));
+  const int32_t c_wo_rr = ((ptlf_ext_linear_proj_insns_z(b, isa, nt, n_embd, n_q) + ((nt * nb_e) * INT32_C(64))) + (nt * INT32_C(12)));
+  const int32_t c_glup = ((ptlf_ext_linear_proj_insns_z(b, isa, nt, (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_ff)), n_embd) + ((nt * ptlf_ext_max(INT32_C(0), n_ff)) * INT32_C(18))) + ((nt * nb_ff) * INT32_C(48)));
+  const int32_t c_wd_r = (ptlf_ext_linear_proj_insns_z(b, isa, nt, n_embd, n_ff) + ((nt * nb_e) * INT32_C(64)));
+  return (((((((c_rms0 + c_qkvb) + c_rope) + c_kvpush) + c_attn) + c_wo_rr) + c_glup) + c_wd_r);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dense_layer_simplified_bytes_z(int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t b, int32_t n_tok, int32_t kv_len) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t kl = ptlf_ext_max(INT32_C(0), kv_len);
+  const int32_t n_q = (n_head * head_dim);
+  const int32_t n_kv = (n_head_kv * head_dim);
+  const int32_t d_qkv = ptlf_ext_max(INT32_C(0), (ptlf_ext_max(INT32_C(0), n_q) + (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_kv))));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nb_hd = ptlf_ext_ceil_div(head_dim, INT32_C(32));
+  const int32_t nb_ff = ptlf_ext_ceil_div(n_ff, INT32_C(32));
+  const int32_t c_rms0 = (nt * ((nb_e * INT32_C(4)) + INT32_C(2)));
+  const int32_t c_qkvb = (ptlf_ext_linear_proj_tiled_bytes_z(b, nt, d_qkv, n_embd) + (d_qkv * INT32_C(2)));
+  const int32_t c_rope = (((nt * ptlf_ext_max(INT32_C(0), (n_head + n_head_kv))) * ptlf_ext_max(INT32_C(0), head_dim)) * INT32_C(4));
+  const int32_t c_kvpush = ((((nt * ptlf_ext_max(INT32_C(0), n_head_kv)) * nb_hd) * INT32_C(2)) * INT32_C(130));
+  const int32_t c_attn = ((nt * ptlf_ext_max(INT32_C(0), n_head)) * (((kl * nb_hd) * INT32_C(132)) + (nb_hd * INT32_C(128))));
+  const int32_t c_wo_rr = ((ptlf_ext_linear_proj_tiled_bytes_z(b, nt, n_embd, n_q) + ((nt * nb_e) * INT32_C(200))) + (nt * INT32_C(2)));
+  const int32_t c_glup = (ptlf_ext_linear_proj_tiled_bytes_z(b, nt, (INT32_C(2) * ptlf_ext_max(INT32_C(0), n_ff)), n_embd) + ((nt * nb_ff) * INT32_C(100)));
+  const int32_t c_wd_r = (ptlf_ext_linear_proj_tiled_bytes_z(b, nt, n_embd, n_ff) + ((nt * nb_e) * INT32_C(200)));
+  return (((((((c_rms0 + c_qkvb) + c_rope) + c_kvpush) + c_attn) + c_wo_rr) + c_glup) + c_wd_r);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_tg_simplified_kinsns(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t isa, int32_t kv_len) {
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t emb = ptlf_ext_zdiv((nb_e * INT32_C(48)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_simplified_insns_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, isa, INT32_C(1), kv_len), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv(((((nb_e * INT32_C(4)) + INT32_C(12)) + (ptlf_ext_max(INT32_C(0), n_vocab) * ((nb_e * ptlf_ext_gemm_blk_insns(INT32_C(3), isa)) + INT32_C(8)))) + (ptlf_ext_max(INT32_C(0), n_vocab) * INT32_C(6))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_tg_simplified_kbytes(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t kv_len) {
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nv = ptlf_ext_max(INT32_C(0), n_vocab);
+  const int32_t emb = ptlf_ext_zdiv((nb_e * INT32_C(164)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_simplified_bytes_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, INT32_C(1), kv_len), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv((((((nb_e * INT32_C(4)) + INT32_C(2)) + ptlf_ext_zdiv(ptlf_ext_cost_lmhead_8tok_staged_m3_m9_bytes(nv, nb_e), INT32_C(8))) + (nb_e * INT32_C(66))) + (nv * INT32_C(8))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_pp_simplified_kinsns(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t isa, int32_t n_tok, int32_t kv_start) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t avg_kv = (ptlf_ext_max(INT32_C(0), kv_start) + ptlf_ext_ceil_div((nt + INT32_C(1)), INT32_C(2)));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t emb = ptlf_ext_zdiv(((nt * nb_e) * INT32_C(48)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_simplified_insns_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, isa, nt, avg_kv), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv(((((nb_e * INT32_C(4)) + INT32_C(12)) + (ptlf_ext_max(INT32_C(0), n_vocab) * ((nb_e * ptlf_ext_gemm_blk_insns(INT32_C(3), isa)) + INT32_C(8)))) + (ptlf_ext_max(INT32_C(0), n_vocab) * INT32_C(6))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_cost_pp_simplified_kbytes(int32_t n_layer, int32_t n_embd, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_ff, int32_t n_vocab, int32_t b, int32_t n_tok, int32_t kv_start) {
+  const int32_t nt = ptlf_ext_max(INT32_C(0), n_tok);
+  const int32_t avg_kv = (ptlf_ext_max(INT32_C(0), kv_start) + ptlf_ext_ceil_div((nt + INT32_C(1)), INT32_C(2)));
+  const int32_t nb_e = ptlf_ext_ceil_div(n_embd, INT32_C(32));
+  const int32_t nv = ptlf_ext_max(INT32_C(0), n_vocab);
+  const int32_t emb = ptlf_ext_zdiv(((nt * nb_e) * INT32_C(164)), INT32_C(1000));
+  const int32_t lay = (ptlf_ext_max(INT32_C(0), n_layer) * ptlf_ext_zdiv(ptlf_ext_dense_layer_simplified_bytes_z(n_embd, n_head, n_head_kv, head_dim, n_ff, b, nt, avg_kv), INT32_C(1000)));
+  const int32_t tail = ptlf_ext_zdiv((((((nb_e * INT32_C(4)) + INT32_C(2)) + ptlf_ext_zdiv(ptlf_ext_cost_lmhead_8tok_staged_m3_m9_bytes(nv, nb_e), INT32_C(8))) + (nb_e * INT32_C(66))) + (nv * INT32_C(8))), INT32_C(1000));
+  return ((emb + lay) + tail);
+}
+
 #endif /* PTLF_EXTRACTED_H */
