@@ -2379,11 +2379,29 @@ static inline void ptlf_train_gemm_mt(
 #endif
 }
 
+/* Stateless warmup-free rung-lattice update (0 bytes optimizer state) */
+static inline void ptlf_p16_rung_step_stateless(
+        uint16_t * w, const uint16_t * g, int32_t delta_r, size_t n) {
+    if (delta_r <= 0 || n == 0) {
+        return;
+    }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(ptlf_train_omp_should_par(8u, n))
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        w[i] = (uint16_t)ptlf_ext_ptlf_rung_step_z((int32_t)w[i], (int32_t)g[i], delta_r);
+    }
+}
+
 static inline void ptlf_train_param_step(
         ptlf_train_param_t * p, const uint16_t * g, int use_adamw,
         uint16_t lr, uint16_t b1, uint16_t b2,
         uint16_t inv_1mb1t, uint16_t inv_1mb2t, uint16_t eps, uint16_t wd) {
     if (!p->w || p->n == 0) {
+        return;
+    }
+    if (use_adamw == 2) {
+        ptlf_p16_rung_step_stateless(p->w, g, (int32_t)lr, p->n);
         return;
     }
     if (!p->m_m7) {
@@ -2404,6 +2422,10 @@ static inline void ptlf_train_param_step_slice(
         int use_adamw, uint16_t lr, uint16_t b1, uint16_t b2,
         uint16_t inv_1mb1t, uint16_t inv_1mb2t, uint16_t eps, uint16_t wd) {
     if (!p->w || slice_n == 0) {
+        return;
+    }
+    if (use_adamw == 2) {
+        ptlf_p16_rung_step_stateless(p->w + slice_idx * slice_n, g, (int32_t)lr, slice_n);
         return;
     }
     if (!p->m_m7) {

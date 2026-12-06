@@ -83,15 +83,36 @@ static int ptlf_make_model_writable(const ptlf_packed_model_t * pm) {
 }
 
 static void print_usage(const char * prog) {
-    fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--save-out <out.gguf>] [--altup] [--altup-out <altup.gguf>] [--altup-streams N] [--window N] [--radix-kv] [--mllog] [--steps N] [--seq N] [--lr F] [--wd F] [--opt adamw|sgd] [--repeat] [-t N]\n", prog);
+    fprintf(stderr, "Usage: %s -m <model.gguf> -f <train.txt> [--eval-file <val.txt>] [--eval-every N] [--eval-batches N] [--target-loss F] [--save-out <out.gguf>] [--altup] [--altup-out <altup.gguf>] [--altup-streams N] [--window N] [--radix-kv] [--mllog] [--steps N] [--seq N] [--token-offset N] [--lr F] [--delta-r N] [--wd F] [--opt adamw|sgd|rung] [--repeat] [-t N]\n", prog);
 }
 
 static int ptlf_write_param_to_gguf(FILE * fp, struct gguf_context * gctx, size_t data_off, const char * name, const ptlf_train_param_t * p, std::vector<uint16_t> & row_buf) {
     if (!p || !p->w || p->n == 0) return 1;
     const int64_t tid = gguf_find_tensor(gctx, name);
     if (tid < 0) return 1;
+    const enum ggml_type ttype = gguf_get_tensor_type(gctx, tid);
     const size_t off = data_off + gguf_get_tensor_offset(gctx, tid);
     if (fseeko(fp, (off_t) off, SEEK_SET) != 0) return 0;
+    if (ttype == GGML_TYPE_F32) {
+        std::vector<float> fbuf;
+        if (!p->rotated || p->n_cols == 0) {
+            fbuf.resize(p->n);
+            for (size_t i = 0; i < p->n; ++i) {
+                fbuf[i] = ptlf16_decode_f32_once(p->w[i]);
+            }
+            return fwrite(fbuf.data(), sizeof(float), p->n, fp) == p->n ? 1 : 0;
+        }
+        if (row_buf.size() < p->n_cols) row_buf.resize(p->n_cols);
+        fbuf.resize(p->n_cols);
+        for (size_t r = 0; r < p->n_rows; ++r) {
+            ptlf_had32_inv_row(row_buf.data(), p->w + r * p->n_cols, p->n_cols);
+            for (size_t c = 0; c < p->n_cols; ++c) {
+                fbuf[c] = ptlf16_decode_f32_once(row_buf[c]);
+            }
+            if (fwrite(fbuf.data(), sizeof(float), p->n_cols, fp) != p->n_cols) return 0;
+        }
+        return 1;
+    }
     if (!p->rotated || p->n_cols == 0) {
         return fwrite(p->w, sizeof(uint16_t), p->n, fp) == p->n ? 1 : 0;
     }
@@ -405,6 +426,8 @@ int main(int argc, char ** argv) {
     int altup_streams = 4;
     int steps = 10;
     int seq_len = 8;
+    size_t token_offset = 0;
+    int delta_r = 1;
     float lr = 1e-4f;
     float wd = 0.0f;
     int use_adamw = 1;
@@ -437,11 +460,15 @@ int main(int argc, char ** argv) {
         else if (arg == "--radix-kv") use_radix_kv = 1;
         else if (arg == "--steps" && i + 1 < argc) steps = std::atoi(argv[++i]);
         else if (arg == "--seq" && i + 1 < argc) seq_len = std::atoi(argv[++i]);
+        else if (arg == "--token-offset" && i + 1 < argc) token_offset = (size_t) std::strtoull(argv[++i], nullptr, 10);
+        else if (arg == "--delta-r" && i + 1 < argc) delta_r = std::atoi(argv[++i]);
         else if (arg == "--lr" && i + 1 < argc) lr = std::strtof(argv[++i], nullptr);
         else if (arg == "--wd" && i + 1 < argc) wd = std::strtof(argv[++i], nullptr);
         else if (arg == "--opt" && i + 1 < argc) {
             std::string opt = argv[++i];
-            use_adamw = (opt == "sgd") ? 0 : 1;
+            if (opt == "sgd") use_adamw = 0;
+            else if (opt == "rung") use_adamw = 2;
+            else use_adamw = 1;
         }
         else if (arg == "--sgd") use_adamw = 0;
         else if (arg == "--repeat") repeat_seq = 1;
@@ -517,15 +544,16 @@ int main(int argc, char ** argv) {
     }
 
     int inplace = ptlf_make_model_writable(pm);
-    printf("ptlf-train: model=%s layers=%d embd=%d vocab=%d tokens=%d eval_tokens=%zu seq=%d steps=%d opt=%s repeat=%d lr=%.6g threads=%d inplace=%d\n",
+    const char * opt_str = (use_adamw == 2) ? "rung" : (use_adamw ? "adamw" : "sgd");
+    printf("ptlf-train: model=%s layers=%d embd=%d vocab=%d tokens=%d eval_tokens=%zu seq=%d steps=%d opt=%s repeat=%d lr=%.6g delta_r=%d token_offset=%zu threads=%d inplace=%d\n",
            model_path.c_str(), pm->n_layer, pm->n_embd, pm->n_vocab, n_tok, eval_toks.size(), seq_len, steps,
-           use_adamw ? "adamw" : "sgd", repeat_seq, lr, n_threads, inplace);
+           opt_str, repeat_seq, lr, delta_r, token_offset, n_threads, inplace);
 
     mllog_event(use_mllog, "init_start", "null");
     ptlf_train_model_t * tm = ptlf_train_model_from_packed_ex(pm, use_adamw, inplace);
     tm->attn_window = (attn_window > 0) ? (size_t) attn_window : 0;
     tm->use_radix_kv = (use_radix_kv != 0 && attn_window > 0) ? 1 : 0;
-    const uint16_t lr_p16 = ptlf_encode_f64((double) lr);
+    const uint16_t lr_p16 = (use_adamw == 2) ? (uint16_t)(delta_r > 0 ? (delta_r > 32767 ? 32767 : delta_r) : 0) : ptlf_encode_f64((double) lr);
     const uint16_t wd_p16 = wd > 0.0f ? ptlf_encode_f64((double) wd) : 0;
     mllog_event(use_mllog, "init_stop", "null");
     mllog_event(use_mllog, "run_start", "null");
@@ -536,10 +564,12 @@ int main(int argc, char ** argv) {
     };
 
     std::vector<size_t> batch_offs;
-    const size_t n_batches_avail = ((size_t) n_tok > (size_t) seq_len + 1) ? (((size_t) n_tok - 1) / (size_t) seq_len) : 1;
+    const size_t avail_tok = ((size_t) n_tok > token_offset + (size_t) seq_len + 1) ? ((size_t) n_tok - token_offset) : (size_t) n_tok;
+    const size_t base_off  = ((size_t) n_tok > token_offset + (size_t) seq_len + 1) ? token_offset : 0;
+    const size_t n_batches_avail = (avail_tok > (size_t) seq_len + 1) ? ((avail_tok - 1) / (size_t) seq_len) : 1;
     batch_offs.reserve(n_batches_avail);
     for (size_t bi = 0; bi < n_batches_avail; ++bi) {
-        batch_offs.push_back(bi * (size_t) seq_len);
+        batch_offs.push_back(base_off + bi * (size_t) seq_len);
     }
     if (has_seed && !repeat_seq && batch_offs.size() > 1) {
         std::mt19937_64 rng(seed);
