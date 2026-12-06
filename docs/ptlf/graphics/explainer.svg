@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="2126" viewBox="0 0 1600 2126">
+<rect x="0" y="0" width="1600" height="2126" rx="0" fill="#f9f9f9"/>
+<text x="64" y="104" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="72" fill="#191919" font-weight="800" text-anchor="start">LogLLaMA</text>
+<text x="64" y="156" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="30" fill="#666666" font-weight="400" text-anchor="start">A version of llama.cpp that stores weights as 16-bit logarithms</text>
+<text x="64" y="196" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="30" fill="#666666" font-weight="400" text-anchor="start">and does the model arithmetic with integers.</text>
+<rect x="40" y="240" width="1520" height="400" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="290" r="22" fill="#191919"/>
+<text x="86" y="298" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">1</text>
+<text x="124" y="300" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">A number is a 16-bit code called PTLF16</text>
+<rect x="64" y="340" width="54" height="64" rx="4" fill="#f47230"/>
+<text x="91.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">15</text>
+<rect x="120" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="147.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">14</text>
+<rect x="176" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="203.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">13</text>
+<rect x="232" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="259.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">12</text>
+<rect x="288" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="315.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">11</text>
+<rect x="344" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="371.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">10</text>
+<rect x="400" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="427.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">9</text>
+<rect x="456" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="483.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">8</text>
+<rect x="512" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="539.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">7</text>
+<rect x="568" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="595.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">6</text>
+<rect x="624" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="651.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">5</text>
+<rect x="680" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="707.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">4</text>
+<rect x="736" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="763.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
+<rect x="792" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="819.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">2</text>
+<rect x="848" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="875.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">1</text>
+<rect x="904" y="340" width="54" height="64" rx="4" fill="#257de0"/>
+<text x="931.0" y="381" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#ffffff" font-weight="700" text-anchor="middle">0</text>
+<text x="91.0" y="434" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="middle">sign</text>
+<path d="M120,414 v8 H958 v-8" stroke="#666666" stroke-width="2" fill="none"/>
+<text x="539.0" y="448" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="middle">15 bits: the logarithm of the size of the number</text>
+<circle cx="1010" cy="352" r="4" fill="#666666"/>
+<text x="1026" y="359" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">The base is the tribonacci constant T, about 1.839.</text>
+<circle cx="1010" cy="388" r="4" fill="#666666"/>
+<text x="1026" y="395" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">There are 256 codes for each power of T.</text>
+<circle cx="1010" cy="424" r="4" fill="#666666"/>
+<text x="1026" y="431" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">One code step changes the value by about 0.24%.</text>
+<circle cx="1010" cy="460" r="4" fill="#666666"/>
+<text x="1026" y="467" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">Code 0 is exactly zero.</text>
+<circle cx="1010" cy="496" r="4" fill="#666666"/>
+<text x="1026" y="503" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">No code means infinity or NaN.</text>
+<rect x="64" y="530" width="470" height="84" rx="10" fill="#f1f5fb"/>
+<text x="84" y="565" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="start">Multiply</text>
+<text x="84" y="596" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">add the two codes</text>
+<rect x="565" y="530" width="470" height="84" rx="10" fill="#f1f5fb"/>
+<text x="585" y="565" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="start">Square root</text>
+<text x="585" y="596" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">halve the code</text>
+<rect x="1066" y="530" width="470" height="84" rx="10" fill="#f1f5fb"/>
+<text x="1086" y="565" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="start">Add</text>
+<text x="1086" y="596" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">look up a correction in a table</text>
+<rect x="40" y="670" width="1520" height="400" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="720" r="22" fill="#191919"/>
+<text x="86" y="728" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">2</text>
+<text x="124" y="730" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">One file loads at 6 sizes</text>
+<text x="64" y="778" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#666666" font-weight="400" text-anchor="start">The file holds every weight at 16 bits. You set PTLF_BPW when you load it. The file on disk does not change.</text>
+<text x="64" y="822" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">Bits for each weight</text>
+<text x="64" y="860" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">p16</text>
+<path d="M124,840 h540 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-540 z" fill="#257de0"/>
+<text x="678" y="860" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">16</text>
+<text x="64" y="896" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m9</text>
+<path d="M124,876 h336 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-336 z" fill="#257de0"/>
+<text x="474" y="896" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">10</text>
+<text x="64" y="932" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m7</text>
+<path d="M124,912 h268 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-268 z" fill="#257de0"/>
+<text x="406" y="932" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">8</text>
+<text x="64" y="968" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m5</text>
+<path d="M124,948 h200 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-200 z" fill="#257de0"/>
+<text x="338" y="968" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">6</text>
+<text x="64" y="1004" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m3</text>
+<path d="M124,984 h132 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-132 z" fill="#257de0"/>
+<text x="270" y="1004" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">4</text>
+<text x="64" y="1040" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m2</text>
+<path d="M124,1020 h98 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-98 z" fill="#257de0"/>
+<text x="236" y="1040" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">3</text>
+<path d="M124,836 V1054" stroke="#c2c2c2" stroke-width="1"/>
+<text x="800" y="822" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">How the loader packs a row of weights</text>
+<rect x="800" y="842" width="700" height="42" rx="8" fill="#f1f5fb"/>
+<text x="822" y="870" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#257de0" font-weight="700" text-anchor="middle">1</text>
+<text x="846" y="870" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">Split the row into blocks of 32 weights.</text>
+<rect x="800" y="894" width="700" height="42" rx="8" fill="#f1f5fb"/>
+<text x="822" y="922" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#257de0" font-weight="700" text-anchor="middle">2</text>
+<text x="846" y="922" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">Apply a Walsh-Hadamard transform to each block.</text>
+<rect x="800" y="946" width="700" height="42" rx="8" fill="#f1f5fb"/>
+<text x="822" y="974" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#257de0" font-weight="700" text-anchor="middle">3</text>
+<text x="846" y="974" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">Round each value to a small integer.</text>
+<rect x="800" y="998" width="700" height="42" rx="8" fill="#f1f5fb"/>
+<text x="822" y="1026" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#257de0" font-weight="700" text-anchor="middle">4</text>
+<text x="846" y="1026" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="400" text-anchor="start">Keep a scale for each block and a scale for each row.</text>
+<rect x="40" y="1100" width="1520" height="280" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="1150" r="22" fill="#191919"/>
+<text x="86" y="1158" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
+<text x="124" y="1160" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">The C code is generated from a proved specification</text>
+<rect x="64" y="1196" width="320" height="84" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="224.0" y="1231" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="middle">Rocq specification</text>
+<text x="224.0" y="1260" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="middle">definitions and proofs</text>
+<path d="M392,1238.0 H432" stroke="#666666" stroke-width="2" fill="none"/>
+<path d="M442,1238.0 l-12,-7 v14 z" fill="#666666"/>
+<rect x="448" y="1196" width="320" height="84" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="608.0" y="1231" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="middle">OCaml</text>
+<text x="608.0" y="1260" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="middle">extracted by Rocq</text>
+<path d="M776,1238.0 H816" stroke="#666666" stroke-width="2" fill="none"/>
+<path d="M826,1238.0 l-12,-7 v14 z" fill="#666666"/>
+<rect x="832" y="1196" width="320" height="84" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="992.0" y="1231" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="middle">C headers</text>
+<text x="992.0" y="1260" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="middle">translated from the OCaml</text>
+<path d="M1160,1238.0 H1200" stroke="#666666" stroke-width="2" fill="none"/>
+<path d="M1210,1238.0 l-12,-7 v14 z" fill="#666666"/>
+<rect x="1216" y="1196" width="320" height="84" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="1376.0" y="1231" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="22" fill="#191919" font-weight="700" text-anchor="middle">llama.cpp tools</text>
+<text x="1376.0" y="1260" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="middle">llama-cli, ptlf-train</text>
+<text x="64" y="1322" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#191919" font-weight="400" text-anchor="start">The proofs cover integer arithmetic: value ranges, saturation, instruction order and indexing.</text>
+<text x="64" y="1354" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="start">Kernels: AVX2, AVX-512, VNNI and AMX on x86, NEON on ARM, CUDA on NVIDIA cards.</text>
+<rect x="40" y="1400" width="1520" height="400" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="1450" r="22" fill="#191919"/>
+<text x="86" y="1458" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">4</text>
+<text x="124" y="1460" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">Measured speed and perplexity</text>
+<text x="64" y="1504" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#666666" font-weight="400" text-anchor="start">Qwen2.5-0.5B-Instruct, CPU only, 6 threads. The machine is an AMD Ryzen 5 PRO 5675U with AVX2.</text>
+<text x="64" y="1552" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">Prompt of 128 tokens</text>
+<text x="64" y="1578" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="start">tokens for each second, llama-bench</text>
+<path d="M126.0,1596 V1752" stroke="#c2c2c2" stroke-width="1"/>
+<text x="126.0" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">0</text>
+<path d="M209.33333333333334,1596 V1752" stroke="#e7e7e7" stroke-width="1"/>
+<text x="209.33333333333334" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">80</text>
+<path d="M292.6666666666667,1596 V1752" stroke="#e7e7e7" stroke-width="1"/>
+<text x="292.6666666666667" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">160</text>
+<path d="M376.0,1596 V1752" stroke="#e7e7e7" stroke-width="1"/>
+<text x="376.0" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">240</text>
+<text x="64" y="1622" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m9</text>
+<path d="M126,1602 h226.57291666666669 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-226.57291666666669 z" fill="#257de0"/>
+<rect x="360.5729166666667" y="1604" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="366.5729166666667" y="1622" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">221.35 +/- 2.12</text>
+<text x="64" y="1660" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m7</text>
+<path d="M126,1640 h143.36458333333334 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-143.36458333333334 z" fill="#257de0"/>
+<rect x="277.36458333333337" y="1642" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="283.36458333333337" y="1660" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">141.47 +/- 1.34</text>
+<text x="64" y="1698" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m5</text>
+<path d="M126,1678 h82.77083333333334 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-82.77083333333334 z" fill="#257de0"/>
+<rect x="216.77083333333334" y="1680" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="222.77083333333334" y="1698" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">83.30 +/- 0.24</text>
+<text x="64" y="1736" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m3</text>
+<path d="M126,1716 h64.93750000000001 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-64.93750000000001 z" fill="#257de0"/>
+<rect x="198.9375" y="1718" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="204.9375" y="1736" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">66.18 +/- 1.07</text>
+<text x="590" y="1552" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">Generating 32 tokens</text>
+<text x="590" y="1578" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="start">tokens for each second, llama-bench</text>
+<path d="M652.0,1596 V1752" stroke="#c2c2c2" stroke-width="1"/>
+<text x="652.0" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">0</text>
+<path d="M735.3333333333334,1596 V1752" stroke="#e7e7e7" stroke-width="1"/>
+<text x="735.3333333333334" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">80</text>
+<path d="M818.6666666666667,1596 V1752" stroke="#e7e7e7" stroke-width="1"/>
+<text x="818.6666666666667" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">160</text>
+<path d="M902.0,1596 V1752" stroke="#e7e7e7" stroke-width="1"/>
+<text x="902.0" y="1774" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="16" fill="#666666" font-weight="400" text-anchor="middle">240</text>
+<text x="590" y="1622" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m9</text>
+<path d="M652,1602 h29.63541666666667 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-29.63541666666667 z" fill="#257de0"/>
+<rect x="689.6354166666666" y="1604" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="695.6354166666666" y="1622" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">32.29 +/- 0.05</text>
+<text x="590" y="1660" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m7</text>
+<path d="M652,1640 h44.90625000000001 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-44.90625000000001 z" fill="#257de0"/>
+<rect x="704.90625" y="1642" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="710.90625" y="1660" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">46.95 +/- 0.22</text>
+<text x="590" y="1698" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m5</text>
+<path d="M652,1678 h27.229166666666668 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-27.229166666666668 z" fill="#257de0"/>
+<rect x="687.2291666666666" y="1680" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="693.2291666666666" y="1698" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">29.98 +/- 0.02</text>
+<text x="590" y="1736" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="20" fill="#191919" font-weight="400" text-anchor="start">m3</text>
+<path d="M652,1716 h29.958333333333336 a4,4 0 0 1 4,4 v18 a4,4 0 0 1 -4,4 h-29.958333333333336 z" fill="#257de0"/>
+<rect x="689.9583333333334" y="1718" width="150" height="22" rx="0" fill="#ffffff"/>
+<text x="695.9583333333334" y="1736" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#191919" font-weight="400" text-anchor="start">32.60 +/- 0.79</text>
+<rect x="1100" y="1530" width="436" height="210" rx="10" fill="#f1f5fb"/>
+<text x="1122" y="1566" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#191919" font-weight="700" text-anchor="start">Perplexity</text>
+<text x="1122" y="1592" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="start">one chunk of text, llama-perplexity</text>
+<text x="1122" y="1644" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="22" fill="#191919" font-weight="400" text-anchor="start">m7</text>
+<text x="1180" y="1646" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="40" fill="#191919" font-weight="700" text-anchor="start">11.17</text>
+<text x="1300" y="1644" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">+/- 1.98</text>
+<text x="1122" y="1700" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="22" fill="#191919" font-weight="400" text-anchor="start">m9</text>
+<text x="1180" y="1702" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="40" fill="#191919" font-weight="700" text-anchor="start">11.11</text>
+<text x="1300" y="1700" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">+/- 1.97</text>
+<rect x="40" y="1830" width="1520" height="220" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="1880" r="22" fill="#191919"/>
+<text x="86" y="1888" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">5</text>
+<text x="124" y="1890" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">Training updates the 16-bit weights directly</text>
+<text x="64" y="1936" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#666666" font-weight="400" text-anchor="start">ptlf-train reads a PTLF16 file and writes a PTLF16 file. You run the result without a separate quantization step.</text>
+<rect x="64" y="1960" width="416" height="70" rx="10" fill="#f1f5fb"/>
+<text x="84" y="1990" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#191919" font-weight="700" text-anchor="start">AdamW</text>
+<text x="84" y="2017" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="start">keeps its state in the m7 format</text>
+<rect x="500" y="1960" width="280" height="70" rx="10" fill="#f1f5fb"/>
+<text x="520" y="1990" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#191919" font-weight="700" text-anchor="start">SGD</text>
+<text x="520" y="2017" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="start">with momentum</text>
+<rect x="800" y="1960" width="736" height="70" rx="10" fill="#f1f5fb"/>
+<text x="820" y="1990" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="21" fill="#191919" font-weight="700" text-anchor="start">Rung update</text>
+<text x="820" y="2017" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#666666" font-weight="400" text-anchor="start">keeps no state, moves each weight by whole codes</text>
+<text x="64" y="2096" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="22" fill="#191919" font-weight="700" text-anchor="start">github.com/kgrama/logllama</text>
+</svg>

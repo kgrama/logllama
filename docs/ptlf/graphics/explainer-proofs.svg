@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1530" viewBox="0 0 1600 1530">
+<rect x="0" y="0" width="1600" height="1530" rx="0" fill="#f9f9f9"/>
+<text x="64" y="100" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="64" fill="#191919" font-weight="800" text-anchor="start">Proved in Rocq</text>
+<text x="64" y="150" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="26" fill="#666666" font-weight="400" text-anchor="start">The arithmetic is specified and proved in the Rocq proof assistant. The C code is generated from it.</text>
+<rect x="40" y="190" width="1520" height="250" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="240" r="22" fill="#191919"/>
+<text x="86" y="248" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">1</text>
+<text x="124" y="250" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">The specification in numbers</text>
+<rect x="64" y="286" width="280" height="126" rx="10" fill="#f1f5fb"/>
+<text x="84" y="348" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="52" fill="#191919" font-weight="800" text-anchor="start">39</text>
+<text x="84" y="388" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">Rocq files</text>
+<rect x="362" y="286" width="280" height="126" rx="10" fill="#f1f5fb"/>
+<text x="382" y="348" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="52" fill="#191919" font-weight="800" text-anchor="start">19,461</text>
+<text x="382" y="388" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">lines</text>
+<rect x="660" y="286" width="280" height="126" rx="10" fill="#f1f5fb"/>
+<text x="680" y="348" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="52" fill="#191919" font-weight="800" text-anchor="start">977</text>
+<text x="680" y="388" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">theorems and lemmas</text>
+<rect x="958" y="286" width="280" height="126" rx="10" fill="#f1f5fb"/>
+<text x="978" y="348" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="52" fill="#191919" font-weight="800" text-anchor="start">0</text>
+<text x="978" y="388" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">Admitted proofs</text>
+<rect x="1256" y="286" width="280" height="126" rx="10" fill="#f1f5fb"/>
+<text x="1276" y="348" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="52" fill="#191919" font-weight="800" text-anchor="start">0</text>
+<text x="1276" y="388" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="20" fill="#666666" font-weight="400" text-anchor="start">Axioms</text>
+<rect x="40" y="470" width="1520" height="330" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="520" r="22" fill="#191919"/>
+<text x="86" y="528" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">2</text>
+<text x="124" y="530" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">One script goes from the proofs to the C headers</text>
+<rect x="64" y="566" width="320" height="124" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="224" y="604" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="23" fill="#191919" font-weight="700" text-anchor="middle">Check</text>
+<text x="224" y="636" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">Rocq compiles the files</text>
+<text x="224" y="662" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">and checks every proof</text>
+<path d="M392,628 H432" stroke="#666666" stroke-width="2" fill="none"/>
+<path d="M442,628 l-12,-7 v14 z" fill="#666666"/>
+<rect x="448" y="566" width="320" height="124" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="608" y="604" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="23" fill="#191919" font-weight="700" text-anchor="middle">Extract</text>
+<text x="608" y="636" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">Rocq writes the definitions</text>
+<text x="608" y="662" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">out as OCaml</text>
+<path d="M776,628 H816" stroke="#666666" stroke-width="2" fill="none"/>
+<path d="M826,628 l-12,-7 v14 z" fill="#666666"/>
+<rect x="832" y="566" width="320" height="124" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="992" y="604" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="23" fill="#191919" font-weight="700" text-anchor="middle">Translate</text>
+<text x="992" y="636" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">a translator turns the</text>
+<text x="992" y="662" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">OCaml into C headers</text>
+<path d="M1160,628 H1200" stroke="#666666" stroke-width="2" fill="none"/>
+<path d="M1210,628 l-12,-7 v14 z" fill="#666666"/>
+<rect x="1216" y="566" width="320" height="124" rx="10" fill="#f1f5fb" stroke="#c9d8ec" stroke-width="1"/>
+<text x="1376" y="604" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="23" fill="#191919" font-weight="700" text-anchor="middle">Verify</text>
+<text x="1376" y="636" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">no floating-point types,</text>
+<text x="1376" y="662" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="18" fill="#666666" font-weight="400" text-anchor="middle">compiles as C99 and C++17</text>
+<rect x="64" y="716" width="1472" height="56" rx="10" fill="#191919"/>
+<text x="88" y="752" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="21" fill="#efefef" font-weight="400" text-anchor="start">$ sh docs/ptlf-spec/emit_ocaml_c.sh</text>
+<rect x="40" y="830" width="1520" height="600" rx="12" fill="#ffffff" stroke="#e2e2e2" stroke-width="1"/>
+<circle cx="86" cy="880" r="22" fill="#191919"/>
+<text x="86" y="888" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="24" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
+<text x="124" y="890" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="34" fill="#191919" font-weight="700" text-anchor="start">Some of the properties that are proved</text>
+<rect x="64" y="926" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="955" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">T^3 = T^2 + T + 1, and T is the only solution between 1 and 2</text>
+<text x="1516" y="954" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">TR_cubic, TR_unique</text>
+<rect x="64" y="980" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1009" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">A larger code never has a smaller magnitude</text>
+<text x="1516" y="1008" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">p16_mag_mono</text>
+<rect x="64" y="1034" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1063" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">Adding and multiplying give the same code in either order</text>
+<text x="1516" y="1062" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">p16_add_z_comm, p16_mul_z_comm</text>
+<rect x="64" y="1088" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1117" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">The addition tables match the calculation they replace, for differences 0 to 2,847</text>
+<text x="1516" y="1116" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">p16_log1p_lut_bit_exact</text>
+<rect x="64" y="1142" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1171" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">The vector form of addition gives the same code as the scalar form</text>
+<text x="1516" y="1170" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">isa_p16_add_equiv</text>
+<rect x="64" y="1196" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1225" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">The Walsh-Hadamard step keeps the dot product of 2 blocks the same</text>
+<text x="1516" y="1224" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">srot_vdot</text>
+<rect x="64" y="1250" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1279" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">The transform of a block of 32 stays within 32 bits</text>
+<text x="1516" y="1278" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">fwht32_i32_no_overflow</text>
+<rect x="64" y="1304" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1333" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">One pass over the feed-forward layer gives the same codes as 3 separate steps</text>
+<text x="1516" y="1332" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">ffn_glu_fused_eq</text>
+<rect x="64" y="1358" width="1472" height="44" rx="8" fill="#f1f5fb"/>
+<text x="84" y="1387" font-family="Adwaita Sans, Liberation Sans, sans-serif" font-size="19" fill="#191919" font-weight="400" text-anchor="start">The rung update always returns a valid code</text>
+<text x="1516" y="1386" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="16" fill="#666666" font-weight="400" text-anchor="end">ptlf_rung_step_valid_code</text>
+<text x="64" y="1486" font-family="Adwaita Mono, Liberation Mono, monospace" font-size="22" fill="#191919" font-weight="700" text-anchor="start">github.com/kgrama/logllama</text>
+</svg>
