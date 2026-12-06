@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import List ZArith Bool Lia.
-From PTLF Require Import ptlf16 ptlf_quant ptlf_ops ptlf_mformats ptlf_amx_epilogue.
+From PTLF Require Import ptlf16 ptlf_quant ptlf_ops ptlf_mformats ptlf_amx_epilogue ptlf_log_lut.
 Import ListNotations.
 
 Open Scope Z_scope.
@@ -141,13 +141,13 @@ Definition trib_diff_num2 (diff : Z) : Z :=
     let k := q * 256 - diff in
     trib_at (18 - q) * trib_mant_q2 k.
 
-Definition p16_log1p_part (diff : Z) : Z :=
+Definition p16_log1p_part_exact (diff : Z) : Z :=
   if 2848 <=? diff then 0
   else
     let dr := trib_encode_q2 (TRIB_ONE_N + trib_diff_num2 diff) 0 in
     if dr <? 0 then 0 else dr.
 
-Definition p16_log1m_part (diff : Z) : Z :=
+Definition p16_log1m_part_exact (diff : Z) : Z :=
   if diff <=? 0 then CODE_MAX16
   else if 2848 <=? diff then 0
   else
@@ -156,6 +156,24 @@ Definition p16_log1m_part (diff : Z) : Z :=
     else
       let dr := - trib_encode_q2 rem_num 0 in
       if dr <? 0 then 0 else dr.
+
+(* Division-free, loop-free O(1) LUT log1p/log1m proved bit-exact against trib_encode_q2 *)
+Definition p16_log1p_part (diff : Z) : Z :=
+  if P16_LOG1P_LUT_N <=? diff then 0
+  else nth (Z.to_nat diff) p16_log1p_lut_vals 0.
+
+Definition p16_log1m_part (diff : Z) : Z :=
+  if diff <=? 0 then CODE_MAX16
+  else if P16_LOG1M_LUT_N <=? diff then 0
+  else nth (Z.to_nat diff) p16_log1m_lut_vals 0.
+
+Theorem p16_log1p_lut_bit_exact :
+  forallb (fun d => p16_log1p_part (Z.of_nat d) =? p16_log1p_part_exact (Z.of_nat d)) (seq 0 2848) = true.
+Proof. vm_compute. reflexivity. Qed.
+
+Theorem p16_log1m_lut_bit_exact :
+  forallb (fun d => p16_log1m_part (Z.of_nat d) =? p16_log1m_part_exact (Z.of_nat d)) (seq 0 2848) = true.
+Proof. vm_compute. reflexivity. Qed.
 
 Fixpoint enc_hi_loop (fuel : nat) (q_out s : Z) : Z * Z :=
   match fuel with

@@ -10,8 +10,8 @@
 (* Extracted via Rocq Extraction -> OCaml -> ocaml_to_c.ml -> SIMD C99.  *)
 (* ===================================================================== *)
 
-From Stdlib Require Import ZArith Bool Lia.
-From PTLF Require Import ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_amx_epilogue ptlf_pure_log.
+From Stdlib Require Import List ZArith Bool Lia.
+From PTLF Require Import ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_amx_epilogue ptlf_log_lut ptlf_pure_log.
 
 Open Scope Z_scope.
 
@@ -50,6 +50,8 @@ Definition v16_slli       (a n : Z) : Z := Z.land (Z.shiftl a n) U16_MAX.
 Definition v16_srli     (a n : Z) : Z := Z.shiftr (Z.land a U16_MAX) n.
 Definition v16_cmpeq    (a b : Z) : Z := if a =? b then U16_MAX else 0.
 Definition v16_cmpgt_s  (a b : Z) : Z := if b <? a then U16_MAX else 0.
+Definition v16_lut_log1p (diff : Z) : Z := p16_log1p_part diff.
+Definition v16_lut_log1m (diff : Z) : Z := p16_log1m_part diff.
 
 Definition p16_clamp (x : Z) : Z := Z.min P16_CMAX (Z.max 1 x).
 
@@ -129,6 +131,37 @@ Definition isa_p16_div_v16 (a b : Z) : Z :=
   let s     := v16_and (v16_xor a b) sign in
   let zmask := v16_or (v16_cmpeq ra zero) (v16_cmpeq rb zero) in
   v16_andnot zmask (v16_or s r).
+
+(* Branchless SIMD p16_add / p16_sub using bit-exact Coq log1p/log1m LUTs *)
+Definition isa_p16_add_v16 (a b : Z) : Z :=
+  let cmax      := v16_set1 P16_CMAX in
+  let sign      := v16_set1 P16_SIGN in
+  let zero      := v16_set1 0 in
+  let ra        := v16_and a cmax in
+  let rb        := v16_and b cmax in
+  let rmax      := v16_max_u16 ra rb in
+  let rmin      := v16_min_u16 ra rb in
+  let diff      := v16_sub rmax rmin in
+  let sa        := v16_and a sign in
+  let sb        := v16_and b sign in
+  let same_mask := v16_cmpeq sa sb in
+  let a_ge_b    := v16_cmpeq rmax ra in
+  let smax      := v16_or (v16_and a_ge_b sa) (v16_andnot a_ge_b sb) in
+  let dr_p      := v16_lut_log1p diff in
+  let dr_m      := v16_lut_log1m diff in
+  let r_add     := v16_min_u16 cmax (v16_adds_u16 rmax dr_p) in
+  let r_sub     := v16_subs_u16 rmax dr_m in
+  let r_out     := v16_or (v16_and same_mask r_add) (v16_andnot same_mask r_sub) in
+  let r_zero    := v16_cmpeq r_out zero in
+  let comb      := v16_andnot r_zero (v16_or smax r_out) in
+  let za        := v16_cmpeq ra zero in
+  let zb        := v16_cmpeq rb zero in
+  let b_clean   := v16_andnot zb b in
+  let res_nz_a  := v16_or (v16_and zb a) (v16_andnot zb comb) in
+  v16_or (v16_and za b_clean) (v16_andnot za res_nz_a).
+
+Definition isa_p16_sub_v16 (a b : Z) : Z :=
+  isa_p16_add_v16 a (isa_p16_neg_v16 b).
 
 (* Branchless SIMD m32_mixed_rel_prod on packed u8 codes (zero-extended to u16):
      jw = qw & 127; ja = qa & 127
@@ -525,6 +558,319 @@ Proof.
     destruct (xorb (code_neg a) (code_neg b)).
     + change 65535 with U16_MAX. apply land_u16_id. apply lor_sign_r_bounds; unfold P16_SIGN, P16_CMAX; [right; reflexivity | lia].
     + rewrite Z.lor_0_l. change 65535 with U16_MAX. apply land_u16_id; unfold U16_MAX; lia.
+Qed.
+
+Lemma p16_log1p_part_bounds : forall d,
+  0 <= d -> 0 <= p16_log1p_part d <= 32767.
+Proof.
+  intros d Hd. unfold p16_log1p_part.
+  destruct (Z.leb_spec P16_LOG1P_LUT_N d) as [Hge|Hlt]; [lia|].
+  assert (Hall : forallb (fun x => (0 <=? x) && (x <=? 32767)) p16_log1p_lut_vals = true) by (vm_compute; reflexivity).
+  destruct (Nat.lt_ge_cases (Z.to_nat d) (length p16_log1p_lut_vals)) as [Hin|Hout].
+  - pose proof (proj1 (forallb_forall _ _) Hall _ (nth_In p16_log1p_lut_vals 0 Hin)) as Hb.
+    apply andb_prop in Hb. destruct Hb as [H0 H1]. apply Z.leb_le in H0; apply Z.leb_le in H1; lia.
+  - rewrite nth_overflow by lia. lia.
+Qed.
+
+Lemma p16_log1m_part_bounds : forall d,
+  0 <= d -> 0 <= p16_log1m_part d <= 32767.
+Proof.
+  intros d Hd. unfold p16_log1m_part.
+  destruct (Z.leb_spec d 0) as [H0|Hpos]; [unfold CODE_MAX16; lia|].
+  destruct (Z.leb_spec P16_LOG1M_LUT_N d) as [Hge|Hlt]; [lia|].
+  assert (Hall : forallb (fun x => (0 <=? x) && (x <=? 32767)) p16_log1m_lut_vals = true) by (vm_compute; reflexivity).
+  destruct (Nat.lt_ge_cases (Z.to_nat d) (length p16_log1m_lut_vals)) as [Hin|Hout].
+  - pose proof (proj1 (forallb_forall _ _) Hall _ (nth_In p16_log1m_lut_vals 0 Hin)) as Hb.
+    apply andb_prop in Hb. destruct Hb as [H0 H1]. apply Z.leb_le in H0; apply Z.leb_le in H1; lia.
+  - rewrite nth_overflow by lia. lia.
+Qed.
+
+Lemma land_sign_cases : forall x,
+  0 <= x <= U16_MAX ->
+  Z.land x P16_SIGN = if code_neg x then P16_SIGN else 0.
+Proof.
+  intros x Hx. unfold code_neg, P16_SIGN, SIGN16.
+  destruct (Z.eqb_spec (Z.land x 32768) 0) as [Hz|Hnz]; simpl.
+  - exact Hz.
+  - apply Z.bits_inj'; intros n Hn.
+    rewrite Z.land_spec.
+    destruct (Z.eq_dec n 15) as [->|Hne].
+    + change (Z.testbit 32768 15) with true. rewrite andb_true_r.
+      destruct (Z.testbit x 15) eqn:Ht; [reflexivity|].
+      exfalso. apply Hnz. apply Z.bits_inj'; intros m Hm.
+      rewrite Z.land_spec, Z.bits_0.
+      destruct (Z.eq_dec m 15) as [->|Hne'].
+      * rewrite Ht. reflexivity.
+      * replace 32768 with (2 ^ 15) by reflexivity.
+        rewrite Z.pow2_bits_false by lia. apply andb_false_r.
+    + replace 32768 with (2 ^ 15) by reflexivity.
+      rewrite Z.pow2_bits_false by lia. apply andb_false_r.
+Qed.
+
+Lemma land_65535_l : forall x, 0 <= x <= 65535 -> Z.land 65535 x = x.
+Proof. intros x Hx. rewrite Z.land_comm. apply land_u16_id; unfold U16_MAX; lia. Qed.
+
+Lemma land_65535_l3 : forall x, 0 <= x <= 65535 -> Z.land 65535 (Z.land 65535 (Z.land 65535 x)) = x.
+Proof. intros x Hx. rewrite (land_65535_l x Hx), (land_65535_l x Hx), (land_65535_l x Hx). reflexivity. Qed.
+
+Theorem isa_p16_add_equiv : forall a b,
+  0 <= a <= U16_MAX -> 0 <= b <= U16_MAX ->
+  isa_p16_add_v16 a b = p16_add_z a b.
+Proof.
+  intros a b Ha Hb.
+  unfold isa_p16_add_v16, p16_add_z, p16_combine_ge_z, code_r,
+         v16_set1, v16_and, v16_or, v16_xor, v16_andnot, v16_cmpeq,
+         v16_min_u16, v16_max_u16, v16_sub, v16_adds_u16, v16_subs_u16,
+         v16_lut_log1p, v16_lut_log1m,
+         P16_CMAX, P16_SIGN, CODE_MAX16, SIGN16, U16_MAX in *.
+  replace (Z.land 32767 65535) with 32767 by reflexivity.
+  replace (Z.land 32768 65535) with 32768 by reflexivity.
+  replace (Z.land 0 65535) with 0 by reflexivity.
+  pose proof (land_cmax_bounds a Ha) as Hra.
+  pose proof (land_cmax_bounds b Hb) as Hrb.
+  pose proof (land_sign_cases a Ha) as Hsa.
+  pose proof (land_sign_cases b Hb) as Hsb.
+  unfold P16_CMAX, P16_SIGN, U16_MAX in Hra, Hrb, Hsa, Hsb.
+  set (ra := Z.land a 32767) in *.
+  set (rb := Z.land b 32767) in *.
+  destruct (Z.eqb_spec ra 0) as [Hra0|Hran0].
+  - destruct (Z.eqb_spec rb 0) as [Hrb0|Hrbn0].
+    + replace (Z.lxor 65535 65535) with 0 by reflexivity.
+      rewrite !Z.land_0_l, Z.lor_0_l. reflexivity.
+    + replace (Z.lxor 65535 65535) with 0 by reflexivity.
+      replace (Z.lxor 0 65535) with 65535 by reflexivity.
+      rewrite Z.land_0_l, Z.lor_0_r.
+      rewrite (land_65535_l b Hb).
+      rewrite (land_65535_l b Hb). reflexivity.
+  - destruct (Z.eqb_spec rb 0) as [Hrb0|Hrbn0].
+    + replace (Z.lxor 0 65535) with 65535 by reflexivity.
+      replace (Z.lxor 65535 65535) with 0 by reflexivity.
+      rewrite !Z.land_0_l, Z.lor_0_l, Z.lor_0_r.
+      rewrite (land_65535_l a Ha).
+      rewrite (land_65535_l a Ha). reflexivity.
+    + replace (Z.lxor 0 65535) with 65535 by reflexivity.
+      rewrite !Z.land_0_l, !Z.lor_0_l.
+      rewrite Hsa, Hsb.
+      assert (Hdiff_id : Z.land (Z.max ra rb - Z.min ra rb) 65535 = Z.max ra rb - Z.min ra rb).
+      { apply land_u16_id; unfold U16_MAX; lia. }
+      rewrite Hdiff_id.
+      destruct (Z.leb_spec rb ra) as [Hle|Hgt].
+      * replace (Z.max ra rb) with ra by lia.
+        replace (Z.min ra rb) with rb by lia.
+        rewrite Z.eqb_refl.
+        replace (Z.lxor 65535 65535) with 0 by reflexivity.
+        rewrite Z.land_0_l, Z.lor_0_r.
+        assert (Hsm : Z.land 65535 (if code_neg a then 32768 else 0) = if code_neg a then 32768 else 0).
+        { destruct (code_neg a); reflexivity. }
+        rewrite Hsm.
+        pose proof (p16_log1p_part_bounds (ra - rb) ltac:(lia)) as Hdp.
+        pose proof (p16_log1m_part_bounds (ra - rb) ltac:(lia)) as Hdm.
+        destruct (code_neg a) eqn:Hna; destruct (code_neg b) eqn:Hnb; cbn [Bool.eqb negb andb];
+          try (replace (32768 =? 32768) with true by reflexivity);
+          try (replace (0 =? 0) with true by reflexivity);
+          try (replace (32768 =? 0) with false by reflexivity);
+          try (replace (0 =? 32768) with false by reflexivity);
+          try (replace (Z.lxor 65535 65535) with 0 by reflexivity);
+          try (replace (Z.lxor 0 65535) with 65535 by reflexivity);
+          rewrite ?Z.land_0_l, ?Z.lor_0_l, ?Z.lor_0_r.
+        -- (* true, true *)
+           assert (Hr1 : Z.land 65535 (Z.min 32767 (Z.min 65535 (ra + p16_log1p_part (ra - rb)))) =
+                         Z.min 32767 (ra + p16_log1p_part (ra - rb))).
+           { rewrite Z.land_comm. replace (Z.min 65535 (ra + p16_log1p_part (ra - rb))) with (ra + p16_log1p_part (ra - rb)) by lia.
+             apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1.
+           destruct (Z.eqb_spec (Z.min 32767 (ra + p16_log1p_part (ra - rb))) 0); [lia|].
+           replace (Z.lxor 0 65535) with 65535 by reflexivity.
+           destruct (Z.leb_spec 2848 (ra - rb)) as [Hbig|Hsm'].
+           ++ assert (H0 : p16_log1p_part (ra - rb) = 0) by (unfold p16_log1p_part, P16_LOG1P_LUT_N; destruct (Z.leb_spec 2826 (ra - rb)); lia).
+              rewrite H0. replace (Z.min 32767 (ra + 0)) with ra by lia.
+              pose proof (lor_sign_r_bounds 32768 ra ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+              unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+           ++ replace (Z.min 32767 (ra + p16_log1p_part (ra - rb))) with
+                (if 32767 <? ra + p16_log1p_part (ra - rb) then 32767 else ra + p16_log1p_part (ra - rb)) by (destruct (Z.ltb_spec 32767 (ra + p16_log1p_part (ra - rb))); lia).
+              set (ro := if 32767 <? ra + p16_log1p_part (ra - rb) then 32767 else ra + p16_log1p_part (ra - rb)).
+              assert (Hro : 0 <= ro <= 32767) by (unfold ro; destruct (Z.ltb_spec 32767 (ra + p16_log1p_part (ra - rb))); lia).
+              pose proof (lor_sign_r_bounds 32768 ro ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+              unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+        -- (* true, false *)
+           assert (Hr1 : Z.land 65535 (Z.max 0 (ra - p16_log1m_part (ra - rb))) = Z.max 0 (ra - p16_log1m_part (ra - rb))).
+           { rewrite Z.land_comm. apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1.
+           destruct (Z.eqb_spec (ra - rb) 0) as [Hdeq|Hdneq].
+           ++ rewrite Hdeq. change (p16_log1m_part 0) with 32767.
+              replace (Z.max 0 (ra - 32767)) with 0 by lia.
+              replace (0 =? 0) with true by reflexivity.
+              replace (Z.lxor 65535 65535) with 0 by reflexivity.
+              rewrite !Z.land_0_l, !Z.land_0_r. reflexivity.
+           ++ destruct (Z.leb_spec 2848 (ra - rb)) as [Hbig|Hsm'].
+              ** assert (H0 : p16_log1m_part (ra - rb) = 0) by (unfold p16_log1m_part, P16_LOG1M_LUT_N; destruct (Z.leb_spec (ra - rb) 0); [lia|]; destruct (Z.leb_spec 2826 (ra - rb)); lia).
+                 rewrite H0. replace (Z.max 0 (ra - 0)) with ra by lia.
+                 destruct (Z.eqb_spec ra 0); [lia|].
+                 replace (Z.lxor 0 65535) with 65535 by reflexivity.
+                 pose proof (lor_sign_r_bounds 32768 ra ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+                 unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+              ** destruct (Z.leb_spec (ra - p16_log1m_part (ra - rb)) 0) as [Hle0|Hgt0].
+                 --- replace (Z.max 0 (ra - p16_log1m_part (ra - rb))) with 0 by lia.
+                     replace (0 =? 0) with true by reflexivity.
+                     replace (Z.lxor 65535 65535) with 0 by reflexivity.
+                     rewrite !Z.land_0_l, !Z.land_0_r. reflexivity.
+                 --- replace (Z.max 0 (ra - p16_log1m_part (ra - rb))) with (ra - p16_log1m_part (ra - rb)) by lia.
+                     destruct (Z.eqb_spec (ra - p16_log1m_part (ra - rb)) 0); [lia|].
+                     replace (Z.lxor 0 65535) with 65535 by reflexivity.
+                     pose proof (lor_sign_r_bounds 32768 (ra - p16_log1m_part (ra - rb)) ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+                     unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+        -- (* false, true *)
+           assert (Hr1 : Z.land 65535 (Z.max 0 (ra - p16_log1m_part (ra - rb))) = Z.max 0 (ra - p16_log1m_part (ra - rb))).
+           { rewrite Z.land_comm. apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1, ?Z.lor_0_l.
+           destruct (Z.eqb_spec (ra - rb) 0) as [Hdeq|Hdneq].
+           ++ rewrite Hdeq. change (p16_log1m_part 0) with 32767.
+              replace (Z.max 0 (ra - 32767)) with 0 by lia.
+              replace (0 =? 0) with true by reflexivity.
+              replace (Z.lxor 65535 65535) with 0 by reflexivity.
+              rewrite !Z.land_0_l, !Z.land_0_r. reflexivity.
+           ++ destruct (Z.leb_spec 2848 (ra - rb)) as [Hbig|Hsm'].
+              ** assert (H0 : p16_log1m_part (ra - rb) = 0) by (unfold p16_log1m_part, P16_LOG1M_LUT_N; destruct (Z.leb_spec (ra - rb) 0); [lia|]; destruct (Z.leb_spec 2826 (ra - rb)); lia).
+                 rewrite H0. replace (Z.max 0 (ra - 0)) with ra by lia.
+                 destruct (Z.eqb_spec ra 0); [lia|].
+                 replace (Z.lxor 0 65535) with 65535 by reflexivity.
+                 apply land_65535_l3; lia.
+              ** destruct (Z.leb_spec (ra - p16_log1m_part (ra - rb)) 0) as [Hle0|Hgt0].
+                 --- replace (Z.max 0 (ra - p16_log1m_part (ra - rb))) with 0 by lia.
+                     replace (0 =? 0) with true by reflexivity.
+                     replace (Z.lxor 65535 65535) with 0 by reflexivity.
+                     rewrite !Z.land_0_l, !Z.land_0_r. reflexivity.
+                 --- replace (Z.max 0 (ra - p16_log1m_part (ra - rb))) with (ra - p16_log1m_part (ra - rb)) by lia.
+                     destruct (Z.eqb_spec (ra - p16_log1m_part (ra - rb)) 0); [lia|].
+                     replace (Z.lxor 0 65535) with 65535 by reflexivity.
+                     apply land_65535_l3; lia.
+        -- (* false, false *)
+           assert (Hr1 : Z.land 65535 (Z.min 32767 (Z.min 65535 (ra + p16_log1p_part (ra - rb)))) =
+                         Z.min 32767 (ra + p16_log1p_part (ra - rb))).
+           { rewrite Z.land_comm. replace (Z.min 65535 (ra + p16_log1p_part (ra - rb))) with (ra + p16_log1p_part (ra - rb)) by lia.
+             apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1, ?Z.lor_0_l.
+           destruct (Z.eqb_spec (Z.min 32767 (ra + p16_log1p_part (ra - rb))) 0); [lia|].
+           replace (Z.lxor 0 65535) with 65535 by reflexivity.
+           destruct (Z.leb_spec 2848 (ra - rb)) as [Hbig|Hsm'].
+           ++ assert (H0 : p16_log1p_part (ra - rb) = 0) by (unfold p16_log1p_part, P16_LOG1P_LUT_N; destruct (Z.leb_spec 2826 (ra - rb)); lia).
+              rewrite H0. replace (Z.min 32767 (ra + 0)) with ra by lia.
+              apply land_65535_l3; lia.
+           ++ replace (Z.min 32767 (ra + p16_log1p_part (ra - rb))) with
+                (if 32767 <? ra + p16_log1p_part (ra - rb) then 32767 else ra + p16_log1p_part (ra - rb)) by (destruct (Z.ltb_spec 32767 (ra + p16_log1p_part (ra - rb))); lia).
+              set (ro := if 32767 <? ra + p16_log1p_part (ra - rb) then 32767 else ra + p16_log1p_part (ra - rb)).
+              assert (Hro : 0 <= ro <= 65535) by (unfold ro; destruct (Z.ltb_spec 32767 (ra + p16_log1p_part (ra - rb))); lia).
+              apply land_65535_l3; lia.
+      * (* rb > ra *)
+        replace (Z.max ra rb) with rb by lia.
+        replace (Z.min ra rb) with ra by lia.
+        destruct (Z.eqb_spec rb ra); [lia|].
+        replace (Z.lxor 0 65535) with 65535 by reflexivity.
+        rewrite Z.land_0_l, Z.lor_0_l.
+        assert (Hsm : Z.land 65535 (if code_neg b then 32768 else 0) = if code_neg b then 32768 else 0).
+        { destruct (code_neg b); reflexivity. }
+        rewrite Hsm.
+        pose proof (p16_log1p_part_bounds (rb - ra) ltac:(lia)) as Hdp.
+        pose proof (p16_log1m_part_bounds (rb - ra) ltac:(lia)) as Hdm.
+        destruct (code_neg a) eqn:Hna; destruct (code_neg b) eqn:Hnb; cbn [Bool.eqb negb andb];
+          try (replace (32768 =? 32768) with true by reflexivity);
+          try (replace (0 =? 0) with true by reflexivity);
+          try (replace (32768 =? 0) with false by reflexivity);
+          try (replace (0 =? 32768) with false by reflexivity);
+          try (replace (Z.lxor 65535 65535) with 0 by reflexivity);
+          try (replace (Z.lxor 0 65535) with 65535 by reflexivity);
+          rewrite ?Z.land_0_l, ?Z.lor_0_l, ?Z.lor_0_r.
+        -- (* true, true *)
+           assert (Hr1 : Z.land 65535 (Z.min 32767 (Z.min 65535 (rb + p16_log1p_part (rb - ra)))) =
+                         Z.min 32767 (rb + p16_log1p_part (rb - ra))).
+           { rewrite Z.land_comm. replace (Z.min 65535 (rb + p16_log1p_part (rb - ra))) with (rb + p16_log1p_part (rb - ra)) by lia.
+             apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1.
+           destruct (Z.eqb_spec (Z.min 32767 (rb + p16_log1p_part (rb - ra))) 0); [lia|].
+           replace (Z.lxor 0 65535) with 65535 by reflexivity.
+           destruct (Z.leb_spec 2848 (rb - ra)) as [Hbig|Hsm'].
+           ++ assert (H0 : p16_log1p_part (rb - ra) = 0) by (unfold p16_log1p_part, P16_LOG1P_LUT_N; destruct (Z.leb_spec 2826 (rb - ra)); lia).
+              rewrite H0. replace (Z.min 32767 (rb + 0)) with rb by lia.
+              pose proof (lor_sign_r_bounds 32768 rb ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+              unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+           ++ replace (Z.min 32767 (rb + p16_log1p_part (rb - ra))) with
+                (if 32767 <? rb + p16_log1p_part (rb - ra) then 32767 else rb + p16_log1p_part (rb - ra)) by (destruct (Z.ltb_spec 32767 (rb + p16_log1p_part (rb - ra))); lia).
+              set (ro := if 32767 <? rb + p16_log1p_part (rb - ra) then 32767 else rb + p16_log1p_part (rb - ra)).
+              assert (Hro : 0 <= ro <= 32767) by (unfold ro; destruct (Z.ltb_spec 32767 (rb + p16_log1p_part (rb - ra))); lia).
+              pose proof (lor_sign_r_bounds 32768 ro ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+              unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+        -- (* true, false *)
+           assert (Hr1 : Z.land 65535 (Z.max 0 (rb - p16_log1m_part (rb - ra))) = Z.max 0 (rb - p16_log1m_part (rb - ra))).
+           { rewrite Z.land_comm. apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1, ?Z.lor_0_l.
+           destruct (Z.eqb_spec (rb - ra) 0); [lia|].
+           destruct (Z.leb_spec 2848 (rb - ra)) as [Hbig|Hsm'].
+           ++ assert (H0 : p16_log1m_part (rb - ra) = 0) by (unfold p16_log1m_part, P16_LOG1M_LUT_N; destruct (Z.leb_spec (rb - ra) 0); [lia|]; destruct (Z.leb_spec 2826 (rb - ra)); lia).
+              rewrite H0. replace (Z.max 0 (rb - 0)) with rb by lia.
+              destruct (Z.eqb_spec rb 0); [lia|].
+              replace (Z.lxor 0 65535) with 65535 by reflexivity.
+              apply land_65535_l3; lia.
+           ++ destruct (Z.leb_spec (rb - p16_log1m_part (rb - ra)) 0) as [Hle0|Hgt0].
+              ** replace (Z.max 0 (rb - p16_log1m_part (rb - ra))) with 0 by lia.
+                 replace (0 =? 0) with true by reflexivity.
+                 replace (Z.lxor 65535 65535) with 0 by reflexivity.
+                 rewrite !Z.land_0_l, !Z.land_0_r. reflexivity.
+              ** replace (Z.max 0 (rb - p16_log1m_part (rb - ra))) with (rb - p16_log1m_part (rb - ra)) by lia.
+                 destruct (Z.eqb_spec (rb - p16_log1m_part (rb - ra)) 0); [lia|].
+                 replace (Z.lxor 0 65535) with 65535 by reflexivity.
+                 apply land_65535_l3; lia.
+        -- (* false, true *)
+           assert (Hr1 : Z.land 65535 (Z.max 0 (rb - p16_log1m_part (rb - ra))) = Z.max 0 (rb - p16_log1m_part (rb - ra))).
+           { rewrite Z.land_comm. apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1.
+           destruct (Z.eqb_spec (rb - ra) 0); [lia|].
+           destruct (Z.leb_spec 2848 (rb - ra)) as [Hbig|Hsm'].
+           ++ assert (H0 : p16_log1m_part (rb - ra) = 0) by (unfold p16_log1m_part, P16_LOG1M_LUT_N; destruct (Z.leb_spec (rb - ra) 0); [lia|]; destruct (Z.leb_spec 2826 (rb - ra)); lia).
+              rewrite H0. replace (Z.max 0 (rb - 0)) with rb by lia.
+              destruct (Z.eqb_spec rb 0); [lia|].
+              replace (Z.lxor 0 65535) with 65535 by reflexivity.
+              pose proof (lor_sign_r_bounds 32768 rb ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+              unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+           ++ destruct (Z.leb_spec (rb - p16_log1m_part (rb - ra)) 0) as [Hle0|Hgt0].
+              ** replace (Z.max 0 (rb - p16_log1m_part (rb - ra))) with 0 by lia.
+                 replace (0 =? 0) with true by reflexivity.
+                 replace (Z.lxor 65535 65535) with 0 by reflexivity.
+                 rewrite !Z.land_0_l, !Z.land_0_r. reflexivity.
+              ** replace (Z.max 0 (rb - p16_log1m_part (rb - ra))) with (rb - p16_log1m_part (rb - ra)) by lia.
+                 destruct (Z.eqb_spec (rb - p16_log1m_part (rb - ra)) 0); [lia|].
+                 replace (Z.lxor 0 65535) with 65535 by reflexivity.
+                 pose proof (lor_sign_r_bounds 32768 (rb - p16_log1m_part (rb - ra)) ltac:(unfold P16_SIGN; right; reflexivity) ltac:(unfold P16_CMAX; lia)) as Hlor.
+                 unfold U16_MAX in Hlor. rewrite !(land_65535_l _ Hlor). reflexivity.
+        -- (* false, false *)
+           assert (Hr1 : Z.land 65535 (Z.min 32767 (Z.min 65535 (rb + p16_log1p_part (rb - ra)))) =
+                         Z.min 32767 (rb + p16_log1p_part (rb - ra))).
+           { rewrite Z.land_comm. replace (Z.min 65535 (rb + p16_log1p_part (rb - ra))) with (rb + p16_log1p_part (rb - ra)) by lia.
+             apply land_u16_id; unfold U16_MAX; lia. }
+           rewrite Hr1, ?Z.lor_0_l.
+           destruct (Z.eqb_spec (Z.min 32767 (rb + p16_log1p_part (rb - ra))) 0); [lia|].
+           replace (Z.lxor 0 65535) with 65535 by reflexivity.
+           destruct (Z.leb_spec 2848 (rb - ra)) as [Hbig|Hsm'].
+           ++ assert (H0 : p16_log1p_part (rb - ra) = 0) by (unfold p16_log1p_part, P16_LOG1P_LUT_N; destruct (Z.leb_spec 2826 (rb - ra)); lia).
+              rewrite H0. replace (Z.min 32767 (rb + 0)) with rb by lia.
+              apply land_65535_l3; lia.
+           ++ replace (Z.min 32767 (rb + p16_log1p_part (rb - ra))) with
+                (if 32767 <? rb + p16_log1p_part (rb - ra) then 32767 else rb + p16_log1p_part (rb - ra)) by (destruct (Z.ltb_spec 32767 (rb + p16_log1p_part (rb - ra))); lia).
+              set (ro := if 32767 <? rb + p16_log1p_part (rb - ra) then 32767 else rb + p16_log1p_part (rb - ra)).
+              assert (Hro : 0 <= ro <= 65535) by (unfold ro; destruct (Z.ltb_spec 32767 (rb + p16_log1p_part (rb - ra))); lia).
+              apply land_65535_l3; lia.
+Qed.
+
+Theorem isa_p16_sub_equiv : forall a b,
+  0 <= a <= U16_MAX -> 0 <= b <= U16_MAX ->
+  isa_p16_sub_v16 a b = p16_sub_z a b.
+Proof.
+  intros a b Ha Hb. unfold isa_p16_sub_v16, p16_sub_z.
+  rewrite isa_p16_neg_equiv by assumption.
+  apply isa_p16_add_equiv; [assumption|].
+  unfold p16_neg, code_r, SIGN16, CODE_MAX16 in *.
+  destruct (Z.land b 32767 =? 0); [unfold U16_MAX; lia |].
+  pose proof (land_u16_id b Hb) as Hbid. unfold U16_MAX in Hbid. rewrite Hbid.
+  apply lxor_u16_bounds; [exact Hb | unfold U16_MAX; lia].
 Qed.
 
 Theorem isa_mant_poly3_equiv : forall k,

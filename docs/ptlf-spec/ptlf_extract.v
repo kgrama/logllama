@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_log_lut ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost.
 
 Extraction Language OCaml.
 
@@ -18,7 +18,7 @@ Extraction NoInline
   v16_set1 v16_and v16_or v16_xor v16_andnot
   v16_adds_u16 v16_subs_u16 v16_min_u16 v16_max_u16
   v16_add v16_sub v16_mullo v16_mulhi_u16 v16_mulhrs_s16 v16_abs_s16 v16_sign_s16
-  v16_slli v16_srli v16_cmpeq v16_cmpgt_s
+  v16_slli v16_srli v16_cmpeq v16_cmpgt_s v16_lut_log1p v16_lut_log1m
   v32_set1 v32_add v32_uadd v32_sub v32_mullo v32_srai v32_srli v32_slli
   v32_and v32_or v32_xor v32_min v32_max v32_abs v32_cmpeq v32_cmpgt v32_select
   b8_set1 b8_add b8_uadd b8_sub b8_mullo b8_and b8_or b8_xor b8_min b8_max b8_abs
@@ -67,6 +67,8 @@ Extraction "ptlf_extracted.ml"
   p16_k_lut_vals
   trib_seq_vals
   trib_sub_q2_vals
+  p16_log1p_lut_vals
+  p16_log1m_lut_vals
   p16_log1p_part
   p16_log1m_part
   code_r
@@ -210,6 +212,8 @@ Extraction "ptlf_extracted.ml"
   isa_p16_code_r_v16
   isa_p16_mul_v16
   isa_p16_div_v16
+  isa_p16_add_v16
+  isa_p16_sub_v16
   isa_m32_mixed_rel_prod_v16
   isa_mant_poly3_v32
   isa_scale_down_binexp_v32
@@ -374,5 +378,9 @@ Extraction "ptlf_extracted.ml"
   ptlf_train_sw_len
   ptlf_train_radix_carry_len
   ptlf_train_radix_prefix_use
+  ptlf_train_wsum_signed_rel
+  ptlf_train_wsum_shift
+  ptlf_train_omp_min_elems
+  ptlf_train_omp_use
   cost_train_step_mins
   cost_train_step_mb.

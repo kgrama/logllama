@@ -572,3 +572,87 @@ Proof.
   apply Z.lt_le_trans with (m := seq * W + 1); [lia |].
   apply Z.div_le_lower_bound; lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 5. Coq signed m9 attention wsum helpers + OpenMP parallelism policy   *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_train_wsum_signed_rel (rel_mag is_neg : Z) : Z :=
+  if is_neg =? 0 then rel_mag else - rel_mag.
+
+Definition ptlf_train_wsum_shift (len : Z) : Z :=
+  if len <=? 64 then 0
+  else if len <=? 1024 then 4
+  else 8.
+
+Definition ptlf_train_omp_min_elems : Z := 4096.
+
+(* Formal OpenMP fork/join + barrier cost model for training parallelism *)
+Definition omp_barrier_insns : Z := 20000.
+
+Definition omp_serial_cost (work_per_item n_items : Z) : Z :=
+  work_per_item * n_items.
+
+Definition omp_par_cost (n_threads work_per_item n_items : Z) : Z :=
+  if n_threads <=? 1 then omp_serial_cost work_per_item n_items
+  else omp_barrier_insns + ceil_div (work_per_item * n_items) n_threads.
+
+Definition ptlf_train_omp_use (in_par n_threads work_per_item n_items : Z) : Z :=
+  if in_par =? 0 then
+    if 1 <? n_threads then
+      if omp_par_cost n_threads work_per_item n_items <? omp_serial_cost work_per_item n_items
+      then 1 else 0
+    else 0
+  else 0.
+
+(* Effective parallelism wall-clock cost for an op with n_tasks independent tasks *)
+Definition omp_task_wall_cost (n_threads n_tasks task_work : Z) : Z :=
+  if n_threads <=? 1 then n_tasks * task_work
+  else omp_barrier_insns + ceil_div n_tasks n_threads * task_work.
+
+Theorem ptlf_train_omp_no_nested : forall in_par T w n,
+  in_par <> 0 ->
+  ptlf_train_omp_use in_par T w n = 0.
+Proof.
+  intros in_par T w n Hne. unfold ptlf_train_omp_use.
+  destruct (Z.eqb_spec in_par 0); [lia | reflexivity].
+Qed.
+
+Theorem ptlf_train_omp_use_sound : forall in_par T w n,
+  ptlf_train_omp_use in_par T w n = 1 ->
+  in_par = 0 /\ 1 < T /\ omp_par_cost T w n < omp_serial_cost w n.
+Proof.
+  intros in_par T w n H. unfold ptlf_train_omp_use in H.
+  destruct (Z.eqb_spec in_par 0) as [H0|H0]; [| discriminate].
+  destruct (Z.ltb_spec 1 T) as [HT|HT]; [| discriminate].
+  destruct (Z.ltb_spec (omp_par_cost T w n) (omp_serial_cost w n)) as [Hlt|Hlt]; [| discriminate].
+  repeat split; assumption.
+Qed.
+
+(* Concrete GQA proof: on Qwen2.5-0.5B (H=14, H_kv=2, seq=256, T=12),
+   2-phase (H + H_kv*seq) attention backward has strictly lower wall-clock cost
+   than H_kv-only scheduling. *)
+Theorem ptlf_train_omp_2phase_attn_bwd_better :
+  let T := 12 in
+  let H := 14 in
+  let H_kv := 2 in
+  let seq := 256 in
+  let per_head_q := seq * seq * 64 in
+  let per_kv_tok := (H / H_kv) * seq * 64 in
+  omp_task_wall_cost T H per_head_q + omp_task_wall_cost T (H_kv * seq) per_kv_tok <
+  omp_task_wall_cost T H_kv ((H / H_kv) * per_head_q + seq * per_kv_tok).
+Proof. vm_compute. reflexivity. Qed.
+
+Theorem ptlf_train_wsum_signed_rel_abs : forall r neg,
+  0 <= r -> Z.abs (ptlf_train_wsum_signed_rel r neg) = r.
+Proof.
+  intros r neg Hr. unfold ptlf_train_wsum_signed_rel.
+  destruct (neg =? 0); lia.
+Qed.
+
+Theorem ptlf_train_wsum_shift_bounds : forall len,
+  0 <= ptlf_train_wsum_shift len <= 8.
+Proof.
+  intros len. unfold ptlf_train_wsum_shift.
+  destruct (len <=? 64); [lia | destruct (len <=? 1024); lia].
+Qed.

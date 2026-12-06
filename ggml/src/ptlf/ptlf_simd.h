@@ -63,6 +63,17 @@ static inline void ptlf_p16_div_scalar_vec(uint16_t * dst, const uint16_t * a, u
     }
 }
 
+static inline void ptlf_p16_mul_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n) {
+    size_t i = 0;
+    const ptlf_isa_v16_t vs = ptlf_isa_v16_set1((int32_t)s);
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_mul_v16(ptlf_isa_v16_loadu(a + i), vs));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_mul(a[i], s);
+    }
+}
+
 static inline void ptlf_p16_relu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
     size_t i = 0;
     for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
@@ -84,10 +95,18 @@ static inline void ptlf_p16_neg_vec(uint16_t * dst, const uint16_t * src, size_t
 }
 
 static inline void ptlf_p16_add_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
-    for (size_t i = 0; i < n; ++i) dst[i] = p16_add(a[i], b[i]);
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_add_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
+    }
+    for (; i < n; ++i) dst[i] = p16_add(a[i], b[i]);
 }
 static inline void ptlf_p16_sub_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
-    for (size_t i = 0; i < n; ++i) dst[i] = p16_sub(a[i], b[i]);
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
+    }
+    for (; i < n; ++i) dst[i] = p16_sub(a[i], b[i]);
 }
 static inline void ptlf_p16_silu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] = p16_silu(src[i]);

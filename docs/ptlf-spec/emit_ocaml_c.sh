@@ -13,7 +13,7 @@ OUT_H="$ROOT_DIR/ggml/src/ptlf/ptlf_extracted.h"
 mkdir -p "$BUILD_DIR"
 
 # Sync Rocq spec sources needed by ptlf_extract.v
-SPEC_FILES="ptlf_trib.v ptlf16.v ptlf_hadamard.v ptlf_mformats.v ptlf_quant.v ptlf_shannon.v ptlf_ops.v ptlf_kernels.v ptlf_amx_epilogue.v ptlf_graph_ffn.v ptlf_graph_attn.v ptlf_radix_kv.v ptlf_altup_ple.v ptlf_radix_kv_altup.v ptlf_loader.v ptlf_pure_log.v ptlf_simd_isa.v ptlf_isa_amx.v ptlf_isa_neon_adv.v ptlf_isa_m2_bitnet.v ptlf_swar_guard.v ptlf_lmhead_tg.v ptlf_infer_cost.v ptlf_train_cost.v ptlf_train.v ptlf_train_amx_moe_ssm.v ptlf_extract.v"
+SPEC_FILES="ptlf_trib.v ptlf16.v ptlf_hadamard.v ptlf_mformats.v ptlf_quant.v ptlf_shannon.v ptlf_ops.v ptlf_kernels.v ptlf_amx_epilogue.v ptlf_graph_ffn.v ptlf_graph_attn.v ptlf_radix_kv.v ptlf_altup_ple.v ptlf_radix_kv_altup.v ptlf_loader.v ptlf_log_lut.v ptlf_pure_log.v ptlf_simd_isa.v ptlf_isa_amx.v ptlf_isa_neon_adv.v ptlf_isa_m2_bitnet.v ptlf_swar_guard.v ptlf_lmhead_tg.v ptlf_infer_cost.v ptlf_train_cost.v ptlf_train.v ptlf_train_amx_moe_ssm.v ptlf_extract.v"
 for f in $SPEC_FILES; do
   if [ ! -f "$BUILD_DIR/$f" ] || ! cmp -s "$SCRIPT_DIR/$f" "$BUILD_DIR/$f"; then
     cp "$SCRIPT_DIR/$f" "$BUILD_DIR/$f"

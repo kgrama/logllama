@@ -1738,10 +1738,8 @@ static inline void ptlf_rope_apply_head_simd(
             ptlf_p16_mul_vec(ys, phx + half, ang_s, (size_t)half);
             ptlf_p16_mul_vec(xs, phx, ang_s, (size_t)half);
             ptlf_p16_mul_vec(yc, phx + half, ang_c, (size_t)half);
-            for (int j = 0; j < half; ++j) {
-                phd[j] = p16_sub(xc[j], ys[j]);
-                phd[j + half] = p16_add(xs[j], yc[j]);
-            }
+            ptlf_p16_sub_vec(phd, xc, ys, (size_t)half);
+            ptlf_p16_add_vec(phd + half, xs, yc, (size_t)half);
         } else {
             for (int j = 0; j < half; ++j) {
                 uint16_t c = ang_c[j];
@@ -2459,9 +2457,7 @@ static inline void ptlf_graph_moe_bias_add_op(struct ggml_tensor * dst, const st
         const uint16_t * bx = (bias + (((size_t)(e)) * n));
         const uint16_t * sx = (px + (s * n));
         uint16_t * dx = (pd + (s * n));
-        for (size_t i = 0; (i < n); (++i)) {
-            dx[i] = p16_add(sx[i], bx[i]);
-        }
+        ptlf_p16_add_vec(dx, sx, bx, n);
     }
 }
 static inline struct ggml_tensor * ptlf_graph_moe_bias_add(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * ids, const uint16_t * bias) {
@@ -3138,9 +3134,8 @@ static inline void ptlf_graph_add_scale_inv_sqrt2_op(struct ggml_tensor * dst, c
     const uint16_t * pa = ((const uint16_t *)(a->data));
     const uint16_t * pb = ((const uint16_t *)(b->data));
     uint16_t * pd = ((uint16_t *)(dst->data));
-    for (size_t i = i0; (i < i1); (++i)) {
-        pd[i] = p16_mul(p16_add(pa[i], pb[i]), inv_sq2);
-    }
+    ptlf_p16_add_vec(pd + i0, pa + i0, pb + i0, i1 - i0);
+    ptlf_p16_mul_scalar_vec(pd + i0, pd + i0, inv_sq2, i1 - i0);
 }
 static inline struct ggml_tensor * ptlf_graph_add_scale_inv_sqrt2(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {
     ptlf_graph_check(a);

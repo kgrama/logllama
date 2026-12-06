@@ -852,6 +852,16 @@ PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_sign_s16(ptlf_isa_v16_t a, ptlf_isa_v16
 #define ptlf_isa_v16_slli(a, n) _mm512_slli_epi16((a), (n))
 #define ptlf_isa_v16_srli(a, n) _mm512_srli_epi16((a), (n))
 PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm512_movm_epi16(_mm512_cmpeq_epi16_mask(a, b)); }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_tbl(ptlf_isa_v16_t diff, const int32_t * tbl) {
+  ptlf_isa_v16_t cl = _mm512_min_epu16(diff, _mm512_set1_epi16(2825));
+  __m512i idx_lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(cl));
+  __m512i idx_hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(cl, 1));
+  __m256i v_lo = _mm512_cvtepi32_epi16(_mm512_i32gather_epi32(idx_lo, tbl, 4));
+  __m256i v_hi = _mm512_cvtepi32_epi16(_mm512_i32gather_epi32(idx_hi, tbl, 4));
+  return _mm512_inserti64x4(_mm512_castsi256_si512(v_lo), v_hi, 1);
+}
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1p(ptlf_isa_v16_t diff) { return ptlf_isa_v16_lut_tbl(diff, ptlf_ext_tbl_p16_log1p_lut_vals); }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1m(ptlf_isa_v16_t diff) { return ptlf_isa_v16_lut_tbl(diff, ptlf_ext_tbl_p16_log1m_lut_vals); }
 PTLF_FINLINE uint16_t ptlf_isa_v16_hmax_u16(ptlf_isa_v16_t v) {
   __m256i v256 = _mm256_max_epu16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
   __m128i mx = _mm_max_epu16(_mm256_castsi256_si128(v256), _mm256_extracti128_si256(v256, 1));
@@ -913,6 +923,16 @@ PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_sign_s16(ptlf_isa_v16_t a, ptlf_isa_v16
 #define ptlf_isa_v16_slli(a, n) _mm256_slli_epi16((a), (n))
 #define ptlf_isa_v16_srli(a, n) _mm256_srli_epi16((a), (n))
 PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return _mm256_cmpeq_epi16(a, b); }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_tbl(ptlf_isa_v16_t diff, const int32_t * tbl) {
+  ptlf_isa_v16_t cl = _mm256_min_epu16(diff, _mm256_set1_epi16(2825));
+  __m256i idx_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(cl));
+  __m256i idx_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(cl, 1));
+  __m256i v_lo = _mm256_i32gather_epi32(tbl, idx_lo, 4);
+  __m256i v_hi = _mm256_i32gather_epi32(tbl, idx_hi, 4);
+  return _mm256_permute4x64_epi64(_mm256_packus_epi32(v_lo, v_hi), 216);
+}
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1p(ptlf_isa_v16_t diff) { return ptlf_isa_v16_lut_tbl(diff, ptlf_ext_tbl_p16_log1p_lut_vals); }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1m(ptlf_isa_v16_t diff) { return ptlf_isa_v16_lut_tbl(diff, ptlf_ext_tbl_p16_log1m_lut_vals); }
 PTLF_FINLINE uint16_t ptlf_isa_v16_hmax_u16(ptlf_isa_v16_t v) {
   __m128i mx = _mm_max_epu16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
   mx = _mm_max_epu16(mx, _mm_shuffle_epi32(mx, 78));
@@ -986,6 +1006,14 @@ PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_sign_s16(ptlf_isa_v16_t a, ptlf_isa_v16
 #define ptlf_isa_v16_slli(a, n) vshlq_n_u16((a), (n))
 #define ptlf_isa_v16_srli(a, n) vshrq_n_u16((a), (n))
 PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return vceqq_u16(a, b); }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_tbl(ptlf_isa_v16_t diff, const int32_t * tbl) {
+  uint16_t idx[8], out[8];
+  vst1q_u16(idx, vminq_u16(diff, vdupq_n_u16(2825)));
+  for (int i = 0; i < 8; ++i) out[i] = (uint16_t)tbl[idx[i]];
+  return vld1q_u16(out);
+}
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1p(ptlf_isa_v16_t diff) { return ptlf_isa_v16_lut_tbl(diff, ptlf_ext_tbl_p16_log1p_lut_vals); }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1m(ptlf_isa_v16_t diff) { return ptlf_isa_v16_lut_tbl(diff, ptlf_ext_tbl_p16_log1m_lut_vals); }
 PTLF_FINLINE uint16_t ptlf_isa_v16_hmax_u16(ptlf_isa_v16_t v) {
 #if defined(__aarch64__)
   return vmaxvq_u16(v);
@@ -1048,6 +1076,8 @@ PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_sign_s16(ptlf_isa_v16_t a, ptlf_isa_v16
 #define ptlf_isa_v16_slli(a, n) ((uint16_t)(((uint32_t)(a) << (unsigned)(n)) & 0xffffu))
 #define ptlf_isa_v16_srli(a, n) ((uint16_t)((uint32_t)(a) >> (unsigned)(n)))
 PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_cmpeq(ptlf_isa_v16_t a, ptlf_isa_v16_t b) { return a == b ? (uint16_t)0xffffu : (uint16_t)0; }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1p(ptlf_isa_v16_t diff) { return (uint16_t)ptlf_ext_tbl_p16_log1p_lut_vals[diff < 2825u ? diff : 2825u]; }
+PTLF_FINLINE ptlf_isa_v16_t ptlf_isa_v16_lut_log1m(ptlf_isa_v16_t diff) { return (uint16_t)ptlf_ext_tbl_p16_log1m_lut_vals[diff < 2825u ? diff : 2825u]; }
 PTLF_FINLINE uint16_t ptlf_isa_v16_hmax_u16(ptlf_isa_v16_t v) { return v; }
 
 PTLF_FINLINE ptlf_isa_v32_t ptlf_isa_v32_loadu(const int32_t * p) { return *p; }
