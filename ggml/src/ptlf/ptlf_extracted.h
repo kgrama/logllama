@@ -515,38 +515,6 @@ PTLF_FINLINE int32_t ptlf_ext_m32_mixed_rel_prod(int32_t b_w, int32_t b_a, ptlf_
   return (nz * signed_v);
 }
 
-PTLF_FINLINE int32_t ptlf_ext_m9_BPW(void) {
-  return INT32_C(9);
-}
-
-PTLF_FINLINE int32_t ptlf_ext_m9_WORDS_PER_BLK(void) {
-  return INT32_C(11);
-}
-
-PTLF_FINLINE int32_t ptlf_ext_repack_blk_idx(int32_t n_rows4, int32_t nb, int32_t r, int32_t b) {
-  if (r < n_rows4) {
-    return ((((ptlf_ext_asr(r, INT32_C(2)) * nb) + b) * INT32_C(4)) + (r & INT32_C(3)));
-  } else {
-    return (((n_rows4 * nb) + ((r - n_rows4) * nb)) + b);
-  }
-}
-
-PTLF_FINLINE int32_t ptlf_ext_select_corr_k(int enable_corr, int32_t b) {
-  if (!(enable_corr)) {
-    return INT32_C(0);
-  } else {
-    if (b <= INT32_C(3)) {
-      return INT32_C(4);
-    } else {
-      if (b <= INT32_C(5)) {
-        return INT32_C(2);
-      } else {
-        return INT32_C(0);
-      }
-    }
-  }
-}
-
 PTLF_FINLINE int32_t ptlf_ext_p16_LOG1P_LUT_N(void) {
   return INT32_C(2826);
 }
@@ -1619,10 +1587,14 @@ PTLF_FINLINE int32_t ptlf_ext_clamp_odd_bpw(int32_t b) {
 }
 
 PTLF_FINLINE int32_t ptlf_ext_ptlf_select_bpw_z(int32_t b_user, int32_t rank, int32_t role) {
-  if ((!((rank == INT32_C(2)))) || (!((role == INT32_C(7))))) {
-    return INT32_C(9);
+  if ((rank == INT32_C(2)) && (role == INT32_C(5))) {
+    return INT32_C(7);
   } else {
-    return ptlf_ext_clamp_odd_bpw(b_user);
+    if ((!((rank == INT32_C(2)))) || (!((role == INT32_C(7))))) {
+      return INT32_C(9);
+    } else {
+      return ptlf_ext_clamp_odd_bpw(b_user);
+    }
   }
 }
 
@@ -2033,6 +2005,244 @@ PTLF_FINLINE int32_t ptlf_ext_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int
       const int32_t e2 = ptlf_ext_m_msb32(mag);
       const int32_t s_norm = (((e2 <= INT32_C(22))) ? (ptlf_ext_lsl(mag, (INT32_C(22) - e2))) : (ptlf_ext_asr((mag + ptlf_ext_lsl(INT32_C(1), (e2 - INT32_C(23)))), (e2 - INT32_C(22)))));
       return ptlf_ext_m_q8_encode_norm_r(neg, r_bias, ((e2 + sh_tot) - INT32_C(9)), s_norm);
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_G4_TWO(void) {
+  return INT32_C(16675);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_G4_HALF(void) {
+  return INT32_C(16093);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_G4_SQRT_2_PI(void) {
+  return INT32_C(16289);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_G4_GELU_C(void) {
+  return INT32_C(15079);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_layer_rope_n_rot(int32_t n_rot, int32_t head_dim) {
+  if ((INT32_C(0) < n_rot) && (n_rot <= head_dim)) {
+    return n_rot;
+  } else {
+    return head_dim;
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_attn_ctx_end(int non_causal, int32_t pos, int32_t seq_len) {
+  if (non_causal) {
+    if (seq_len <= INT32_C(1)) {
+      return INT32_C(0);
+    } else {
+      return (seq_len - INT32_C(1));
+    }
+  } else {
+    return pos;
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_tanh_z(int32_t x) {
+  return ptlf_ext_p16_sub_z(ptlf_ext_p16_mul_z(ptlf_ext_p16_G4_TWO(), ptlf_ext_p16_sig_z(ptlf_ext_p16_mul_z(ptlf_ext_p16_G4_TWO(), x))), ptlf_ext_oNE16());
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_gelu_tanh_z(int32_t x) {
+  const int32_t x3 = ptlf_ext_p16_mul_z(x, ptlf_ext_p16_mul_z(x, x));
+  const int32_t inner = ptlf_ext_p16_mul_z(ptlf_ext_p16_G4_SQRT_2_PI(), ptlf_ext_p16_add_z(x, ptlf_ext_p16_mul_z(ptlf_ext_p16_G4_GELU_C(), x3)));
+  return ptlf_ext_p16_mul_z(ptlf_ext_p16_G4_HALF(), ptlf_ext_p16_mul_z(x, ptlf_ext_p16_add_z(ptlf_ext_oNE16(), ptlf_ext_p16_tanh_z(inner))));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_geglu_z(int32_t gate, int32_t up) {
+  return ptlf_ext_p16_mul_z(ptlf_ext_p16_gelu_tanh_z(gate), up);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_softcap_z(int32_t cap, int32_t x) {
+  return ptlf_ext_p16_mul_z(cap, ptlf_ext_p16_tanh_z(ptlf_ext_p16_div_z(x, cap)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_attn_sh_v(int32_t n_ctx) {
+  if (n_ctx <= INT32_C(64)) {
+    return INT32_C(0);
+  } else {
+    if (n_ctx <= INT32_C(1024)) {
+      return INT32_C(4);
+    } else {
+      return INT32_C(8);
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_ptlf_rope_is_split(int32_t rope_type) {
+  return (((rope_type == INT32_C(2)) || (rope_type == INT32_C(8))) || (rope_type == INT32_C(40)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_altup_correct_elem(int32_t pr_s, int32_t pr_act, int32_t ac, int32_t coef) {
+  return ptlf_ext_p16_add_z(pr_s, ptlf_ext_p16_mul_z(ptlf_ext_p16_sub_z(ac, pr_act), coef));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m9_BPW(void) {
+  return INT32_C(9);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_m9_WORDS_PER_BLK(void) {
+  return INT32_C(11);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_repack_blk_idx(int32_t n_rows4, int32_t nb, int32_t r, int32_t b) {
+  if (r < n_rows4) {
+    return ((((ptlf_ext_asr(r, INT32_C(2)) * nb) + b) * INT32_C(4)) + (r & INT32_C(3)));
+  } else {
+    return (((n_rows4 * nb) + ((r - n_rows4) * nb)) + b);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_select_corr_k(int enable_corr, int32_t b) {
+  if (!(enable_corr)) {
+    return INT32_C(0);
+  } else {
+    if (b <= INT32_C(3)) {
+      return INT32_C(4);
+    } else {
+      if (b <= INT32_C(5)) {
+        return INT32_C(2);
+      } else {
+        return INT32_C(0);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_loader_use_geglu(int32_t arch_id, int has_ple_or_altup) {
+  return (((arch_id == INT32_C(1)) || (arch_id == INT32_C(2))) || has_ple_or_altup);
+}
+
+PTLF_FINLINE int ptlf_ext_loader_use_reglu(int32_t arch_id) {
+  return (arch_id == INT32_C(3));
+}
+
+PTLF_FINLINE int ptlf_ext_loader_use_v_norm(int32_t arch_id) {
+  return (arch_id == INT32_C(2));
+}
+
+PTLF_FINLINE int ptlf_ext_loader_moe_pre_attn_router(int32_t arch_id) {
+  return (arch_id == INT32_C(3));
+}
+
+PTLF_FINLINE int ptlf_ext_loader_moe_norm_weights(int32_t arch_id, int expert_weights_norm, int has_gate_inp_b, int has_gate_inp_s) {
+  return (expert_weights_norm || (has_gate_inp_b || (has_gate_inp_s || (arch_id == INT32_C(4)))));
+}
+
+PTLF_FINLINE int ptlf_ext_loader_attn_scale_is_one(int32_t arch_id, int has_altup) {
+  return ((arch_id == INT32_C(2)) || has_altup);
+}
+
+PTLF_FINLINE int ptlf_ext_loader_embd_scale_enabled(int32_t arch_id, int has_ple_or_altup) {
+  return (((arch_id == INT32_C(1)) || (arch_id == INT32_C(2))) || has_ple_or_altup);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_loader_kv_src_layer(int has_kv, int32_t kv_src, int32_t l) {
+  if ((!(has_kv)) && ((INT32_C(0) <= kv_src) && (kv_src < l))) {
+    return kv_src;
+  } else {
+    return INT32_C(-1);
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_loader_can_left_rot(int has_ple_or_altup, int has_post_norm, int has_laurel, int has_out_scale, int embd_div32) {
+  return ((!(has_ple_or_altup)) && ((!(has_post_norm)) && ((!(has_laurel)) && ((!(has_out_scale)) && embd_div32))));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_loader_router_gamma_sel(int moe_pre_attn, int has_gate_inp_s, int has_pre_norm_2) {
+  if (moe_pre_attn) {
+    return INT32_C(0);
+  } else {
+    if (has_gate_inp_s) {
+      return INT32_C(3);
+    } else {
+      if (has_pre_norm_2) {
+        return INT32_C(2);
+      } else {
+        return INT32_C(1);
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_loader_classify_role(int32_t n_dims, int32_t mask) {
+  if (!((n_dims == INT32_C(2)))) {
+    if (n_dims == INT32_C(1)) {
+      return INT32_C(0);
+    } else {
+      return INT32_C(1);
+    }
+  } else {
+    if (!(((mask & INT32_C(1)) == INT32_C(0)))) {
+      return INT32_C(0);
+    } else {
+      if (!(((mask & INT32_C(2)) == INT32_C(0)))) {
+        return INT32_C(2);
+      } else {
+        if (!(((mask & INT32_C(4)) == INT32_C(0)))) {
+          return INT32_C(3);
+        } else {
+          if (!(((mask & INT32_C(8)) == INT32_C(0)))) {
+            return INT32_C(4);
+          } else {
+            if (!(((mask & INT32_C(16)) == INT32_C(0)))) {
+              return INT32_C(5);
+            } else {
+              if (!(((mask & INT32_C(32)) == INT32_C(0)))) {
+                return INT32_C(6);
+              } else {
+                return INT32_C(7);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_loader_pack_mode(int32_t b, int32_t corr_k, int32_t has_amx_or_vnni, int32_t n_rows, int32_t nb) {
+  if ((n_rows <= INT32_C(0)) || (nb <= INT32_C(0))) {
+    return INT32_C(0);
+  } else {
+    if ((b == INT32_C(7)) && ((!((has_amx_or_vnni == INT32_C(0)))) && ((INT32_C(16) <= n_rows) && ((n_rows & INT32_C(15)) == INT32_C(0))))) {
+      return INT32_C(3);
+    } else {
+      if ((INT32_C(9) <= b) && (corr_k == INT32_C(0))) {
+        return INT32_C(1);
+      } else {
+        if ((b == INT32_C(7)) && (corr_k == INT32_C(0))) {
+          return INT32_C(2);
+        } else {
+          return INT32_C(0);
+        }
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_loader_swar2_guard(int32_t b) {
+  if (b <= INT32_C(2)) {
+    return INT32_C(11);
+  } else {
+    return INT32_C(12);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_loader_corr_pre_sh(int32_t nb_pow2) {
+  if (nb_pow2 <= INT32_C(32)) {
+    return INT32_C(0);
+  } else {
+    if (nb_pow2 <= INT32_C(512)) {
+      return INT32_C(4);
+    } else {
+      return INT32_C(8);
     }
   }
 }
@@ -3092,6 +3302,300 @@ PTLF_FINLINE int32_t ptlf_ext_ptlf_rung_step_z(int32_t w, int32_t g, int32_t del
       }
     }
   }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_bitpos(int32_t p) {
+  return ((ptlf_ext_zmod(p, INT32_C(4)) * INT32_C(8)) + ptlf_ext_zdiv(p, INT32_C(4)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_lane_weight(int32_t sign, int32_t keep, int32_t p) {
+  const int32_t bp = ptlf_ext_oracle_bitpos(p);
+  if (ptlf_ext_testbit(keep, bp)) {
+    if (ptlf_ext_testbit(sign, bp)) {
+      return INT32_C(-1);
+    } else {
+      return INT32_C(1);
+    }
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_block_dot_step(int32_t sign, int32_t keep, int32_t p, int32_t a, int32_t acc) {
+  const int32_t w = ptlf_ext_oracle_lane_weight(sign, keep, p);
+  if (w == INT32_C(0)) {
+    return acc;
+  } else {
+    if (w < INT32_C(0)) {
+      return (acc - a);
+    } else {
+      return (acc + a);
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_keep_p16(int32_t code, int32_t max_r, int32_t thresh_r) {
+  const int32_t r = ptlf_ext_code_r(code);
+  return ((INT32_C(0) < r) && ((max_r - thresh_r) <= r));
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_sign_p16(int32_t _eta0) {
+  return ptlf_ext_code_neg(_eta0);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_c255_clamp(int32_t v) {
+  if (v < INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    if (INT32_C(255) < v) {
+      return INT32_C(255);
+    } else {
+      return v;
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_keep_i8(int32_t w, int32_t max_abs) {
+  const int32_t aw = ptlf_ext_abs(w);
+  return ((INT32_C(0) < aw) && (max_abs <= (INT32_C(2) * aw)));
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_sign_i8(int32_t w) {
+  return (w < INT32_C(0));
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_role_enabled(int32_t role_id) {
+  return (((role_id == INT32_C(2)) || (role_id == INT32_C(3))) || (role_id == INT32_C(5)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_lmhead_verify_bpw(void) {
+  return INT32_C(7);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_peel_bpw(void) {
+  return INT32_C(3);
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_should_refresh(int32_t refresh_period, int32_t step_idx) {
+  if (refresh_period <= INT32_C(1)) {
+    return 1;
+  } else {
+    return (ptlf_ext_zmod(step_idx, refresh_period) == INT32_C(0));
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_select_k(int32_t n_rows, int32_t k_frac_q8, int32_t min_k, int32_t max_k) {
+  if (n_rows <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    const int32_t raw = ptlf_ext_zdiv((n_rows * k_frac_q8), INT32_C(256));
+    const int32_t lo = (((raw < min_k)) ? (min_k) : (raw));
+    const int32_t hi = (((max_k < lo)) ? (max_k) : (lo));
+    if (n_rows < hi) {
+      return n_rows;
+    } else {
+      return hi;
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_ptlf_diff_verify_tok(int32_t _eta0, int32_t _eta1) {
+  return (_eta0 == _eta1);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_diff_advance(int32_t _eta0, int32_t _eta1) {
+  return (_eta0 + _eta1);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_reglu_z(int32_t gate, int32_t up) {
+  return ptlf_ext_p16_mul_z(ptlf_ext_p16_relu(gate), up);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_block_scale_q16(int32_t w_rel, int32_t x_rel) {
+  return ptlf_ext_asr((w_rel * x_rel), INT32_C(16));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_block_accum(int32_t total, int32_t bdot, int32_t sc_blk) {
+  return (total + ptlf_ext_asr((bdot * sc_blk), INT32_C(6)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_c255_from_kept(int32_t kept_sum, int32_t kept_cnt) {
+  if (kept_cnt <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    return ptlf_ext_oracle_c255_clamp(ptlf_ext_zdiv((kept_sum * INT32_C(2)), kept_cnt));
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_floor_p16(void) {
+  return INT32_C(50688);
+}
+
+PTLF_FINLINE int ptlf_ext_oracle_should_replace_min(int32_t score, int32_t min_val) {
+  return (min_val < score);
+}
+
+PTLF_FINLINE int ptlf_ext_ptlf_diff_cache_hit_check(int32_t pos, int32_t expected_pos, int32_t tok, int32_t expected_tok) {
+  return ((pos == expected_pos) && ptlf_ext_ptlf_diff_verify_tok(expected_tok, tok));
+}
+
+PTLF_FINLINE int ptlf_ext_ptlf_altup_is_active_stream(int32_t _eta0, int32_t _eta1) {
+  return (_eta0 == _eta1);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_moe_route_prob(int use_sigmoid, int32_t logit_p16, int32_t softmax_p16) {
+  if (use_sigmoid) {
+    return ptlf_ext_p16_sig_z(logit_p16);
+  } else {
+    return softmax_p16;
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_bitpos_id(int32_t p) {
+  return p;
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_lane_weight_id(int32_t sign, int32_t keep, int32_t p) {
+  if (ptlf_ext_testbit(keep, p)) {
+    if (ptlf_ext_testbit(sign, p)) {
+      return INT32_C(-1);
+    } else {
+      return INT32_C(1);
+    }
+  } else {
+    return INT32_C(0);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_heap_parent(int32_t i) {
+  return ptlf_ext_zdiv((i - INT32_C(1)), INT32_C(2));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_heap_left(int32_t i) {
+  return ((INT32_C(2) * i) + INT32_C(1));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_heap_right(int32_t i) {
+  return ((INT32_C(2) * i) + INT32_C(2));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_tile4_id(int32_t r) {
+  return ptlf_ext_asr(r, INT32_C(2));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_tile4_base(int32_t tid) {
+  return ptlf_ext_lsl(tid, INT32_C(2));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_diff_clamp_block_len(int32_t n0) {
+  if (n0 < INT32_C(1)) {
+    return INT32_C(1);
+  } else {
+    if (INT32_C(64) < n0) {
+      return INT32_C(64);
+    } else {
+      return n0;
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_diff_rem_budget(int32_t block_len, int32_t n_committed, int32_t n_pred) {
+  const int32_t rem = (block_len - n_committed);
+  if (rem <= INT32_C(0)) {
+    return INT32_C(0);
+  } else {
+    if (n_pred <= INT32_C(0)) {
+      return INT32_C(0);
+    } else {
+      if (n_pred < rem) {
+        return n_pred;
+      } else {
+        return rem;
+      }
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_ptlf_diff_cache_can_serve(int32_t block_len, int32_t cursor, int32_t n_valid) {
+  return ((INT32_C(0) < block_len) && (cursor < n_valid));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_diff_cache_store_count(int32_t block_len, int32_t count) {
+  if ((block_len <= INT32_C(0)) || (count <= INT32_C(0))) {
+    return INT32_C(0);
+  } else {
+    if (block_len < count) {
+      return block_len;
+    } else {
+      return count;
+    }
+  }
+}
+
+PTLF_FINLINE int ptlf_ext_ptlf_diff_should_reset_block(int32_t n_committed, int32_t block_len) {
+  return (block_len <= n_committed);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_ptlf_moe_norm_weight_elem(int32_t w, int32_t sum_w) {
+  if (ptlf_ext_code_r(sum_w) == INT32_C(0)) {
+    return w;
+  } else {
+    return ptlf_ext_p16_div_z(w, sum_w);
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_p16_swiglu_clamped_z(int32_t g, int32_t u, int32_t alpha, int32_t limit) {
+  const int32_t g_c = ((ptlf_ext_p16_le_signed(g, limit)) ? (g) : (limit));
+  const int32_t neg_lim = ptlf_ext_p16_neg(limit);
+  const int32_t u_c = ((ptlf_ext_p16_le_signed(u, limit)) ? (((ptlf_ext_p16_le_signed(neg_lim, u)) ? (u) : (neg_lim))) : (limit));
+  return ptlf_ext_p16_mul_z(ptlf_ext_p16_mul_z(g_c, ptlf_ext_p16_sig_z(ptlf_ext_p16_mul_z(alpha, g_c))), ptlf_ext_p16_add_z(u_c, ptlf_ext_bIAS16()));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_quant_act_p16_elem(int32_t code, int32_t max_r) {
+  const int32_t cr = ptlf_ext_code_r(code);
+  if ((cr <= INT32_C(0)) || (INT32_C(1792) <= (max_r - cr))) {
+    return INT32_C(0);
+  } else {
+    const int32_t sh = ptlf_ext_asr((max_r - cr), INT32_C(8));
+    const int32_t mag = ptlf_ext_min(INT32_C(127), ptlf_ext_asr(INT32_C(127), sh));
+    if (ptlf_ext_code_neg(code)) {
+      return (-(mag));
+    } else {
+      return mag;
+    }
+  }
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_pack_p16_cal_elem(int32_t delta) {
+  return ptlf_ext_oracle_c255_clamp((INT32_C(255) - ptlf_ext_asr(delta, INT32_C(1))));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_oracle_phase_a_p16_accum(int32_t total, int32_t bdot, int32_t c255) {
+  return (total + ptlf_ext_asr((bdot * c255), INT32_C(8)));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dn_conv_mac_p16(int32_t acc, int32_t x, int32_t w) {
+  return ptlf_ext_p16_add_z(acc, ptlf_ext_p16_mul_z(x, w));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dn_beta_p16(int32_t _eta0) {
+  return ptlf_ext_p16_sig_z(_eta0);
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dn_decay_p16(int32_t alpha_p16, int32_t dt_bias_p16, int32_t ssm_a_p16) {
+  return ptlf_ext_p16_exp_z(ptlf_ext_p16_mul_z(ssm_a_p16, ptlf_ext_p16_softplus_z(ptlf_ext_p16_add_z(alpha_p16, dt_bias_p16))));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dn_delta_err_p16(int32_t beta, int32_t v_target, int32_t v_pred) {
+  return ptlf_ext_p16_mul_z(beta, ptlf_ext_p16_sub_z(v_target, v_pred));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dn_state_update_p16(int32_t s_decayed, int32_t k_i, int32_t delta_j) {
+  return ptlf_ext_p16_add_z(s_decayed, ptlf_ext_p16_mul_z(k_i, delta_j));
+}
+
+PTLF_FINLINE int32_t ptlf_ext_dn_out_gate_p16(int32_t yn, int32_t z_j) {
+  return ptlf_ext_p16_mul_z(yn, ptlf_ext_p16_silu_z(z_j));
 }
 
 #endif /* PTLF_EXTRACTED_H */

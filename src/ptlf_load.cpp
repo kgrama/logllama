@@ -6,6 +6,8 @@
 #include "llama-graph.h"
 #include "../ggml/src/ptlf/ptlf_graph.h"
 #include "../ggml/src/ptlf/ptlf_loader.h"
+#include "../ggml/src/ptlf/ptlf_oracle.h"
+#include "../ggml/src/ptlf/ptlf_diffusion.h"
 
 #include <cstdlib>
 #include <cstdint>
@@ -53,7 +55,7 @@ static inline const uint16_t * ptlf_load_1d_p16(const struct ggml_tensor * t) {
 static inline ptlf_native_tensor_t ptlf_wrap_native_2d(const struct ggml_tensor * t) {
     ptlf_native_tensor_t out = { nullptr, 0, 0 };
     if (t) {
-        out.data   = (const uint16_t *) t->data;
+        out.data   = ptlf_load_1d_p16(t);
         out.n_rows = (size_t) t->ne[1];
         out.n_cols = (size_t) t->ne[0];
     }
@@ -63,7 +65,7 @@ static inline ptlf_native_tensor_t ptlf_wrap_native_2d(const struct ggml_tensor 
 static inline ptlf_moe_native_tensor_t ptlf_wrap_native_3d(const struct ggml_tensor * t) {
     ptlf_moe_native_tensor_t out = { nullptr, 0, 0, 0 };
     if (t) {
-        out.data      = (const uint16_t *) t->data;
+        out.data      = ptlf_load_1d_p16(t);
         out.n_cols    = (size_t) t->ne[0];
         out.n_rows    = (size_t) t->ne[1];
         out.n_experts = (size_t) t->ne[2];
@@ -80,7 +82,12 @@ static inline void ptlf_pack_ggml_3d_gamma(int B_user, const char * name, const 
 
 static inline void ptlf_pack_ggml_2d_gamma(int B_user, const char * name, const struct ggml_tensor * t, const uint16_t * gamma, ptlf_quant_tensor_t * out) {
     if (!t || !t->data) return;
-    ptlf_pack_tensor_from_ptlf16_gamma(B_user, 2, name, (const uint16_t *) t->data, gamma, (size_t) t->ne[1], (size_t) t->ne[0], out);
+    const uint16_t * p16 = ptlf_load_1d_p16(t);
+    if (!p16) return;
+    ptlf_pack_tensor_from_ptlf16_gamma(B_user, 2, name, p16, gamma, (size_t) t->ne[1], (size_t) t->ne[0], out);
+    if (t->type != GGML_TYPE_PTLF16) {
+        free((void *) p16);
+    }
 }
 
 static inline void ptlf_pack_ggml_2d(int B_user, const char * name, const struct ggml_tensor * t, ptlf_quant_tensor_t * out) {
@@ -100,6 +107,17 @@ static inline std::unordered_map<const void *, ptlf_packed_model_t *> & ptlf_mod
 static inline std::mutex & ptlf_model_registry_mutex() {
     static std::mutex mtx;
     return mtx;
+}
+
+static inline int32_t ptlf_arch_id(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_GEMMA2:
+        case LLM_ARCH_GEMMA3:       return 1;
+        case LLM_ARCH_GEMMA4:       return 2;
+        case LLM_ARCH_SMALLTHINKER: return 3;
+        case LLM_ARCH_QWEN3MOE:     return 4;
+        default:                    return 0;
+    }
 }
 
 void * ptlf_get_or_init_packed_model(const llama_model & model) {
@@ -160,11 +178,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                     pm->sin_qtr[i] = ptlf_encode_f64(sin((double) i * (3.14159265358979323846 / 2048.0)));
                 }
             }
-            const bool is_gemma  = (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_GEMMA3 || model.arch == LLM_ARCH_GEMMA2);
-            const bool has_ple_or_altup = (model.per_layer_tok_embd != nullptr || model.altup_proj != nullptr);
+            const int32_t arch_id = ptlf_arch_id(model.arch);
+            const int has_altup = (model.altup_proj != nullptr) ? 1 : 0;
+            const int has_ple_or_altup = (model.per_layer_tok_embd != nullptr || model.altup_proj != nullptr) ? 1 : 0;
             pm->eps_p16    = ptlf_encode_f64((double) model.hparams.f_norm_rms_eps);
-            pm->attn_scale = (model.arch == LLM_ARCH_GEMMA4 || model.altup_proj != nullptr) ? PTLF_ONE16 : p16_inv_sqrt_dim(pm->head_dim);
-            pm->embd_scale_p16    = (is_gemma || has_ple_or_altup) ? p16_sqrt(p16_of_pos_int(pm->n_embd)) : 0;
+            pm->attn_scale = ptlf_ext_loader_attn_scale_is_one(arch_id, has_altup) ? PTLF_ONE16 : p16_inv_sqrt_dim(pm->head_dim);
+            pm->embd_scale_p16    = ptlf_ext_loader_embd_scale_enabled(arch_id, has_ple_or_altup) ? p16_sqrt(p16_of_pos_int(pm->n_embd)) : 0;
             pm->final_softcap_p16 = (model.hparams.f_final_logit_softcapping > 0.0f) ? ptlf_encode_f64((double) model.hparams.f_final_logit_softcapping) : 0;
             pm->tok_embd    = ptlf_load_1d_p16(model.tok_embd);
             pm->output_norm = ptlf_load_1d_p16(model.output_norm);
@@ -201,10 +220,6 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 if (model.per_layer_model_proj) {
                     ptlf_pack_ggml_2d(pm->bpw_user, "per_layer_model_proj.weight", model.per_layer_model_proj, &pm->per_layer_model_proj);
                 }
-                if (model.altup_proj && model.altup_unembd_proj) {
-                    ptlf_pack_ggml_3d_gamma(pm->bpw_user, "altup_proj.weight", model.altup_proj, nullptr, &pm->altup_proj);
-                    ptlf_pack_ggml_3d_gamma(pm->bpw_user, "altup_unembd_proj.weight", model.altup_unembd_proj, nullptr, &pm->altup_unembd_proj);
-                }
                 if (!tied_output) {
                     ptlf_release_tensor_rss(out_t, model.tok_embd);
                 }
@@ -217,7 +232,8 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 dst_l.n_head_kv  = (int) model.hparams.n_head_kv(l);
                 dst_l.head_dim   = model.hparams.n_embd_head_k(l) ? (int) model.hparams.n_embd_head_k(l) : pm->head_dim;
                 dst_l.attn_scale = pm->attn_scale;
-                dst_l.kv_src_layer = (!model.hparams.has_kv(l) && (int) model.hparams.kv_source(l) < l) ? (int) model.hparams.kv_source(l) : -1;
+                dst_l.kv_src_layer = (int) ptlf_ext_loader_kv_src_layer(
+                    model.hparams.has_kv(l) ? 1 : 0, (int32_t) model.hparams.kv_source(l), (int32_t) l);
                 if (dst_l.kv_src_layer >= 0) {
                     dst_l.n_head_kv = pm->layers[dst_l.kv_src_layer].n_head_kv;
                     dst_l.head_dim  = pm->layers[dst_l.kv_src_layer].head_dim;
@@ -233,7 +249,11 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 dst_l.out_scale       = ptlf_load_1d_p16(src_l.out_scale);
                 dst_l.attn_q_norm    = ptlf_load_1d_p16(src_l.attn_q_norm);
                 dst_l.attn_k_norm    = ptlf_load_1d_p16(src_l.attn_k_norm);
-                dst_l.use_geglu      = (is_gemma || has_ple_or_altup) ? 1 : 0;
+                dst_l.use_geglu      = ptlf_ext_loader_use_geglu(arch_id, has_ple_or_altup);
+                dst_l.use_reglu      = ptlf_ext_loader_use_reglu(arch_id);
+                dst_l.use_v_norm     = ptlf_ext_loader_use_v_norm(arch_id);
+                dst_l.moe_pre_attn_router = ptlf_ext_loader_moe_pre_attn_router(arch_id);
+                dst_l.moe_use_sigmoid = (model.hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) ? 1 : 0;
                 dst_l.laurel_l_raw           = ptlf_wrap_native_2d(src_l.laurel_l);
                 dst_l.laurel_r_raw           = ptlf_wrap_native_2d(src_l.laurel_r);
                 dst_l.laurel_post_norm       = ptlf_load_1d_p16(src_l.laurel_post_norm);
@@ -292,7 +312,11 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 if (src_l.ffn_gate_exps && src_l.ffn_up_exps && src_l.ffn_down_exps && src_l.ffn_gate_inp) {
                     dst_l.n_expert         = (int) src_l.ffn_gate_exps->ne[2];
                     dst_l.n_expert_used    = (int) model.hparams.n_expert_used(l);
-                    dst_l.moe_norm_weights = (model.hparams.expert_weights_norm || src_l.ffn_gate_inp_b != nullptr || src_l.ffn_gate_inp_s != nullptr || model.arch == LLM_ARCH_QWEN3MOE) ? 1 : 0;
+                    dst_l.moe_norm_weights = ptlf_ext_loader_moe_norm_weights(
+                        arch_id,
+                        model.hparams.expert_weights_norm ? 1 : 0,
+                        src_l.ffn_gate_inp_b != nullptr ? 1 : 0,
+                        src_l.ffn_gate_inp_s != nullptr ? 1 : 0);
                     dst_l.ffn_gate_inp_b   = ptlf_load_1d_p16(src_l.ffn_gate_inp_b);
                     dst_l.w_gate_exps_b    = ptlf_load_1d_p16(src_l.ffn_gate_exps_b);
                     dst_l.w_up_exps_b      = ptlf_load_1d_p16(src_l.ffn_up_exps_b);
@@ -341,7 +365,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_k.weight", src_l.wk, dst_l.attn_norm, &dst_l.wk);
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_v.weight", wv_t,     dst_l.attn_norm, &dst_l.wv);
                         }
-                        const bool can_left_rot_wo = (!has_ple_or_altup && !dst_l.attn_post_norm && !dst_l.laurel_l_raw.data && !dst_l.out_scale && (pm->n_embd % 32 == 0));
+                        const int can_left_rot_wo = ptlf_ext_loader_can_left_rot(
+                            has_ple_or_altup,
+                            dst_l.attn_post_norm != nullptr ? 1 : 0,
+                            dst_l.laurel_l_raw.data != nullptr ? 1 : 0,
+                            dst_l.out_scale != nullptr ? 1 : 0,
+                            (pm->n_embd % 32 == 0) ? 1 : 0);
                         if (can_left_rot_wo) {
                             ptlf_pack_ggml_2d_left_rot(pm->bpw_user, "attn_output.weight", src_l.wo, &dst_l.wo);
                         } else {
@@ -350,7 +379,14 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                     }
                     if (dst_l.n_expert > 0) {
                         const uint16_t * moe_norm = dst_l.ffn_pre_norm_2 ? dst_l.ffn_pre_norm_2 : dst_l.ffn_norm;
-                        const uint16_t * router_gamma = dst_l.ffn_gate_inp_s ? dst_l.ffn_gate_inp_s : moe_norm;
+                        const int32_t rg_sel = ptlf_ext_loader_router_gamma_sel(
+                            dst_l.moe_pre_attn_router != 0 ? 1 : 0,
+                            dst_l.ffn_gate_inp_s != nullptr ? 1 : 0,
+                            dst_l.ffn_pre_norm_2 != nullptr ? 1 : 0);
+                        const uint16_t * router_gamma =
+                            (rg_sel == 3) ? dst_l.ffn_gate_inp_s :
+                            (rg_sel == 2) ? dst_l.ffn_pre_norm_2 :
+                            (rg_sel == 1) ? dst_l.ffn_norm : nullptr;
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate_inp.weight", src_l.ffn_gate_inp, router_gamma, &dst_l.ffn_gate_inp);
                         ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_gate_exps.weight", src_l.ffn_gate_exps, moe_norm, &dst_l.w_gate_exps);
                         ptlf_pack_ggml_3d_gamma(pm->bpw_user, "ffn_up_exps.weight",   src_l.ffn_up_exps,   moe_norm, &dst_l.w_up_exps);
@@ -368,7 +404,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                     } else {
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_gate.weight", src_l.ffn_gate, dst_l.ffn_norm, &dst_l.w_gate);
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "ffn_up.weight",   src_l.ffn_up,   dst_l.ffn_norm, &dst_l.w_up);
-                        const bool can_left_rot_down = (!has_ple_or_altup && !dst_l.ffn_post_norm && !dst_l.laurel_l_raw.data && !dst_l.out_scale && (pm->n_embd % 32 == 0));
+                        const int can_left_rot_down = ptlf_ext_loader_can_left_rot(
+                            has_ple_or_altup,
+                            dst_l.ffn_post_norm != nullptr ? 1 : 0,
+                            dst_l.laurel_l_raw.data != nullptr ? 1 : 0,
+                            dst_l.out_scale != nullptr ? 1 : 0,
+                            (pm->n_embd % 32 == 0) ? 1 : 0);
                         if (can_left_rot_down) {
                             ptlf_pack_ggml_2d_left_rot(pm->bpw_user, "ffn_down.weight", src_l.ffn_down, &dst_l.w_down);
                         } else {
@@ -430,6 +471,32 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 }
             }
             reg[&model] = pm;
+            {
+                const int32_t diff_blk = ptlf_diffusion_env_block_len();
+                const int32_t ora_ref  = ptlf_oracle_env_refresh();
+                if (diff_blk > 0 || ora_ref > 0) {
+                    if (pm->output_w.raw_i8 != nullptr && pm->output_w.w_rel != nullptr) {
+                        if (ptlf_oracle_pack_m7_i8(pm->output_w.raw_i8, pm->output_w.w_rel,
+                                                   pm->output_w.n_rows, pm->output_w.n_rows4,
+                                                   pm->output_w.n_cols, PTLF_ORACLE_ROLE_HEAD,
+                                                   &pm->lmhead_oracle)) {
+                            ptlf_oracle_batch_cache_init(&pm->lmhead_oracle_cache, 256u,
+                                                         pm->output_w.n_rows, ora_ref > 0 ? ora_ref : 32);
+                            pm->lmhead_oracle_ready = 1;
+                            std::fprintf(stderr,
+                                "[ptlf-oracle] LIVE rotated-m7 LMHEAD %zux%zu (%zu blks/row, lmhead=%dbpw, peel=%dbpw, top_k=%zu, refresh=%d)\n",
+                                pm->lmhead_oracle.n_rows, pm->lmhead_oracle.n_cols, pm->lmhead_oracle.nb,
+                                (int) ptlf_ext_oracle_lmhead_verify_bpw(),
+                                (int) ptlf_ext_oracle_peel_bpw(),
+                                pm->lmhead_oracle_cache.k_budget,
+                                pm->lmhead_oracle_cache.refresh_period);
+                        }
+                    }
+                    if (diff_blk > 0) {
+                        std::fprintf(stderr, "[ptlf-diffusion] causal block_len=%d active on PTLF16 causal attention\n", diff_blk);
+                    }
+                }
+            }
         } else {
             pm = it->second;
         }
@@ -439,7 +506,12 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
 
 class llm_graph_input_ptlf_seq : public llm_graph_input_i {
 public:
-    explicit llm_graph_input_ptlf_seq(ptlf_packed_model_t * pm) : pm(pm) {}
+    explicit llm_graph_input_ptlf_seq(ptlf_packed_model_t * pm) : pm(pm) {
+        diff_blk = ptlf_diffusion_env_block_len();
+        if (diff_blk > 0) {
+            ptlf_diff_block_init(&diff_st, diff_blk, 0);
+        }
+    }
 
     void set_input(const llama_ubatch * ubatch) override {
         const size_t n = (size_t) ubatch->n_tokens;
@@ -449,6 +521,17 @@ public:
         }
         for (int l = 0; l < pm->n_layer; ++l) {
             pm->layers[l].cur_seq_ids = seq_ids.data();
+        }
+        if (diff_blk > 0 && ubatch->token) {
+            if (n == 1) {
+                int32_t tok = (int32_t) ubatch->token[0];
+                if (ptlf_ext_ptlf_diff_should_reset_block(diff_st.n_committed, diff_st.block_len) != 0) {
+                    ptlf_diff_block_init(&diff_st, diff_blk, tok);
+                }
+                ptlf_diff_block_step_verify(&diff_st, &tok, 1);
+            } else {
+                ptlf_diff_block_init(&diff_st, diff_blk, (int32_t) ubatch->token[n - 1]);
+            }
         }
     }
 
@@ -460,12 +543,19 @@ public:
 private:
     ptlf_packed_model_t * pm;
     std::vector<int32_t> seq_ids;
+    int32_t diff_blk = 0;
+    ptlf_diff_block_state_t diff_st = {};
 };
 
 ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_params & params) {
     ptlf_packed_model_t * pm = (ptlf_packed_model_t *) ptlf_get_or_init_packed_model(model);
     if (!pm) {
         return nullptr;
+    }
+
+    const int non_causal = params.cparams.causal_attn ? 0 : 1;
+    for (int l = 0; l < pm->n_layer; ++l) {
+        pm->layers[l].non_causal = non_causal;
     }
 
     auto llm = std::make_unique<llm_graph_context>(params);

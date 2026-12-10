@@ -13,7 +13,7 @@ OUT_H="$ROOT_DIR/ggml/src/ptlf/ptlf_extracted.h"
 mkdir -p "$BUILD_DIR"
 
 # Sync Rocq spec sources needed by ptlf_extract.v
-SPEC_FILES="ptlf_trib.v ptlf16.v ptlf_hadamard.v ptlf_mformats.v ptlf_quant.v ptlf_shannon.v ptlf_ops.v ptlf_kernels.v ptlf_amx_epilogue.v ptlf_graph_ffn.v ptlf_graph_attn.v ptlf_radix_kv.v ptlf_altup_ple.v ptlf_radix_kv_altup.v ptlf_loader.v ptlf_log_lut.v ptlf_pure_log.v ptlf_simd_isa.v ptlf_isa_amx.v ptlf_isa_neon_adv.v ptlf_isa_m2_bitnet.v ptlf_swar_guard.v ptlf_lmhead_tg.v ptlf_infer_cost.v ptlf_train_cost.v ptlf_stateless_train.v ptlf_train.v ptlf_train_amx_moe_ssm.v ptlf_extract.v"
+SPEC_FILES="ptlf_trib.v ptlf16.v ptlf_hadamard.v ptlf_mformats.v ptlf_quant.v ptlf_shannon.v ptlf_ops.v ptlf_kernels.v ptlf_amx_epilogue.v ptlf_graph_ffn.v ptlf_graph_attn.v ptlf_radix_kv.v ptlf_altup_ple.v ptlf_radix_kv_altup.v ptlf_log_lut.v ptlf_pure_log.v ptlf_loader.v ptlf_simd_isa.v ptlf_isa_amx.v ptlf_isa_neon_adv.v ptlf_isa_m2_bitnet.v ptlf_swar_guard.v ptlf_lmhead_tg.v ptlf_infer_cost.v ptlf_train_cost.v ptlf_stateless_train.v ptlf_train.v ptlf_train_amx_moe_ssm.v ptlf_oracle.v ptlf_extract.v"
 for f in $SPEC_FILES; do
   if [ ! -f "$BUILD_DIR/$f" ] || ! cmp -s "$SCRIPT_DIR/$f" "$BUILD_DIR/$f"; then
     cp "$SCRIPT_DIR/$f" "$BUILD_DIR/$f"
@@ -108,5 +108,10 @@ gcc -std=c99 -mavx512f -mavx512bw -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_D
 gcc -std=c99 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/include" -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_TRAIN"
 g++ -std=c++17 -mavx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/include" -I"$ROOT_DIR/ggml/src/ptlf" -x c++ "$OUT_TRAIN"
 gcc -std=c99 -mno-avx2 -Wall -Wextra -Werror -fsyntax-only -I"$ROOT_DIR/ggml/include" -I"$ROOT_DIR/ggml/src/ptlf" -x c "$OUT_TRAIN"
+
+# 6. Verify ROCm/HIP AMD GPU machine-code emission (gfx90c) if hipcc is installed
+if [ -x /opt/rocm/bin/hipcc ]; then
+  /opt/rocm/bin/hipcc -O3 -x hip --offload-arch=gfx90c -Wno-parentheses-equality -Wno-unused-value -c -I"$ROOT_DIR/ggml/src/ptlf" "$ROOT_DIR/ggml/src/ptlf/ptlf_cuda_runtime.cu" -o /tmp/ptlf_cuda_runtime_hip.o
+fi
 
 echo "OK: Rocq -> OCaml -> C99+SIMD emitted and verified: $OUT_H + $OUT_SIMD + $OUT_LEMMAS + $OUT_TV + $OUT_KSIMD + $OUT_GRAPH + $OUT_LOADER + $OUT_TRAIN"

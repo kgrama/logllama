@@ -5,7 +5,11 @@
 #include "ptlf_lemmas.h"
 #include "ptlf_cuda.cuh"
 
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_runtime.h>
+#else
 #include <cuda_runtime.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <mutex>
@@ -20,6 +24,13 @@ struct ptlf_cuda_wcache_entry {
     size_t     n_bytes;
 };
 
+struct ptlf_cuda_m7_wcache_entry {
+    int8_t  * d_raw_i8;
+    int16_t * d_w_rel;
+    int32_t * d_row_r_bias;
+    size_t    n_bytes;
+};
+
 struct ptlf_cuda_adamw_entry {
     uint16_t * d_m_scales;
     uint8_t  * d_m_qs;
@@ -31,12 +42,22 @@ struct ptlf_cuda_adamw_entry {
 
 struct ptlf_cuda_state {
     std::mutex mu;
-    std::unordered_map<const void *, ptlf_cuda_wcache_entry> wcache;
-    std::unordered_map<const void *, ptlf_cuda_adamw_entry>  acache;
+    std::unordered_map<const void *, ptlf_cuda_wcache_entry>    wcache;
+    std::unordered_map<const void *, ptlf_cuda_m7_wcache_entry> m7_wcache;
+    std::unordered_map<const void *, ptlf_cuda_adamw_entry>     acache;
     int8_t   * d_x_i8    = nullptr;
     size_t     cap_x_i8  = 0;
     uint16_t * d_x_sc    = nullptr;
     size_t     cap_x_sc  = 0;
+    int16_t  * d_m7_xrel  = nullptr;
+    size_t     cap_m7_xrel = 0;
+    int16_t  * d_m7_tokq  = nullptr;
+    size_t     cap_m7_tokq = 0;
+    uint16_t * d_m7_toknz = nullptr;
+    size_t     cap_m7_toknz = 0;
+    uint16_t * d_m7_srms  = nullptr;
+    size_t     cap_m7_srms = 0;
+    uint16_t * d_k_lut    = nullptr;
     uint16_t * d_dst     = nullptr;
     size_t     cap_dst   = 0;
     int8_t   * d_b_i8    = nullptr;
@@ -85,6 +106,12 @@ struct ptlf_cuda_state {
             if (kv.second.d_row_scales) cudaFree(kv.second.d_row_scales);
         }
         wcache.clear();
+        for (auto & kv : m7_wcache) {
+            cudaFree(kv.second.d_raw_i8);
+            cudaFree(kv.second.d_w_rel);
+            cudaFree(kv.second.d_row_r_bias);
+        }
+        m7_wcache.clear();
         vram_used = 0;
     }
 
@@ -99,6 +126,11 @@ struct ptlf_cuda_state {
         acache.clear();
         if (d_x_i8) cudaFree(d_x_i8);
         if (d_x_sc) cudaFree(d_x_sc);
+        if (d_m7_xrel)  cudaFree(d_m7_xrel);
+        if (d_m7_tokq)  cudaFree(d_m7_tokq);
+        if (d_m7_toknz) cudaFree(d_m7_toknz);
+        if (d_m7_srms)  cudaFree(d_m7_srms);
+        if (d_k_lut)    cudaFree(d_k_lut);
         if (d_dst)  cudaFree(d_dst);
         if (d_b_i8) cudaFree(d_b_i8);
         if (d_b_sc) cudaFree(d_b_sc);
@@ -157,7 +189,7 @@ extern "C" int ptlf_cuda_enabled(void) {
         // Reserve 2 GB headroom for activations and driver
         get_state().vram_cap = (free_b > (2ULL << 30)) ? (free_b - (2ULL << 30)) : (free_b / 2);
     }
-    // Upload Coq-proved bit-exact log1p/log1m LUTs to CUDA constant memory (11.3 KB)
+    // Upload Coq-proved bit-exact log1p/log1m LUTs to CUDA/HIP constant memory
     uint16_t h_log1p[PTLF_D_LOG_LUT_N];
     uint16_t h_log1m[PTLF_D_LOG_LUT_N];
     for (int i = 0; i < PTLF_D_LOG_LUT_N; ++i) {
@@ -171,6 +203,81 @@ extern "C" int ptlf_cuda_enabled(void) {
     }
     cached = 1;
     return 1;
+}
+
+extern "C" int ptlf_cuda_mul_run(uint16_t * dst, const uint16_t * a, const uint16_t * b, uint32_t n) {
+    if (!ptlf_cuda_enabled() || !dst || !a || !b) return 0;
+    if (n == 0) return 1;
+
+    ptlf_cuda_state & st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    if (!ensure_buf(&st.d_dst,  &st.cap_dst,  (size_t) n) ||
+        !ensure_buf(&st.d_aw_w, &st.cap_aw_w, (size_t) n) ||
+        !ensure_buf(&st.d_aw_g, &st.cap_aw_g, (size_t) n)) {
+        return 0;
+    }
+
+    cudaMemcpy(st.d_aw_w, a, (size_t) n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_aw_g, b, (size_t) n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    uint32_t grid = (n + 255u) / 256u;
+    ptlf_cuda_mul_kernel<<<grid, 256>>>(st.d_dst, st.d_aw_w, st.d_aw_g, n);
+
+    return (cudaMemcpy(dst, st.d_dst, (size_t) n * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess) ? 1 : 0;
+}
+
+extern "C" int ptlf_cuda_add_run(uint16_t * dst, const uint16_t * a, const uint16_t * b, uint32_t n) {
+    if (!ptlf_cuda_enabled() || !dst || !a || !b) return 0;
+    if (n == 0) return 1;
+
+    ptlf_cuda_state & st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    if (!ensure_buf(&st.d_dst,  &st.cap_dst,  (size_t) n) ||
+        !ensure_buf(&st.d_aw_w, &st.cap_aw_w, (size_t) n) ||
+        !ensure_buf(&st.d_aw_g, &st.cap_aw_g, (size_t) n)) {
+        return 0;
+    }
+
+    cudaMemcpy(st.d_aw_w, a, (size_t) n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_aw_g, b, (size_t) n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    uint32_t grid = (n + 255u) / 256u;
+    ptlf_cuda_add_kernel<<<grid, 256>>>(st.d_dst, st.d_aw_w, st.d_aw_g, n);
+
+    return (cudaMemcpy(dst, st.d_dst, (size_t) n * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess) ? 1 : 0;
+}
+
+extern "C" int ptlf_cuda_rmsnorm_run(
+    uint16_t       * dst,
+    const uint16_t * x,
+    const uint16_t * gamma,
+    uint16_t         eps,
+    uint32_t         n_rows,
+    uint32_t         n_cols) {
+    if (!ptlf_cuda_enabled() || !dst || !x) return 0;
+    if (n_rows == 0 || n_cols == 0) return 1;
+
+    ptlf_cuda_state & st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    const size_t elems = (size_t) n_rows * (size_t) n_cols;
+    if (!ensure_buf(&st.d_dst,  &st.cap_dst,  elems) ||
+        !ensure_buf(&st.d_aw_w, &st.cap_aw_w, elems) ||
+        (gamma && !ensure_buf(&st.d_aw_g, &st.cap_aw_g, (size_t) n_cols))) {
+        return 0;
+    }
+
+    cudaMemcpy(st.d_aw_w, x, elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    if (gamma) {
+        cudaMemcpy(st.d_aw_g, gamma, (size_t) n_cols * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    }
+
+    ptlf_cuda_rmsnorm_kernel<<<n_rows, 32>>>(
+        st.d_dst, st.d_aw_w, gamma ? st.d_aw_g : nullptr, eps, n_rows, n_cols);
+
+    return (cudaMemcpy(dst, st.d_dst, elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess) ? 1 : 0;
 }
 
 extern "C" int ptlf_cuda_m_gemm_run(
@@ -235,11 +342,13 @@ extern "C" int ptlf_cuda_m_gemm_run(
         ptlf_cuda_m_gemv_dp4a_kernel<<<n_rows, 32>>>(
             st.d_dst, we.d_w_i8, we.d_w_scales, we.d_row_scales,
             st.d_x_i8, st.d_x_sc, s_T, had5_scale, n_rows, nb);
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     } else if (n_tokens >= 16) {
         dim3 grid((n_rows + 15u) / 16u, (n_tokens + 15u) / 16u);
         ptlf_cuda_m_gemm_wmma_kernel<<<grid, 32>>>(
             st.d_dst, we.d_w_i8, we.d_w_scales, we.d_row_scales,
             st.d_x_i8, st.d_x_sc, s_T, had5_scale, n_rows, n_tokens, nb);
+#endif
     } else {
         dim3 grid(n_rows, n_tokens);
         ptlf_cuda_m_gemm_dp4a_kernel<<<grid, 32>>>(
@@ -289,12 +398,15 @@ extern "C" int ptlf_cuda_train_gemm_run(
     cudaMemcpy(st.d_b_i8, b_i8, b_elems, cudaMemcpyHostToDevice);
     cudaMemcpy(st.d_b_sc, b_scales, bsc_elems * sizeof(uint16_t), cudaMemcpyHostToDevice);
 
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
     if (M >= 16) {
         dim3 grid((N + 15u) / 16u, (M + 15u) / 16u);
         ptlf_cuda_m_gemm_wmma_kernel<<<grid, 32>>>(
             st.d_dst, st.d_b_i8, st.d_b_sc, nullptr,
             st.d_x_i8, st.d_x_sc, PTLF_ONE16, unrot_scale, N, M, nb);
-    } else {
+    } else
+#endif
+    {
         dim3 grid(N, M);
         ptlf_cuda_m_gemm_dp4a_kernel<<<grid, 32>>>(
             st.d_dst, st.d_b_i8, st.d_b_sc, nullptr,
@@ -618,4 +730,122 @@ extern "C" int ptlf_cuda_attn_bwd_sw_run(
     cudaError_t e2 = cudaMemcpy(dk, st.d_bw_dk, kv_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
     cudaError_t e3 = cudaMemcpy(dv, st.d_bw_dv, kv_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost);
     return (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) ? 1 : 0;
+}
+
+extern "C" int ptlf_cuda_m7_tiled_gemm_run(
+    uint16_t       * dst,
+    const int8_t   * raw_i8,
+    const int16_t  * w_rel,
+    const int32_t  * row_r_bias,
+    uint16_t         s_T,
+    const int8_t   * x_i8,
+    const int16_t  * x_rel,
+    const int16_t  * tok_q,
+    const uint16_t * tok_nz,
+    const uint16_t * s_rms,
+    uint32_t         n_rows,
+    uint32_t         n_rows4,
+    uint32_t         n_tokens,
+    uint32_t         nb,
+    int32_t          sh_chunk) {
+    if (!ptlf_cuda_enabled() || !dst || !raw_i8 || !w_rel || !row_r_bias || !x_i8 || !x_rel || !tok_q || !tok_nz) {
+        return 0;
+    }
+    if (n_rows == 0 || n_tokens == 0 || nb == 0) {
+        return 1;
+    }
+    if (n_rows4 < n_rows) {
+        n_rows4 = ((n_rows + 3u) / 4u) * 4u;
+    }
+
+    ptlf_cuda_state & st = get_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    if (!st.d_k_lut) {
+        uint16_t h_k_lut[PTLF_D_K_LUT_N];
+        for (int i = 0; i < PTLF_D_K_LUT_N; ++i) {
+            h_k_lut[i] = (uint16_t) ptlf_ext_tbl_p16_k_lut_vals[i];
+        }
+        if (cudaMalloc((void **) &st.d_k_lut, PTLF_D_K_LUT_N * sizeof(uint16_t)) != cudaSuccess ||
+            cudaMemcpy(st.d_k_lut, h_k_lut, PTLF_D_K_LUT_N * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (st.d_k_lut) { cudaFree(st.d_k_lut); st.d_k_lut = nullptr; }
+            return 0;
+        }
+    }
+
+    const size_t raw_bytes  = (size_t) n_rows4 * (size_t) nb * 32u;
+    const size_t wrel_elems = (size_t) n_rows4 * (size_t) nb;
+    const size_t bias_elems = (size_t) n_rows4;
+
+    auto it = st.m7_wcache.find(raw_i8);
+    if (it == st.m7_wcache.end()) {
+        const size_t need_bytes = raw_bytes + wrel_elems * sizeof(int16_t) + bias_elems * sizeof(int32_t);
+        if (st.vram_cap > 0 && st.vram_used + need_bytes > st.vram_cap) {
+            st.clear_wcache_locked();
+        }
+        ptlf_cuda_m7_wcache_entry e = { nullptr, nullptr, nullptr, need_bytes };
+        if (cudaMalloc((void **) &e.d_raw_i8, raw_bytes) != cudaSuccess ||
+            cudaMalloc((void **) &e.d_w_rel, wrel_elems * sizeof(int16_t)) != cudaSuccess ||
+            cudaMalloc((void **) &e.d_row_r_bias, bias_elems * sizeof(int32_t)) != cudaSuccess) {
+            if (e.d_raw_i8) cudaFree(e.d_raw_i8);
+            if (e.d_w_rel) cudaFree(e.d_w_rel);
+            if (e.d_row_r_bias) cudaFree(e.d_row_r_bias);
+            return 0;
+        }
+        if (cudaMemcpy(e.d_raw_i8, raw_i8, raw_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(e.d_w_rel, w_rel, wrel_elems * sizeof(int16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(e.d_row_r_bias, row_r_bias, bias_elems * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(e.d_raw_i8);
+            cudaFree(e.d_w_rel);
+            cudaFree(e.d_row_r_bias);
+            return 0;
+        }
+        st.vram_used += need_bytes;
+        it = st.m7_wcache.emplace(raw_i8, e).first;
+    }
+
+    const size_t x_elems    = (size_t) n_tokens * (size_t) nb * 32u;
+    const size_t xrel_elems = (size_t) n_tokens * (size_t) nb;
+    const size_t dst_elems  = (size_t) n_tokens * (size_t) n_rows;
+
+    if (!ensure_buf(&st.d_x_i8,    &st.cap_x_i8,    x_elems) ||
+        !ensure_buf(&st.d_m7_xrel, &st.cap_m7_xrel, xrel_elems) ||
+        !ensure_buf(&st.d_dst,     &st.cap_dst,     dst_elems)) {
+        return 0;
+    }
+
+    cudaMemcpy(st.d_x_i8,    x_i8,  x_elems,                      cudaMemcpyHostToDevice);
+    cudaMemcpy(st.d_m7_xrel, x_rel, xrel_elems * sizeof(int16_t), cudaMemcpyHostToDevice);
+
+    const int16_t  * d_tq  = nullptr;
+    const uint16_t * d_tnz = nullptr;
+    const uint16_t * d_srm = nullptr;
+    int16_t  tq0  = tok_q[0];
+    uint16_t tnz0 = tok_nz[0];
+    uint16_t srm0 = s_rms ? s_rms[0] : PTLF_ONE16;
+    if (n_tokens > 1) {
+        if (!ensure_buf(&st.d_m7_tokq,  &st.cap_m7_tokq,  (size_t) n_tokens) ||
+            !ensure_buf(&st.d_m7_toknz, &st.cap_m7_toknz, (size_t) n_tokens) ||
+            (s_rms && !ensure_buf(&st.d_m7_srms, &st.cap_m7_srms, (size_t) n_tokens))) {
+            return 0;
+        }
+        cudaMemcpy(st.d_m7_tokq,  tok_q,  (size_t) n_tokens * sizeof(int16_t),  cudaMemcpyHostToDevice);
+        cudaMemcpy(st.d_m7_toknz, tok_nz, (size_t) n_tokens * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        d_tq  = st.d_m7_tokq;
+        d_tnz = st.d_m7_toknz;
+        if (s_rms) {
+            cudaMemcpy(st.d_m7_srms, s_rms, (size_t) n_tokens * sizeof(uint16_t), cudaMemcpyHostToDevice);
+            d_srm = st.d_m7_srms;
+        }
+    }
+
+    const ptlf_cuda_m7_wcache_entry & we = it->second;
+    dim3 grid((n_rows + 3u) / 4u, n_tokens);
+    ptlf_cuda_m7_tiled_gemm_kernel<<<grid, 128>>>(
+        st.d_dst, we.d_raw_i8, we.d_w_rel, we.d_row_r_bias, st.d_k_lut,
+        s_T, st.d_x_i8, st.d_m7_xrel, d_tq, d_tnz, d_srm,
+        tq0, tnz0, srm0,
+        n_rows, n_tokens, nb, sh_chunk);
+
+    return (cudaMemcpy(dst, st.d_dst, dst_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess) ? 1 : 0;
 }

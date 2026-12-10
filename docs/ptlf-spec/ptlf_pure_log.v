@@ -412,7 +412,8 @@ Definition clamp_odd_bpw (B : Z) : Z :=
   else 9.
 
 Definition ptlf_select_bpw_z (b_user rank role : Z) : Z :=
-  if orb (negb (rank =? 2)) (negb (role =? 7)) then 9
+  if andb (rank =? 2) (role =? 5) then 7
+  else if orb (negb (rank =? 2)) (negb (role =? 7)) then 9
   else clamp_odd_bpw b_user.
 
 (* Unified odd-m format system (m = mantissa bits without sign):
@@ -1304,4 +1305,161 @@ Proof.
   split.
   - apply Z.div_pos; nia.
   - apply Z.lt_succ_r, Z.div_lt_upper_bound; nia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* Per-layer RoPE dimension clamp, V-RMSNorm policy & Gemma-4 constants  *)
+(* --------------------------------------------------------------------- *)
+
+Definition P16_G4_TWO       : Z := 16675. (* 2.0 *)
+Definition P16_G4_HALF      : Z := 16093. (* 0.5 *)
+Definition P16_G4_SQRT_2_PI : Z := 16289. (* sqrt(2 / pi) *)
+Definition P16_G4_GELU_C    : Z := 15079. (* 0.044715 *)
+
+Theorem p16_g4_constants_valid :
+  1 <= P16_G4_GELU_C < P16_G4_HALF /\
+  P16_G4_HALF < P16_G4_SQRT_2_PI < BIAS16 /\
+  BIAS16 < P16_G4_TWO <= CODE_MAX16.
+Proof.
+  unfold P16_G4_GELU_C, P16_G4_HALF, P16_G4_SQRT_2_PI, P16_G4_TWO, BIAS16, CODE_MAX16.
+  lia.
+Qed.
+
+Definition ptlf_layer_rope_n_rot (n_rot head_dim : Z) : Z :=
+  if (0 <? n_rot) && (n_rot <=? head_dim) then n_rot else head_dim.
+
+Theorem ptlf_layer_rope_n_rot_bounds : forall n_rot head_dim,
+  0 < head_dim ->
+  0 < ptlf_layer_rope_n_rot n_rot head_dim <= head_dim.
+Proof.
+  intros n_rot hd Hhd. unfold ptlf_layer_rope_n_rot.
+  destruct (0 <? n_rot) eqn:H1; destruct (n_rot <=? hd) eqn:H2; simpl; lia.
+Qed.
+
+Definition ptlf_attn_ctx_end (non_causal : bool) (pos seq_len : Z) : Z :=
+  if non_causal then (if seq_len <=? 1 then 0 else seq_len - 1) else pos.
+
+Theorem ptlf_attn_ctx_end_bounds : forall non_causal pos seq_len,
+  0 <= pos < seq_len ->
+  0 <= ptlf_attn_ctx_end non_causal pos seq_len < seq_len.
+Proof.
+  intros nc pos sl H. unfold ptlf_attn_ctx_end.
+  destruct nc; [destruct (sl <=? 1) eqn:H1 | ]; lia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* Pure-log Gemma-4 / general graph ops & layout helpers                 *)
+(* --------------------------------------------------------------------- *)
+
+Definition p16_tanh_z (x : Z) : Z :=
+  p16_sub_z (p16_mul_z P16_G4_TWO (p16_sig_z (p16_mul_z P16_G4_TWO x))) ONE16.
+
+Definition p16_gelu_tanh_z (x : Z) : Z :=
+  let x3 := p16_mul_z x (p16_mul_z x x) in
+  let inner := p16_mul_z P16_G4_SQRT_2_PI (p16_add_z x (p16_mul_z P16_G4_GELU_C x3)) in
+  p16_mul_z P16_G4_HALF (p16_mul_z x (p16_add_z ONE16 (p16_tanh_z inner))).
+
+Definition p16_geglu_z (gate up : Z) : Z :=
+  p16_mul_z (p16_gelu_tanh_z gate) up.
+
+Definition p16_softcap_z (cap x : Z) : Z :=
+  p16_mul_z cap (p16_tanh_z (p16_div_z x cap)).
+
+Theorem p16_tanh_z_zero : p16_tanh_z 0 = 0.
+Proof.
+  unfold p16_tanh_z.
+  replace (p16_mul_z P16_G4_TWO 0) with 0 by reflexivity.
+  replace (p16_sig_z 0) with P16_G4_HALF by reflexivity.
+  replace (p16_mul_z P16_G4_TWO P16_G4_HALF) with ONE16 by reflexivity.
+  apply p16_sub_z_self.
+Qed.
+
+Theorem p16_gelu_tanh_z_zero : p16_gelu_tanh_z 0 = 0.
+Proof.
+  unfold p16_gelu_tanh_z.
+  replace (p16_mul_z 0 (p16_add_z ONE16 (p16_tanh_z (p16_mul_z P16_G4_SQRT_2_PI (p16_add_z 0 (p16_mul_z P16_G4_GELU_C (p16_mul_z 0 (p16_mul_z 0 0)))))))) with 0.
+  - unfold p16_mul_z, code_r. reflexivity.
+  - unfold p16_mul_z, code_r. reflexivity.
+Qed.
+
+Theorem p16_geglu_z_zero_gate : forall up, p16_geglu_z 0 up = 0.
+Proof.
+  intro up. unfold p16_geglu_z. rewrite p16_gelu_tanh_z_zero.
+  unfold p16_mul_z, code_r. reflexivity.
+Qed.
+
+Theorem p16_geglu_z_zero_up : forall gate, p16_geglu_z gate 0 = 0.
+Proof.
+  intro gate. unfold p16_geglu_z, p16_mul_z, code_r.
+  rewrite orb_true_r. reflexivity.
+Qed.
+
+Theorem p16_softcap_z_zero_x : forall cap, p16_softcap_z cap 0 = 0.
+Proof.
+  intro cap. unfold p16_softcap_z.
+  assert (Hdiv : p16_div_z 0 cap = 0) by (unfold p16_div_z, code_r; reflexivity).
+  rewrite Hdiv, p16_tanh_z_zero.
+  unfold p16_mul_z, code_r. rewrite orb_true_r. reflexivity.
+Qed.
+
+Theorem p16_softcap_z_zero_cap : forall x, p16_softcap_z 0 x = 0.
+Proof.
+  intro x. unfold p16_softcap_z, p16_mul_z, code_r. reflexivity.
+Qed.
+
+Definition ptlf_attn_sh_v (n_ctx : Z) : Z :=
+  if n_ctx <=? 64 then 0
+  else if n_ctx <=? 1024 then 4
+  else 8.
+
+Theorem ptlf_attn_sh_v_bounds : forall n_ctx,
+  0 <= ptlf_attn_sh_v n_ctx <= 8.
+Proof.
+  intro n_ctx. unfold ptlf_attn_sh_v.
+  destruct (n_ctx <=? 64); [lia | destruct (n_ctx <=? 1024); lia].
+Qed.
+
+Theorem ptlf_attn_sh_v_mono : forall n1 n2,
+  n1 <= n2 -> ptlf_attn_sh_v n1 <= ptlf_attn_sh_v n2.
+Proof.
+  intros n1 n2 Hle. unfold ptlf_attn_sh_v.
+  destruct (Z.leb_spec n1 64); destruct (Z.leb_spec n2 64);
+    try destruct (Z.leb_spec n1 1024); try destruct (Z.leb_spec n2 1024); lia.
+Qed.
+
+Definition ptlf_rope_is_split (rope_type : Z) : bool :=
+  (rope_type =? 2) || (rope_type =? 8) || (rope_type =? 40).
+
+Theorem ptlf_rope_is_split_spec : forall rt,
+  ptlf_rope_is_split rt = true <-> (rt = 2 \/ rt = 8 \/ rt = 40).
+Proof.
+  intro rt. unfold ptlf_rope_is_split.
+  rewrite !orb_true_iff, !Z.eqb_eq. tauto.
+Qed.
+
+Definition ptlf_altup_correct_elem (pr_s pr_act ac coef : Z) : Z :=
+  p16_add_z pr_s (p16_mul_z (p16_sub_z ac pr_act) coef).
+
+Theorem ptlf_altup_correct_elem_no_innov : forall pr_s x coef,
+  code_r pr_s <> 0 ->
+  ptlf_altup_correct_elem pr_s x x coef = pr_s.
+Proof.
+  intros pr_s x coef Hnz.
+  unfold ptlf_altup_correct_elem.
+  rewrite p16_sub_z_self.
+  assert (Hm : p16_mul_z 0 coef = 0) by (unfold p16_mul_z, code_r; reflexivity).
+  rewrite Hm. unfold p16_add_z.
+  destruct (Z.eqb_spec (code_r pr_s) 0); [lia | reflexivity].
+Qed.
+
+Theorem ptlf_altup_correct_elem_zero_coef : forall pr_s pr_act ac,
+  code_r pr_s <> 0 ->
+  ptlf_altup_correct_elem pr_s pr_act ac 0 = pr_s.
+Proof.
+  intros pr_s pr_act ac Hnz.
+  unfold ptlf_altup_correct_elem.
+  assert (Hm : p16_mul_z (p16_sub_z ac pr_act) 0 = 0).
+  { unfold p16_mul_z, code_r. rewrite orb_true_r. reflexivity. }
+  rewrite Hm. unfold p16_add_z.
+  destruct (Z.eqb_spec (code_r pr_s) 0); [lia | reflexivity].
 Qed.

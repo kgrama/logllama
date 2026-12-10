@@ -1705,6 +1705,33 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_combine_lo4(ptlf_isa_b8_t sc0, ptlf_isa_b
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_sdot_i8(ptlf_isa_b8_t acc, ptlf_isa_b32_t vx, ptlf_isa_b32_t w) {
   return ptlf_isa_b8_mac_i8(acc, vx, w, 1);
 }
+PTLF_FINLINE int32_t ptlf_isa_b32_oracle_dot_i8(int32_t sign, int32_t keep, ptlf_isa_b32_t a) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+  __m512i a16  = _mm512_cvtepi8_epi16(a);
+  __m512i neg  = _mm512_sub_epi16(_mm512_setzero_si512(), a16);
+  __m512i sgn  = _mm512_mask_mov_epi16(a16, (__mmask32)(uint32_t)sign, neg);
+  __m512i kept = _mm512_maskz_mov_epi16((__mmask32)(uint32_t)keep, sgn);
+  __m512i d16  = _mm512_madd_epi16(kept, _mm512_set1_epi16(1));
+  __m256i d8   = _mm256_add_epi32(_mm512_castsi512_si256(d16), _mm512_extracti64x4_epi64(d16, 1));
+  return ptlf_isa_b8_hsum(d8);
+#else
+  const __m256i shuf = _mm256_setr_epi8(
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+  const __m256i bitm = _mm256_setr_epi8(
+    1, 2, 4, 8, 16, 32, 64, (char)0x80, 1, 2, 4, 8, 16, 32, 64, (char)0x80,
+    1, 2, 4, 8, 16, 32, 64, (char)0x80, 1, 2, 4, 8, 16, 32, 64, (char)0x80);
+  __m256i kb = _mm256_shuffle_epi8(_mm256_set1_epi32(keep), shuf);
+  __m256i km = _mm256_cmpeq_epi8(_mm256_and_si256(kb, bitm), bitm);
+  __m256i sb = _mm256_shuffle_epi8(_mm256_set1_epi32(sign), shuf);
+  __m256i sm = _mm256_cmpeq_epi8(_mm256_and_si256(sb, bitm), bitm);
+  __m256i w  = _mm256_and_si256(km, _mm256_or_si256(sm, _mm256_set1_epi8(1)));
+  __m256i s  = _mm256_sign_epi8(a, w);
+  __m256i p  = _mm256_maddubs_epi16(_mm256_set1_epi8(1), s);
+  __m256i d8 = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+  return ptlf_isa_b8_hsum(d8);
+#endif
+}
 
 #elif defined(__ARM_NEON)
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_loadu_i32(const int32_t * p) { ptlf_isa_b8_t r = { vld1q_s32(p), vld1q_s32(p + 4) }; return r; }
@@ -2269,6 +2296,32 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_sdot_i8(ptlf_isa_b8_t acc, ptlf_isa_b32_t
   return ptlf_isa_b8_mac_i8(acc, vx, w, 1);
 #endif
 }
+PTLF_FINLINE int32_t ptlf_isa_b32_oracle_dot_i8(int32_t sign, int32_t keep, ptlf_isa_b32_t a) {
+  static const uint8_t bitm_arr[16] = {
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+  };
+  const uint8x16_t bitm = vld1q_u8(bitm_arr);
+  const uint32_t ku = (uint32_t)keep;
+  const uint32_t su = (uint32_t)sign;
+  const uint8x16_t klo = vcombine_u8(vdup_n_u8((uint8_t)(ku & 0xffu)), vdup_n_u8((uint8_t)((ku >> 8) & 0xffu)));
+  const uint8x16_t khi = vcombine_u8(vdup_n_u8((uint8_t)((ku >> 16) & 0xffu)), vdup_n_u8((uint8_t)((ku >> 24) & 0xffu)));
+  const uint8x16_t slo = vcombine_u8(vdup_n_u8((uint8_t)(su & 0xffu)), vdup_n_u8((uint8_t)((su >> 8) & 0xffu)));
+  const uint8x16_t shi = vcombine_u8(vdup_n_u8((uint8_t)((su >> 16) & 0xffu)), vdup_n_u8((uint8_t)((su >> 24) & 0xffu)));
+  const uint8x16_t km_lo = vtstq_u8(klo, bitm);
+  const uint8x16_t km_hi = vtstq_u8(khi, bitm);
+  const uint8x16_t sm_lo = vtstq_u8(slo, bitm);
+  const uint8x16_t sm_hi = vtstq_u8(shi, bitm);
+  const int8x16_t v_lo = vreinterpretq_s8_u8(vandq_u8(km_lo, vreinterpretq_u8_s8(vbslq_s8(sm_lo, vnegq_s8(a.lo), a.lo))));
+  const int8x16_t v_hi = vreinterpretq_s8_u8(vandq_u8(km_hi, vreinterpretq_u8_s8(vbslq_s8(sm_hi, vnegq_s8(a.hi), a.hi))));
+  const int16x8_t s16 = vaddq_s16(vpaddlq_s8(v_lo), vpaddlq_s8(v_hi));
+  const int32x4_t s32 = vpaddlq_s16(s16);
+#if defined(__aarch64__)
+  return vaddvq_s32(s32);
+#else
+  int32x2_t s2 = vadd_s32(vget_low_s32(s32), vget_high_s32(s32));
+  return vget_lane_s32(vpadd_s32(s2, s2), 0);
+#endif
+}
 
 #else
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_loadu_i32(const int32_t * p) { ptlf_isa_b8_t r; for (int i = 0; i < 8; ++i) r.v[i] = p[i]; return r; }
@@ -2564,6 +2617,17 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_combine_lo4(ptlf_isa_b8_t sc0, ptlf_isa_b
 }
 PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_sdot_i8(ptlf_isa_b8_t acc, ptlf_isa_b32_t vx, ptlf_isa_b32_t w) {
   return ptlf_isa_b8_mac_i8(acc, vx, w, 1);
+}
+PTLF_FINLINE int32_t ptlf_isa_b32_oracle_dot_i8(int32_t sign, int32_t keep, ptlf_isa_b32_t a) {
+  uint32_t km = (uint32_t)keep;
+  uint32_t sm = (uint32_t)sign;
+  int32_t acc = 0;
+  for (int p = 0; p < 32; ++p) {
+    if ((km >> p) & 1u) {
+      acc += ((sm >> p) & 1u) ? -(int32_t)a.v[p] : (int32_t)a.v[p];
+    }
+  }
+  return acc;
 }
 #endif
 

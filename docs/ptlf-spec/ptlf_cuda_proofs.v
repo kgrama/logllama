@@ -356,3 +356,157 @@ Proof.
   assert (Hs : s1 = s2) by nia.
   nia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 8. HIP/ROCm Wave64 Sub-Warp-32 Compatibility & Portable DP4A Fallback *)
+(* --------------------------------------------------------------------- *)
+
+Definition hip_subwarp32_lane (tid : Z) : Z := tid mod 32.
+
+Theorem hip_subwarp32_lane_bounds : forall tid,
+  0 <= hip_subwarp32_lane tid < 32.
+Proof.
+  intro tid. unfold hip_subwarp32_lane.
+  apply Z.mod_pos_bound. lia.
+Qed.
+
+(* On AMD Wave64 hardware (wavefront size 64), partitioning into two 32-lane
+   sub-warps via __shfl_xor(..., 32) / __shfl(..., 32) maps each thread tid in
+   [0, 64) to subwarp (tid / 32) in {0, 1} and lane (tid mod 32) in [0, 32). *)
+Theorem hip_wave64_subwarp32_partition : forall tid,
+  0 <= tid < 64 ->
+  let subwarp := tid / 32 in
+  let lane := hip_subwarp32_lane tid in
+  0 <= subwarp < 2 /\ 0 <= lane < 32 /\ subwarp * 32 + lane = tid.
+Proof.
+  intros tid Htid. cbv zeta. unfold hip_subwarp32_lane.
+  repeat split.
+  - apply Z.div_pos; lia.
+  - apply Z.div_lt_upper_bound; lia.
+  - apply Z.mod_pos_bound; lia.
+  - apply Z.mod_pos_bound; lia.
+  - pose proof (Z.div_mod tid 32 ltac:(lia)). lia.
+Qed.
+
+(* Portable 4-byte signed int8 packing and sign-extending byte extraction *)
+Definition sext8 (u : Z) : Z :=
+  let b := u mod 256 in
+  if Z.ltb b 128 then b else b - 256.
+
+Definition pack_i8x4 (x0 x1 x2 x3 : Z) : Z :=
+  (x0 mod 256) + (x1 mod 256) * 256 + (x2 mod 256) * 65536 + (x3 mod 256) * 16777216.
+
+Definition hip_dp4a_fallback (a b acc : Z) : Z :=
+  let a0 := sext8 a in
+  let a1 := sext8 (a / 256) in
+  let a2 := sext8 (a / 65536) in
+  let a3 := sext8 (a / 16777216) in
+  let b0 := sext8 b in
+  let b1 := sext8 (b / 256) in
+  let b2 := sext8 (b / 65536) in
+  let b3 := sext8 (b / 16777216) in
+  acc + (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3).
+
+Lemma sext8_mod_id : forall x,
+  -128 <= x <= 127 ->
+  sext8 (x mod 256) = x.
+Proof.
+  intros x Hx. unfold sext8.
+  rewrite Z.mod_mod by lia.
+  destruct (Z.lt_ge_cases x 0).
+  - assert (Hm : x mod 256 = x + 256).
+    { rewrite <- (Z.mod_add x 1 256) by lia.
+      rewrite Z.mod_small by lia. lia. }
+    rewrite Hm. destruct (Z.ltb_spec (x + 256) 128); lia.
+  - rewrite Z.mod_small by lia.
+    destruct (Z.ltb_spec x 128); lia.
+Qed.
+
+Lemma pack_i8x4_byte0 : forall x0 x1 x2 x3,
+  -128 <= x0 <= 127 ->
+  sext8 (pack_i8x4 x0 x1 x2 x3) = x0.
+Proof.
+  intros x0 x1 x2 x3 H0.
+  unfold pack_i8x4, sext8.
+  replace (x0 mod 256 + x1 mod 256 * 256 + x2 mod 256 * 65536 + x3 mod 256 * 16777216)
+    with (x0 mod 256 + (x1 mod 256 + x2 mod 256 * 256 + x3 mod 256 * 65536) * 256) by ring.
+  rewrite Z.mod_add by lia.
+  fold (sext8 (x0 mod 256)).
+  apply sext8_mod_id; exact H0.
+Qed.
+
+Lemma pack_i8x4_byte1 : forall x0 x1 x2 x3,
+  -128 <= x1 <= 127 ->
+  sext8 (pack_i8x4 x0 x1 x2 x3 / 256) = x1.
+Proof.
+  intros x0 x1 x2 x3 H1.
+  unfold pack_i8x4.
+  pose proof (Z.mod_pos_bound x0 256 ltac:(lia)).
+  replace (x0 mod 256 + x1 mod 256 * 256 + x2 mod 256 * 65536 + x3 mod 256 * 16777216)
+    with (x0 mod 256 + (x1 mod 256 + x2 mod 256 * 256 + x3 mod 256 * 65536) * 256) by ring.
+  rewrite Z.div_add by lia.
+  rewrite Z.div_small by lia.
+  rewrite Z.add_0_l.
+  unfold sext8.
+  replace (x1 mod 256 + x2 mod 256 * 256 + x3 mod 256 * 65536)
+    with (x1 mod 256 + (x2 mod 256 + x3 mod 256 * 256) * 256) by ring.
+  rewrite Z.mod_add by lia.
+  fold (sext8 (x1 mod 256)).
+  apply sext8_mod_id; exact H1.
+Qed.
+
+Lemma pack_i8x4_byte2 : forall x0 x1 x2 x3,
+  -128 <= x2 <= 127 ->
+  sext8 (pack_i8x4 x0 x1 x2 x3 / 65536) = x2.
+Proof.
+  intros x0 x1 x2 x3 H2.
+  unfold pack_i8x4.
+  pose proof (Z.mod_pos_bound x0 256 ltac:(lia)).
+  pose proof (Z.mod_pos_bound x1 256 ltac:(lia)).
+  replace (x0 mod 256 + x1 mod 256 * 256 + x2 mod 256 * 65536 + x3 mod 256 * 16777216)
+    with ((x0 mod 256 + x1 mod 256 * 256) + (x2 mod 256 + x3 mod 256 * 256) * 65536) by ring.
+  rewrite Z.div_add by lia.
+  rewrite Z.div_small by lia.
+  rewrite Z.add_0_l.
+  unfold sext8.
+  rewrite Z.mod_add by lia.
+  fold (sext8 (x2 mod 256)).
+  apply sext8_mod_id; exact H2.
+Qed.
+
+Lemma pack_i8x4_byte3 : forall x0 x1 x2 x3,
+  -128 <= x3 <= 127 ->
+  sext8 (pack_i8x4 x0 x1 x2 x3 / 16777216) = x3.
+Proof.
+  intros x0 x1 x2 x3 H3.
+  unfold pack_i8x4.
+  pose proof (Z.mod_pos_bound x0 256 ltac:(lia)).
+  pose proof (Z.mod_pos_bound x1 256 ltac:(lia)).
+  pose proof (Z.mod_pos_bound x2 256 ltac:(lia)).
+  replace (x0 mod 256 + x1 mod 256 * 256 + x2 mod 256 * 65536 + x3 mod 256 * 16777216)
+    with ((x0 mod 256 + x1 mod 256 * 256 + x2 mod 256 * 65536) + (x3 mod 256) * 16777216) by ring.
+  rewrite Z.div_add by lia.
+  rewrite Z.div_small by lia.
+  rewrite Z.add_0_l.
+  apply sext8_mod_id; exact H3.
+Qed.
+
+(* Portable 4-byte signed int8 dot product equals dp4a_step bit-for-bit *)
+Theorem hip_dp4a_fallback_exact : forall a0 a1 a2 a3 b0 b1 b2 b3 acc,
+  -128 <= a0 <= 127 -> -128 <= a1 <= 127 -> -128 <= a2 <= 127 -> -128 <= a3 <= 127 ->
+  -128 <= b0 <= 127 -> -128 <= b1 <= 127 -> -128 <= b2 <= 127 -> -128 <= b3 <= 127 ->
+  hip_dp4a_fallback (pack_i8x4 a0 a1 a2 a3) (pack_i8x4 b0 b1 b2 b3) acc =
+  dp4a_step a0 a1 a2 a3 b0 b1 b2 b3 acc.
+Proof.
+  intros a0 a1 a2 a3 b0 b1 b2 b3 acc Ha0 Ha1 Ha2 Ha3 Hb0 Hb1 Hb2 Hb3.
+  unfold hip_dp4a_fallback, dp4a_step.
+  rewrite pack_i8x4_byte0 by exact Ha0.
+  rewrite pack_i8x4_byte1 by exact Ha1.
+  rewrite pack_i8x4_byte2 by exact Ha2.
+  rewrite pack_i8x4_byte3 by exact Ha3.
+  rewrite pack_i8x4_byte0 by exact Hb0.
+  rewrite pack_i8x4_byte1 by exact Hb1.
+  rewrite pack_i8x4_byte2 by exact Hb2.
+  rewrite pack_i8x4_byte3 by exact Hb3.
+  reflexivity.
+Qed.

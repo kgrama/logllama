@@ -12,7 +12,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import List ZArith Bool Lia.
-From PTLF Require Import ptlf_trib ptlf16 ptlf_mformats ptlf_quant ptlf_graph_ffn.
+From PTLF Require Import ptlf_trib ptlf16 ptlf_mformats ptlf_quant ptlf_graph_ffn ptlf_pure_log.
 Import ListNotations.
 
 Open Scope Z_scope.
@@ -31,6 +31,18 @@ Inductive tensor_role : Type :=
   | RoleLoRA
   | RoleLinear2D.
 
+Definition tensor_role_to_z (r : tensor_role) : Z :=
+  match r with
+  | RoleNorm1D   => 0
+  | RoleTensor3D => 1
+  | RoleAltUp    => 2
+  | RoleMoE      => 3
+  | RoleEmbed    => 4
+  | RoleLMHead   => 5
+  | RoleLoRA     => 6
+  | RoleLinear2D => 7
+  end.
+
 Definition is_important_role (r : tensor_role) : bool :=
   match r with
   | RoleLinear2D => false
@@ -45,12 +57,25 @@ Definition clamp_bpw (B : Z) : Z :=
   else 9.
 
 (* Select target odd m-format bit-width (m = mantissa bits without sign):
-   - Any non-2D tensor (1D, 3D, 4D) or sensitive role -> M9_BPW (9, R=1023)
-   - Otherwise (2D standard linear weight) -> clamp_bpw B_user in {3, 5, 7, 9}. *)
+   - 2D LM head -> M7_BPW (7, R=255), unified with ptlf_pure_log.ptlf_select_bpw_z
+   - Any non-2D tensor (1D, 3D, 4D) or other sensitive role -> M9_BPW (9, R=1023)
+   - Otherwise (2D standard linear weight) -> clamp_bpw B_user in {2, 3, 5, 7, 9}. *)
 Definition select_tensor_bpw (B_user rank : Z) (role : tensor_role) : Z :=
-  if orb (negb (rank =? 2)) (is_important_role role)
-  then M9_BPW
-  else clamp_bpw B_user.
+  match role with
+  | RoleLMHead   => if rank =? 2 then M7_BPW else M9_BPW
+  | RoleLinear2D => if rank =? 2 then clamp_bpw B_user else M9_BPW
+  | _            => M9_BPW
+  end.
+
+Theorem select_tensor_bpw_unified : forall B_user rank role,
+  select_tensor_bpw B_user rank role =
+  ptlf_select_bpw_z B_user rank (tensor_role_to_z role).
+Proof.
+  intros B_user rank role.
+  destruct role; unfold select_tensor_bpw, ptlf_select_bpw_z, tensor_role_to_z,
+    M7_BPW, M9_BPW, clamp_bpw, clamp_odd_bpw;
+    destruct (rank =? 2); reflexivity.
+Qed.
 
 Record ptlf_disk_tensor : Type := mk_ptlf_disk_tensor {
   td_role : tensor_role;
@@ -64,10 +89,22 @@ Definition ptlf_load_tensor (B_user : Z) (dt : ptlf_disk_tensor) : ptlf_quant_te
 
 Theorem important_roles_always_m9 : forall B_user dt,
   is_important_role (td_role dt) = true ->
+  td_role dt <> RoleLMHead ->
   qten_bpw (ptlf_load_tensor B_user dt) = M9_BPW.
 Proof.
-  intros B_user dt Himp. unfold ptlf_load_tensor, select_tensor_bpw; simpl.
-  rewrite Himp, Bool.orb_true_r. reflexivity.
+  intros B_user dt Himp Hnlm.
+  unfold ptlf_load_tensor, select_tensor_bpw; simpl.
+  destruct (td_role dt); try reflexivity; [contradiction | discriminate].
+Qed.
+
+Theorem lmhead_2d_always_m7 : forall B_user dt,
+  td_rank dt = 2 ->
+  td_role dt = RoleLMHead ->
+  qten_bpw (ptlf_load_tensor B_user dt) = M7_BPW.
+Proof.
+  intros B_user dt Hrk Hrole.
+  unfold ptlf_load_tensor, select_tensor_bpw; simpl.
+  rewrite Hrk, Hrole; reflexivity.
 Qed.
 
 Theorem non_2d_always_m9 : forall B_user dt,
@@ -76,7 +113,7 @@ Theorem non_2d_always_m9 : forall B_user dt,
 Proof.
   intros B_user dt Hrk. unfold ptlf_load_tensor, select_tensor_bpw; simpl.
   replace (td_rank dt =? 2) with false by (symmetry; apply Z.eqb_neq; exact Hrk).
-  reflexivity.
+  destruct (td_role dt); reflexivity.
 Qed.
 
 Theorem linear2d_uses_odd_bpw : forall B_user dt,
@@ -91,7 +128,7 @@ Proof.
   destruct HB as [->|[->|[->| ->]]]; reflexivity.
 Qed.
 
-(* 4-row-interleaved cache-aligned block index for q8-style GEMM tiles *)
+(* 4-row-interleaved cache-aligned block index for odd-m GEMM tiles *)
 Definition repack_blk_idx (n_rows4 nb r b : Z) : Z :=
   if r <? n_rows4
   then ((Z.shiftr r 2) * nb + b) * 4 + Z.land r 3
@@ -124,4 +161,143 @@ Proof.
     assert (Hq1 : r / 4 < n_rows / 4) by (apply Z.div_lt_upper_bound; lia).
     nia.
   - nia.
+Qed.
+
+(* ===================================================================== *)
+(* Model Loader Architecture, Layer, Role & Packing Policies             *)
+(* arch_id: 0=OTHER, 1=GEMMA2/3, 2=GEMMA4, 3=SMALLTHINKER, 4=QWEN3MOE    *)
+(* ===================================================================== *)
+
+Definition loader_use_geglu (arch_id : Z) (has_ple_or_altup : bool) : bool :=
+  orb (orb (arch_id =? 1) (arch_id =? 2)) has_ple_or_altup.
+
+Definition loader_use_reglu (arch_id : Z) : bool :=
+  arch_id =? 3.
+
+Definition loader_use_v_norm (arch_id : Z) : bool :=
+  arch_id =? 2.
+
+Definition loader_moe_pre_attn_router (arch_id : Z) : bool :=
+  arch_id =? 3.
+
+Definition loader_moe_norm_weights
+    (arch_id : Z) (expert_weights_norm has_gate_inp_b has_gate_inp_s : bool) : bool :=
+  orb expert_weights_norm (orb has_gate_inp_b (orb has_gate_inp_s (arch_id =? 4))).
+
+Definition loader_attn_scale_is_one (arch_id : Z) (has_altup : bool) : bool :=
+  orb (arch_id =? 2) has_altup.
+
+Definition loader_embd_scale_enabled (arch_id : Z) (has_ple_or_altup : bool) : bool :=
+  orb (orb (arch_id =? 1) (arch_id =? 2)) has_ple_or_altup.
+
+Definition loader_kv_src_layer (has_kv : bool) (kv_src l : Z) : Z :=
+  if andb (negb has_kv) (andb (0 <=? kv_src) (kv_src <? l))
+  then kv_src
+  else -1.
+
+Theorem loader_kv_src_valid : forall has_kv kv_src l,
+  let res := loader_kv_src_layer has_kv kv_src l in
+  res = -1 \/ 0 <= res < l.
+Proof.
+  intros has_kv kv_src l.
+  unfold loader_kv_src_layer.
+  destruct has_kv; simpl; [left; reflexivity|].
+  destruct (Z.leb_spec 0 kv_src); simpl; [|left; reflexivity].
+  destruct (Z.ltb_spec kv_src l); simpl; [right; lia | left; reflexivity].
+Qed.
+
+Definition loader_can_left_rot
+    (has_ple_or_altup has_post_norm has_laurel has_out_scale embd_div32 : bool) : bool :=
+  andb (negb has_ple_or_altup)
+    (andb (negb has_post_norm)
+      (andb (negb has_laurel)
+        (andb (negb has_out_scale) embd_div32))).
+
+(* Router gamma source selector:
+   0=NONE, 1=FFN_NORM, 2=PRE_NORM_2, 3=GATE_INP_S *)
+Definition loader_router_gamma_sel
+    (moe_pre_attn has_gate_inp_s has_pre_norm_2 : bool) : Z :=
+  if moe_pre_attn then 0
+  else if has_gate_inp_s then 3
+  else if has_pre_norm_2 then 2
+  else 1.
+
+Theorem loader_router_gamma_sel_bounds : forall a b c,
+  0 <= loader_router_gamma_sel a b c <= 3.
+Proof.
+  intros [] [] []; simpl; lia.
+Qed.
+
+(* Role classification precedence over 6-bit name-match mask:
+   bit0 (1):  norm/bias     -> 0 (NORM_1D)
+   bit1 (2):  altup/ple     -> 2 (ALTUP)
+   bit2 (4):  moe/exp       -> 3 (MOE)
+   bit3 (8):  embd          -> 4 (EMBED)
+   bit4 (16): output/lmhead -> 5 (LMHEAD)
+   bit5 (32): lora/laurel   -> 6 (LORA)
+   none                     -> 7 (LINEAR_2D) *)
+Definition loader_classify_role (n_dims mask : Z) : Z :=
+  if negb (n_dims =? 2) then
+    if n_dims =? 1 then 0 else 1
+  else if negb (Z.land mask 1 =? 0) then 0
+  else if negb (Z.land mask 2 =? 0) then 2
+  else if negb (Z.land mask 4 =? 0) then 3
+  else if negb (Z.land mask 8 =? 0) then 4
+  else if negb (Z.land mask 16 =? 0) then 5
+  else if negb (Z.land mask 32 =? 0) then 6
+  else 7.
+
+Theorem loader_classify_role_bounds : forall n_dims mask,
+  0 <= loader_classify_role n_dims mask <= 7.
+Proof.
+  intros n_dims mask.
+  unfold loader_classify_role.
+  destruct (n_dims =? 2); simpl.
+  - repeat match goal with
+    | |- context[if ?c then _ else _] => destruct c
+    end; lia.
+  - destruct (n_dims =? 1); lia.
+Qed.
+
+(* Load-time weight packing mode:
+   0=POLY, 1=DIRECT_M9, 2=DIRECT_M7, 3=AMX_M7 *)
+Definition loader_pack_mode (B corr_k has_amx_or_vnni n_rows nb : Z) : Z :=
+  if orb (n_rows <=? 0) (nb <=? 0) then 0
+  else if andb (B =? 7)
+               (andb (negb (has_amx_or_vnni =? 0))
+                     (andb (16 <=? n_rows) (Z.land n_rows 15 =? 0))) then 3
+  else if andb (9 <=? B) (corr_k =? 0) then 1
+  else if andb (B =? 7) (corr_k =? 0) then 2
+  else 0.
+
+Theorem loader_pack_mode_bounds : forall B corr_k has_amx_or_vnni n_rows nb,
+  0 <= loader_pack_mode B corr_k has_amx_or_vnni n_rows nb <= 3.
+Proof.
+  intros B corr_k has_amx_or_vnni n_rows nb.
+  unfold loader_pack_mode.
+  repeat match goal with
+  | |- context[if ?c then _ else _] => destruct c
+  end; lia.
+Qed.
+
+Definition loader_swar2_guard (B : Z) : Z :=
+  if B <=? 2 then 11 else 12.
+
+Theorem loader_swar2_guard_bounds : forall B,
+  11 <= loader_swar2_guard B <= 12.
+Proof.
+  intros B. unfold loader_swar2_guard. destruct (B <=? 2); lia.
+Qed.
+
+Definition loader_corr_pre_sh (nb_pow2 : Z) : Z :=
+  if nb_pow2 <=? 32 then 0
+  else if nb_pow2 <=? 512 then 4
+  else 8.
+
+Theorem loader_corr_pre_sh_bounds : forall nb_pow2,
+  0 <= loader_corr_pre_sh nb_pow2 <= 8.
+Proof.
+  intros nb_pow2. unfold loader_corr_pre_sh.
+  destruct (nb_pow2 <=? 32); [lia|].
+  destruct (nb_pow2 <=? 512); lia.
 Qed.

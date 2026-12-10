@@ -20,31 +20,16 @@ let body = {|/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #include <string.h>
 
 static inline ptlf_role_t ptlf_classify_tensor_role(const char * name, int n_dims) {
-    if (n_dims != 2) {
-        return (n_dims == 1) ? PTLF_ROLE_NORM_1D : PTLF_ROLE_TENSOR_3D;
+    int32_t mask = 0;
+    if (name != NULL) {
+        if (strstr(name, "norm") != NULL || strstr(name, "bias") != NULL) mask |= 1;
+        if (strstr(name, "altup") != NULL || strstr(name, "per_layer") != NULL || strstr(name, "ple") != NULL) mask |= 2;
+        if (strstr(name, "moe") != NULL || strstr(name, "exp") != NULL || strstr(name, "ffn_gate_inp") != NULL) mask |= 4;
+        if (strstr(name, "token_embd") != NULL || strstr(name, "embd") != NULL) mask |= 8;
+        if ((strncmp(name, "output", 6) == 0) || strstr(name, "lm_head") != NULL) mask |= 16;
+        if (strstr(name, "lora") != NULL || strstr(name, "laurel") != NULL) mask |= 32;
     }
-    if (name == NULL) {
-        return PTLF_ROLE_LINEAR_2D;
-    }
-    if (strstr(name, "norm") != NULL || strstr(name, "bias") != NULL) {
-        return PTLF_ROLE_NORM_1D;
-    }
-    if (strstr(name, "altup") != NULL || strstr(name, "per_layer") != NULL || strstr(name, "ple") != NULL) {
-        return PTLF_ROLE_ALTUP;
-    }
-    if (strstr(name, "moe") != NULL || strstr(name, "exp") != NULL || strstr(name, "ffn_gate_inp") != NULL) {
-        return PTLF_ROLE_MOE;
-    }
-    if (strstr(name, "token_embd") != NULL || strstr(name, "embd") != NULL) {
-        return PTLF_ROLE_EMBED;
-    }
-    if ((strncmp(name, "output", 6) == 0) || strstr(name, "lm_head") != NULL) {
-        return PTLF_ROLE_LMHEAD;
-    }
-    if (strstr(name, "lora") != NULL || strstr(name, "laurel") != NULL) {
-        return PTLF_ROLE_LORA;
-    }
-    return PTLF_ROLE_LINEAR_2D;
+    return (ptlf_role_t) ptlf_ext_loader_classify_role((int32_t) n_dims, mask);
 }
 
 static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
@@ -74,9 +59,12 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
     const int corr_k    = (int) ptlf_ext_select_corr_k(enable_corr != 0, (int32_t) B);
     const size_t total_blks = (n_rows4 && nb) ? (n_rows4 * nb) : 1;
 
-    const int use_amx_m7 = (B == 7 && (ptlf_isa_amx_available() || ptlf_isa_has_vnni()) && n_rows >= 16 && (n_rows % 16u == 0u));
-    const int direct_m9 = (B >= 9 && corr_k == 0 && n_rows4 > 0 && nb > 0);
-    const int direct_m7 = (B == 7 && corr_k == 0 && !use_amx_m7 && n_rows4 > 0 && nb > 0);
+    const int32_t has_amx_or_vnni = (ptlf_isa_amx_available() || ptlf_isa_has_vnni()) ? 1 : 0;
+    const int32_t pack_mode = ptlf_ext_loader_pack_mode(
+        (int32_t) B, (int32_t) corr_k, has_amx_or_vnni, (int32_t) n_rows, (int32_t) nb);
+    const int use_amx_m7  = (pack_mode == 3);
+    const int direct_m9   = (pack_mode == 1);
+    const int direct_m7   = (pack_mode == 2);
     const int direct_fast = (direct_m9 || direct_m7);
 
     out->row_scales  = (uint16_t *) calloc(n_rows4 ? n_rows4 : 1, sizeof(uint16_t));
@@ -169,7 +157,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
             if (r_max_res > 0) {
                 const int32_t q_max_u = (int32_t)(r_max_res >> 8);
                 const int32_t q_max   = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
-                const int pre_sh      = (nb_pow2 <= 32) ? 0 : ((nb_pow2 <= 512) ? 4 : 8);
+                const int pre_sh      = (int) ptlf_ext_loader_corr_pre_sh((int32_t) nb_pow2);
                 const uint16_t pre_sc = (pre_sh > 0) ? p16_of_pos_int(1 << pre_sh) : PTLF_ONE16;
                 ptlf_decode_rot_fx_exact_vec_simd(hbuf, res_all, nb * 32, q_max_u, pre_sh);
                 if (nb < nb_pow2) {
@@ -258,7 +246,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
         /* Already packed directly into out->raw_i16 / out->raw_i8 with zero q_u32 round-trip */
     } else if (B <= 3 && n_rows4 > 0 && nb > 0) {
         const size_t n_tiles4 = n_rows4 / 4u;
-        const int g_swar = (B <= 2) ? 11 : 12;
+        const int g_swar = (int) ptlf_ext_loader_swar2_guard((int32_t) B);
         out->swar2_i16 = (int16_t *) malloc(n_tiles4 * nb * 64u * sizeof(int16_t));
         if (out->swar2_i16) {
 #ifdef _OPENMP
@@ -302,7 +290,7 @@ static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
             packed_ok = 1;
         }
     } else if (B == 7 && n_rows4 > 0 && nb > 0) {
-        if ((ptlf_isa_amx_available() || ptlf_isa_has_vnni()) && n_rows >= 16 && (n_rows % 16u == 0u)) {
+        if (use_amx_m7) {
             const size_t n_panels16 = n_rows / 16u;
             out->n_rows16    = n_panels16 * 16u;
             out->amx_b       = (int8_t  *) malloc(n_panels16 * nb * 512u);

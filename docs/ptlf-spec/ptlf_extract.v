@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_log_lut ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost ptlf_stateless_train.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_log_lut ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost ptlf_stateless_train ptlf_oracle.
 
 Extraction Language OCaml.
 
@@ -31,7 +31,8 @@ Extraction NoInline
   b8_mac_i8 b8_mac2x2_i8 b8_mac4x2_dot32 b8_mac_m9 b8_dot_i16_i8 b8_dot_i16
   b8_swar2_mac_m7 b8_swar2_mac_m9 b8_swar2_mac2_m2 b8_swar2_mac2_m3 b8_swar2_mac2_m5
   b32_u8_bias128 b32_sad_u8 b8_dpbusd b8_dpbusd_pair b8_dpwssd b32_set1_i8
-  b32_zip_lo_i8 b32_zip_hi_i8 b8_smmla2 b8_zip64_2x2 b8_combine_lo4 b8_sdot_i8.
+  b32_zip_lo_i8 b32_zip_hi_i8 b8_smmla2 b8_zip64_2x2 b8_combine_lo4 b8_sdot_i8
+  b32_oracle_dot_i8.
 
 Extract Inlined Constant Z.shiftr => "(asr)".
 Extract Inlined Constant Z.shiftl => "(lsl)".
@@ -156,11 +157,25 @@ Extraction "ptlf_extracted.ml"
   m_q8_bexp_rungs
   m_q8_encode_norm_r
   m_q8_encode_hsum
-  (* Repacked loader layout primitives *)
+  (* Repacked loader layout & policy primitives *)
   M9_BPW
   M9_WORDS_PER_BLK
   repack_blk_idx
   select_corr_k
+  loader_use_geglu
+  loader_use_reglu
+  loader_use_v_norm
+  loader_moe_pre_attn_router
+  loader_moe_norm_weights
+  loader_attn_scale_is_one
+  loader_embd_scale_enabled
+  loader_kv_src_layer
+  loader_can_left_rot
+  loader_router_gamma_sel
+  loader_classify_role
+  loader_pack_mode
+  loader_swar2_guard
+  loader_corr_pre_sh
   (* Pure-PTLF16 training & polynomial-m7 optimizer state primitives *)
   P16_PI
   P16_TWOPI
@@ -389,4 +404,61 @@ Extraction "ptlf_extracted.ml"
   ptlf_train_omp_use
   ptlf_rung_step_z
   cost_train_step_mins
-  cost_train_step_mb.
+  cost_train_step_mb
+  (* Proved 32-lane ternary-peel sign oracle & causal diffusion primitives *)
+  oracle_bitpos
+  oracle_bitpos_id
+  oracle_lane_weight
+  oracle_block_dot_step
+  oracle_keep_p16
+  oracle_sign_p16
+  oracle_keep_i8
+  oracle_sign_i8
+  oracle_c255_clamp
+  oracle_role_enabled
+  oracle_lmhead_verify_bpw
+  oracle_peel_bpw
+  oracle_should_refresh
+  oracle_select_k
+  oracle_block_scale_q16
+  oracle_block_accum
+  oracle_c255_from_kept
+  oracle_floor_p16
+  oracle_should_replace_min
+  oracle_heap_parent
+  oracle_heap_left
+  oracle_heap_right
+  oracle_tile4_id
+  oracle_tile4_base
+  isa_oracle_m7_step_b32
+  ptlf_diff_verify_tok
+  ptlf_diff_advance
+  ptlf_diff_cache_hit_check
+  ptlf_altup_is_active_stream
+  ptlf_moe_route_prob
+  p16_reglu_z
+  ptlf_layer_rope_n_rot
+  ptlf_attn_ctx_end
+  p16_tanh_z
+  p16_gelu_tanh_z
+  p16_geglu_z
+  p16_softcap_z
+  ptlf_attn_sh_v
+  ptlf_rope_is_split
+  ptlf_altup_correct_elem
+  ptlf_diff_clamp_block_len
+  ptlf_diff_rem_budget
+  ptlf_diff_cache_can_serve
+  ptlf_diff_cache_store_count
+  ptlf_diff_should_reset_block
+  ptlf_moe_norm_weight_elem
+  p16_swiglu_clamped_z
+  oracle_quant_act_p16_elem
+  oracle_pack_p16_cal_elem
+  oracle_phase_a_p16_accum
+  dn_conv_mac_p16
+  dn_beta_p16
+  dn_decay_p16
+  dn_delta_err_p16
+  dn_state_update_p16
+  dn_out_gate_p16.

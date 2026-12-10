@@ -4,7 +4,41 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#if defined(__CUDACC__)
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_runtime.h>
+#define cudaError_t              hipError_t
+#define cudaSuccess              hipSuccess
+#define cudaMalloc               hipMalloc
+#define cudaFree                 hipFree
+#define cudaMemcpy               hipMemcpy
+#define cudaMemset               hipMemset
+#define cudaMemcpyHostToDevice   hipMemcpyHostToDevice
+#define cudaMemcpyDeviceToHost   hipMemcpyDeviceToHost
+#define cudaMemcpyToSymbol(sym, src, sz) hipMemcpyToSymbol(HIP_SYMBOL(sym), (src), (sz))
+#define cudaGetDeviceCount       hipGetDeviceCount
+#define cudaDeviceSynchronize    hipDeviceSynchronize
+#define cudaGetLastError         hipGetLastError
+#define cudaGetDeviceProperties  hipGetDeviceProperties
+#define cudaDeviceProp           hipDeviceProp_t
+#define cudaMemGetInfo           hipMemGetInfo
+#define __shfl_xor_sync(mask, v, d) __shfl_xor((v), (d), 32)
+#define __shfl_sync(mask, v, l)     __shfl((v), (l), 32)
+#define __syncwarp(mask)            __syncthreads()
+__device__ __forceinline__ int32_t ptlf_hip_dp4a(int32_t a, int32_t b, int32_t c) {
+    uint32_t ua = (uint32_t)a;
+    uint32_t ub = (uint32_t)b;
+    int32_t a0 = (int8_t)(ua & 0xFFu);
+    int32_t a1 = (int8_t)((ua >> 8) & 0xFFu);
+    int32_t a2 = (int8_t)((ua >> 16) & 0xFFu);
+    int32_t a3 = (int8_t)((ua >> 24) & 0xFFu);
+    int32_t b0 = (int8_t)(ub & 0xFFu);
+    int32_t b1 = (int8_t)((ub >> 8) & 0xFFu);
+    int32_t b2 = (int8_t)((ub >> 16) & 0xFFu);
+    int32_t b3 = (int8_t)((ub >> 24) & 0xFFu);
+    return c + (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3);
+}
+#define __dp4a(a, b, c) ptlf_hip_dp4a((a), (b), (c))
+#elif defined(__CUDACC__)
 #include <mma.h>
 #endif
 #if !defined(PTLF_BIAS16)
@@ -17,8 +51,9 @@
 #define PTLF_INV_LN_T16 16592
 #endif
 #define PTLF_D_LOG_LUT_N 2826
+#define PTLF_D_K_LUT_N 430
 #define PTLF_D_RUNG_INIT 14336
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __constant__ uint16_t ptlf_d_log1p_lut[PTLF_D_LOG_LUT_N];
 __device__ __constant__ uint16_t ptlf_d_log1m_lut[PTLF_D_LOG_LUT_N];
 #else
@@ -590,7 +625,7 @@ __global__ void ptlf_cuda_m_gemm_dp4a_kernel(uint16_t * dst, const int8_t * w_i8
     }
 }
 __global__ void ptlf_cuda_m_gemm_wmma_kernel(uint16_t * dst, const int8_t * w_i8, const uint16_t * w_scales, const uint16_t * row_scales, const int8_t * x_i8, const uint16_t * x_scales, uint16_t s_T, uint16_t had5_scale, uint32_t n_rows, uint32_t n_tokens, uint32_t nb) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     __shared__ int8_t s_a[16][32];
     __shared__ int8_t s_b[16][32];
     __shared__ int32_t s_dots[256];
@@ -1132,5 +1167,120 @@ __global__ void ptlf_cuda_attn_bwd_phase2_kernel(
             dv[kv_base + (size_t)d] = ptlf_d_acc_finish(vsum, vq);
             dk[kv_base + (size_t)d] = ptlf_d_acc_finish(ksum, kq);
         }
+    }
+}
+
+/* Bit-exact device m_q8 epilogue matching Rocq ptlf_ext_m_q8_encode_hsum */
+__device__ __forceinline__ uint16_t ptlf_d_m_q8_encode_norm_r(
+        int neg, int32_t r_bias, int32_t bexp, int32_t s_norm, const uint16_t * k_lut) {
+    if (s_norm <= 0) {
+        return 0;
+    }
+    int32_t q_hi = 0;
+    int32_t s_use = s_norm;
+    if (s_norm >= 7714527) {
+        q_hi = 1;
+        s_use = ((((s_norm + 32) >> 6) * 2227) + 32) >> 6;
+    }
+    int32_t idx0 = ((((s_use + 1024) >> 11) - 2048) + 2) >> 2;
+    int32_t idx = (idx0 < 0) ? 0 : ((idx0 > 429) ? 429 : idx0);
+    int32_t k = (int32_t)k_lut[idx];
+    int32_t bexp_r = ((bexp * 298180) + 512) >> 10;
+    int32_t r_raw = 16384 + r_bias + (q_hi * 256) + k + bexp_r;
+    uint16_t r_out = (uint16_t)((r_raw < 1) ? 1 : ((r_raw > PTLF_CODE_MAX16) ? PTLF_CODE_MAX16 : r_raw));
+    return neg ? (uint16_t)(PTLF_SIGN16 | r_out) : r_out;
+}
+
+__device__ __forceinline__ uint16_t ptlf_d_m_q8_encode_hsum(
+        int32_t hsum, int32_t r_bias, int32_t sh_tot, const uint16_t * k_lut) {
+    if (hsum == 0 || r_bias <= -1000000000) {
+        return 0;
+    }
+    if (hsum <= -2147483647) {
+        return ptlf_d_m_q8_encode_norm_r(1, r_bias, (30 + sh_tot) - 9, 8388607, k_lut);
+    }
+    int neg = (hsum < 0);
+    int32_t mag = neg ? (-hsum) : hsum;
+    int32_t e2 = 31 - __clz((uint32_t)mag);
+    int32_t s_norm = (e2 <= 22)
+        ? (mag << (22 - e2))
+        : (int32_t)(((uint32_t)mag + (1u << (e2 - 23))) >> (e2 - 22));
+    return ptlf_d_m_q8_encode_norm_r(neg, r_bias, (e2 + sh_tot) - 9, s_norm, k_lut);
+}
+
+/* Native 4-row tiled m7 GEMM/GEMV kernel: bit-exact with CPU ptlf_gemm_tile4x1_q8.
+ * Grid: ((n_rows + 3) / 4, n_tokens), Block: 128 threads (4 sub-warps of 32 lanes,
+ * 1 sub-warp per row of the 4-row tile). Each sub-warp splits the 8 4-byte words
+ * across j = lane & 7 and 16-block chunks across grp = lane >> 3. */
+__global__ void ptlf_cuda_m7_tiled_gemm_kernel(
+        uint16_t       * dst,
+        const int8_t   * raw_i8,
+        const int16_t  * w_rel,
+        const int32_t  * row_r_bias,
+        const uint16_t * k_lut,
+        uint16_t         s_T,
+        const int8_t   * x_i8,
+        const int16_t  * x_rel,
+        const int16_t  * tok_q,
+        const uint16_t * tok_nz,
+        const uint16_t * s_rms,
+        int16_t          tok_q0,
+        uint16_t         tok_nz0,
+        uint16_t         s_rms0,
+        uint32_t         n_rows,
+        uint32_t         n_tokens,
+        uint32_t         nb,
+        int32_t          sh_chunk) {
+    uint32_t w    = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t r    = (blockIdx.x << 2u) + w;
+    uint32_t t    = blockIdx.y;
+    if (r >= n_rows || t >= n_tokens) {
+        return;
+    }
+    uint16_t r_sT   = ptlf_d_code_r(s_T);
+    uint16_t r_srms = s_rms ? ptlf_d_code_r(s_rms[t]) : ptlf_d_code_r(s_rms0);
+    uint16_t tnz    = tok_nz ? tok_nz[t] : tok_nz0;
+    int32_t  wrb    = row_r_bias[r];
+    if (r_sT == 0 || r_srms == 0 || tnz == 0 || wrb <= -1000000000) {
+        if (lane == 0u) {
+            dst[(size_t)t * (size_t)n_rows + (size_t)r] = 0;
+        }
+        return;
+    }
+    uint32_t j   = lane & 7u;
+    uint32_t grp = lane >> 3u;
+    size_t tile_blk_base = ((size_t)(r >> 2u) * (size_t)nb * 4u) + (size_t)(r & 3u);
+    const int32_t * raw_i32 = (const int32_t *)raw_i8;
+    const int32_t * x_tok32 = (const int32_t *)(x_i8 + (size_t)t * (size_t)nb * 32u);
+    const int16_t * x_rel_t = x_rel + (size_t)t * (size_t)nb;
+    int32_t tot = 0;
+    for (uint32_t b0 = grp * 16u; b0 < nb; b0 += 64u) {
+        uint32_t bend = (b0 + 16u < nb) ? (b0 + 16u) : nb;
+        int32_t c = 0;
+        for (uint32_t b = b0; b < bend; ++b) {
+            size_t blk_idx = tile_blk_base + (size_t)b * 4u;
+            int32_t sc = (((int32_t)w_rel[blk_idx] * (int32_t)x_rel_t[b]) + 16384) >> 15;
+            int32_t w4 = raw_i32[blk_idx * 8u + j];
+            int32_t x4 = x_tok32[(size_t)b * 8u + j];
+            int32_t q  = __dp4a(w4, x4, 0);
+            c += q * sc;
+        }
+        tot += (c >> sh_chunk);
+    }
+    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 16);
+    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 8);
+    int32_t hsum = tot >> 3;
+    hsum += __shfl_xor_sync(0xFFFFFFFFu, hsum, 4);
+    hsum += __shfl_xor_sync(0xFFFFFFFFu, hsum, 2);
+    hsum += __shfl_xor_sync(0xFFFFFFFFu, hsum, 1);
+    if (lane == 0u) {
+        int32_t tq = (int32_t)(tok_q ? tok_q[t] : tok_q0);
+        int32_t r_bias = wrb
+            + ((int32_t)r_sT - PTLF_BIAS16)
+            + ((int32_t)r_srms - PTLF_BIAS16)
+            + (tq * 256);
+        dst[(size_t)t * (size_t)n_rows + (size_t)r] =
+            ptlf_d_m_q8_encode_hsum(hsum, r_bias, sh_chunk + 3, k_lut);
     }
 }

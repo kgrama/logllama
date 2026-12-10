@@ -9,8 +9,23 @@
 extern "C" {
 #endif
 
-// Returns 1 if PTLF_CUDA=1 is set and a CUDA device is available, else 0.
+// Returns 1 if PTLF_CUDA=1 is set and a CUDA/HIP device is available, else 0.
 int ptlf_cuda_enabled(void);
+
+// Elementwise PTLF16 multiply on CUDA/HIP GPU: dst[i] = a[i] * b[i].
+int ptlf_cuda_mul_run(uint16_t * dst, const uint16_t * a, const uint16_t * b, uint32_t n);
+
+// Elementwise PTLF16 add on CUDA/HIP GPU (uses constant-memory log1p/log1m LUTs).
+int ptlf_cuda_add_run(uint16_t * dst, const uint16_t * a, const uint16_t * b, uint32_t n);
+
+// Row-wise PTLF16 RMSNorm on CUDA/HIP GPU (uses 32-lane sub-warp butterfly reduction).
+int ptlf_cuda_rmsnorm_run(
+    uint16_t       * dst,
+    const uint16_t * x,
+    const uint16_t * gamma,
+    uint16_t         eps,
+    uint32_t         n_rows,
+    uint32_t         n_cols);
 
 // Run m-format GEMM/GEMV on CUDA GPU (DP4A for n_tokens < 16, INT8 WMMA Tensor Core for n_tokens >= 16).
 // Returns 1 on success, 0 to fall back to CPU.
@@ -114,6 +129,26 @@ int ptlf_cuda_attn_bwd_sw_run(
     int              head_dim,
     uint16_t         attn_scale,
     size_t           n_tokens);
+
+// Run native 4-row tiled m7 GEMM/GEMV on CUDA/HIP GPU (bit-exact with CPU ptlf_gemm_tile4x1_q8).
+// Caches (d_raw_i8, d_w_rel, d_row_r_bias) in VRAM keyed by raw_i8.
+// Returns 1 on success, 0 to fall back to CPU.
+int ptlf_cuda_m7_tiled_gemm_run(
+    uint16_t       * dst,
+    const int8_t   * raw_i8,
+    const int16_t  * w_rel,
+    const int32_t  * row_r_bias,
+    uint16_t         s_T,
+    const int8_t   * x_i8,
+    const int16_t  * x_rel,
+    const int16_t  * tok_q,
+    const uint16_t * tok_nz,
+    const uint16_t * s_rms,
+    uint32_t         n_rows,
+    uint32_t         n_rows4,
+    uint32_t         n_tokens,
+    uint32_t         nb,
+    int32_t          sh_chunk);
 
 #ifdef __cplusplus
 }
