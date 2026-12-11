@@ -17,6 +17,7 @@
 *.log
 *.metallib
 *.o
+!ggml/src/ptlf/obj/*.o
 *.so
 *.swp
 *.tmp
