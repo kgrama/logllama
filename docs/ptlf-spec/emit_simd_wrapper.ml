@@ -1020,6 +1020,9 @@ static inline void ptlf_q8_tile4x2_raw_i16_simd(
         const int16_t * xi16_1, const int16_t * xrel_1,
         size_t nb, int sh_chunk) {
     ((void)B);
+    if (ptlf_isa_tile4x2_raw_i16_fast(out_hsum, wi16_tile, wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot00 = ptlf_isa_b8_set1(0), tot01 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot02 = ptlf_isa_b8_set1(0), tot03 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot10 = ptlf_isa_b8_set1(0), tot11 = ptlf_isa_b8_set1(0);
@@ -1075,6 +1078,9 @@ static inline void ptlf_q8_tile4x1_raw_i16_simd(
         const int16_t * xi16, const int16_t * xrel,
         size_t nb, int sh_chunk) {
     ((void)B);
+    if (ptlf_isa_tile4x1_raw_i16_fast(out_hsum, wi16_tile, wrel_tile, xi16, xrel, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot0 = ptlf_isa_b8_set1(0), tot1 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot2 = ptlf_isa_b8_set1(0), tot3 = ptlf_isa_b8_set1(0);
     for (size_t b0 = 0; b0 < nb; b0 += 2) {
@@ -1124,6 +1130,9 @@ static inline void ptlf_q8_tile4x2_raw_i8_simd(
         const int8_t * xi8_0, const int16_t * xrel_0,
         const int8_t * xi8_1, const int16_t * xrel_1,
         size_t nb, int sh_chunk) {
+    if (ptlf_isa_tile4x2_raw_i8_fast(out_hsum, wi8_tile, wrel_tile, xi8_0, xrel_0, xi8_1, xrel_1, nb, sh_chunk)) {
+        return;
+    }
     if (ptlf_isa_has_i8mm()) {
         ptlf_isa_b8_t tot = ptlf_isa_b8_set1(0);
         for (size_t b0 = 0; b0 < nb; b0 += 16) {
@@ -1190,6 +1199,9 @@ static inline void ptlf_q8_tile4x1_raw_i8_simd(
         const int8_t * wi8_tile, const int16_t * wrel_tile,
         const int8_t * xi8, const int16_t * xrel,
         size_t nb, int sh_chunk) {
+    if (ptlf_isa_tile4x1_raw_i8_fast(out_hsum, wi8_tile, wrel_tile, xi8, xrel, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot0 = ptlf_isa_b8_set1(0), tot1 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot2 = ptlf_isa_b8_set1(0), tot3 = ptlf_isa_b8_set1(0);
     for (size_t b0 = 0; b0 < nb; b0 += 16) {

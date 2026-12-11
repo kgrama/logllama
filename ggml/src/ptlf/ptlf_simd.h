@@ -14,42 +14,291 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Vectorized branchless mixed-m (Bw, Ba) relative element product via Rocq ISA */
+static inline void ptlf_m32_mixed_rel_prod_vec(uint16_t * out, int Bw, int Ba, const uint8_t * ws, const uint8_t * as_, size_t n) {
+    size_t i = 0;
+    const ptlf_isa_v16_t v_lw = ptlf_isa_v16_set1(ptlf_ext_m32_levels(Bw));
+    const ptlf_isa_v16_t v_la = ptlf_isa_v16_set1(ptlf_ext_m32_levels(Ba));
+    const ptlf_isa_v16_t v_sw = ptlf_isa_v16_set1(ptlf_ext_m32_stride(Bw));
+    const ptlf_isa_v16_t v_sa = ptlf_isa_v16_set1(ptlf_ext_m32_stride(Ba));
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(out + i, ptlf_ext_isa_m32_mixed_rel_prod_v16(
+            v_lw, v_sw, v_la, v_sa,
+            ptlf_isa_v16_loadu_u8(ws + i), ptlf_isa_v16_loadu_u8(as_ + i)));
+    }
+    for (; i < n; ++i) {
+        out[i] = m32_mixed_rel_prod(Bw, Ba, m32_unpack_u8(ws[i]), m32_unpack_u8(as_[i]));
+    }
+}
+
+/* Vectorized branchless PTLF16 multiply/divide/relu/neg via Rocq ISA */
+static inline void ptlf_p16_mul_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_mul_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_mul(a[i], b[i]);
+    }
+}
+
+static inline void ptlf_p16_div_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_div_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_div(a[i], b[i]);
+    }
+}
+
+static inline void ptlf_p16_div_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n) {
+    size_t i = 0;
+    const ptlf_isa_v16_t vs = ptlf_isa_v16_set1((int32_t)s);
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_div_v16(ptlf_isa_v16_loadu(a + i), vs));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_div(a[i], s);
+    }
+}
+
+static inline void ptlf_p16_mul_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n) {
+    size_t i = 0;
+    const ptlf_isa_v16_t vs = ptlf_isa_v16_set1((int32_t)s);
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_mul_v16(ptlf_isa_v16_loadu(a + i), vs));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_mul(a[i], s);
+    }
+}
+
+static inline void ptlf_p16_relu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_relu_v16(ptlf_isa_v16_loadu(src + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_relu(src[i]);
+    }
+}
+
+static inline void ptlf_p16_neg_vec(uint16_t * dst, const uint16_t * src, size_t n) {
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_neg_v16(ptlf_isa_v16_loadu(src + i)));
+    }
+    for (; i < n; ++i) {
+        dst[i] = p16_neg(src[i]);
+    }
+}
+
+static inline void ptlf_p16_add_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_add_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
+    }
+    for (; i < n; ++i) dst[i] = p16_add(a[i], b[i]);
+}
+static inline void ptlf_p16_sub_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
+    }
+    for (; i < n; ++i) dst[i] = p16_sub(a[i], b[i]);
+}
+static inline void ptlf_p16_exp_vec(uint16_t * dst, const uint16_t * src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = p16_exp(src[i]);
+}
+static inline void ptlf_p16_silu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = p16_silu(src[i]);
+}
+static inline void ptlf_p16_swiglu_vec(uint16_t * dst, const uint16_t * gate, const uint16_t * up, size_t n) {
+    ptlf_p16_silu_vec(dst, gate, n);
+    ptlf_p16_mul_vec(dst, dst, up, n);
+}
+static inline void ptlf_fwht32_vec(uint16_t * v) {
+    p16_fwht(5, v);
+    for (size_t i = 0; i < 32; ++i) v[i] = p16_shift_rung(-3, v[i]);
+}
+
+/* SIMD horizontal max-r over uint16_t array via Rocq v16 ISA */
+static inline uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v, size_t n) {
+    size_t i = 0;
+    ptlf_isa_v16_t vmax = ptlf_isa_v16_set1(0);
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        vmax = ptlf_isa_v16_max_u16(vmax, ptlf_ext_isa_p16_code_r_v16(ptlf_isa_v16_loadu(v + i)));
+    }
+    uint16_t r_max = ptlf_isa_v16_hmax_u16(vmax);
+    for (; i < n; ++i) {
+        uint16_t r = (uint16_t)(v[i] & PTLF_CODE_MAX16);
+        if (r > r_max) r_max = r;
+    }
+    return r_max;
+}
+
 /* Row-level linear int32_t accumulator for native PTLF16 reference ops */
 typedef struct {
     int32_t sum;
     int32_t q;
 } ptlf_acc_t;
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-extern void ptlf_m32_mixed_rel_prod_vec(uint16_t * out, int Bw, int Ba, const uint8_t * ws, const uint8_t * as_, size_t n);
-extern void ptlf_p16_mul_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
-extern void ptlf_p16_div_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
-extern void ptlf_p16_div_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n);
-extern void ptlf_p16_mul_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n);
-extern void ptlf_p16_relu_vec(uint16_t * dst, const uint16_t * src, size_t n);
-extern void ptlf_p16_neg_vec(uint16_t * dst, const uint16_t * src, size_t n);
-extern void ptlf_p16_add_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
-extern void ptlf_p16_sub_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
-extern void ptlf_p16_exp_vec(uint16_t * dst, const uint16_t * src, size_t n);
-extern void ptlf_p16_silu_vec(uint16_t * dst, const uint16_t * src, size_t n);
-extern void ptlf_p16_swiglu_vec(uint16_t * dst, const uint16_t * gate, const uint16_t * up, size_t n);
-extern void ptlf_fwht32_vec(uint16_t * v);
-extern uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v, size_t n);
-extern int32_t ptlf_p16_sum_block_acc(const uint16_t * v, size_t n, uint16_t r_max, int32_t * out_q);
-extern void ptlf_acc_merge(ptlf_acc_t * acc, int32_t c_sum, int32_t c_q);
-extern uint16_t ptlf_acc_finish(ptlf_acc_t acc);
-extern uint16_t ptlf_p16_sum_block256_rmax_vec(const uint16_t * v, size_t n, uint16_t r_max);
-extern uint16_t ptlf_p16_sum_block256_vec(const uint16_t * v, size_t n);
-extern uint16_t ptlf_p16_sum32_vec(const uint16_t * v);
-extern uint16_t ptlf_p16_sum_n_vec(const uint16_t * v, size_t n);
-extern void ptlf_p16_softmax_vec(uint16_t * dst, const uint16_t * x, size_t n);
-extern uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n);
-extern void ptlf_p16_gemv(uint16_t * dst, const uint16_t * W, const uint16_t * x, size_t n_rows, size_t n_cols, size_t r0, size_t r1);
-#ifdef __cplusplus
+static inline int32_t ptlf_p16_sum_block_acc(const uint16_t * v, size_t n, uint16_t r_max, int32_t * out_q) {
+    if (r_max == 0) {
+        *out_q = 0;
+        return 0;
+    }
+    const int32_t * mant = p16_mant_table();
+    const int32_t * inv_q = p16_inv_q_table();
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t c = v[i];
+        uint16_t r = (uint16_t)(c & PTLF_CODE_MAX16);
+        if (r == 0) continue;
+        int32_t d = q_max_u - (int32_t)(r >> 8);
+        if (d >= PTLF_ADD_CUTOFF) continue;
+        int32_t val = mant[r & 255] * inv_q[d];
+        sum += (c & PTLF_SIGN16) ? (-val) : val;
+    }
+    if (sum == 0) {
+        *out_q = 0;
+        return 0;
+    }
+    int neg = (sum < 0);
+    int32_t s = neg ? (-sum) : sum;
+    if (s < 16384) {
+        uint16_t exact = p16_sum_kahan(v, n);
+        uint16_t re = p16_code_r(exact);
+        if (re == 0) {
+            *out_q = 0;
+            return 0;
+        }
+        *out_q = (int32_t)(re >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+        int32_t val = mant[re & 255] * 2;
+        return (exact & PTLF_SIGN16) ? (-val) : val;
+    }
+    *out_q = q_max;
+    return (sum >> 10);
 }
-#endif
+
+static inline void ptlf_acc_merge(ptlf_acc_t * acc, int32_t c_sum, int32_t c_q) {
+    if (c_sum == 0) return;
+    if (acc->sum == 0) {
+        acc->sum = c_sum;
+        acc->q = c_q;
+    } else {
+        const int32_t * inv_q = p16_inv_q_table();
+        if (c_q == acc->q) {
+            acc->sum += c_sum;
+        } else if (c_q > acc->q) {
+            int32_t d = c_q - acc->q;
+            acc->sum = c_sum + ((d < PTLF_ADD_CUTOFF) ? ((acc->sum * inv_q[d]) >> 11) : 0);
+            acc->q = c_q;
+        } else {
+            int32_t d = acc->q - c_q;
+            if (d < PTLF_ADD_CUTOFF) acc->sum += (c_sum * inv_q[d]) >> 11;
+        }
+    }
+    int32_t s = ptlf_ext_abs(acc->sum);
+    while (s >= (1 << 20)) {
+        ptlf_ext_pair2_t norm = ptlf_ext_acc_norm1(acc->sum, acc->q);
+        acc->sum = norm.fst;
+        acc->q = norm.snd;
+        s = ptlf_ext_abs(acc->sum);
+    }
+}
+
+static inline uint16_t ptlf_acc_finish(ptlf_acc_t acc) {
+    if (acc.sum == 0) return 0;
+    int neg = (acc.sum < 0);
+    int32_t s = neg ? (-acc.sum) : acc.sum;
+    while (s >= (1 << 20)) {
+        s = (s * 1113) >> 11;
+        ++acc.q;
+    }
+    return p16_encode_mant(neg, acc.q, s << 10);
+}
+
+static inline uint16_t ptlf_p16_sum_block256_rmax_vec(const uint16_t * v, size_t n, uint16_t r_max) {
+    if (r_max == 0) return 0;
+    const int32_t * mant = p16_mant_table();
+    const int32_t * inv_q = p16_inv_q_table();
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t c = v[i];
+        uint16_t r = (uint16_t)(c & PTLF_CODE_MAX16);
+        if (r == 0) continue;
+        int32_t d = q_max_u - (int32_t)(r >> 8);
+        if (d >= PTLF_ADD_CUTOFF) continue;
+        int32_t val = mant[r & 255] * inv_q[d];
+        sum += (c & PTLF_SIGN16) ? (-val) : val;
+    }
+    if (sum == 0) return 0;
+    int neg = (sum < 0);
+    int32_t s = neg ? (-sum) : sum;
+    if (s < 16384) return p16_sum_kahan(v, n);
+    return p16_encode_mant(neg, q_max, s);
+}
+
+static inline uint16_t ptlf_p16_sum_block256_vec(const uint16_t * v, size_t n) {
+    return ptlf_p16_sum_block256_rmax_vec(v, n, ptlf_p16_max_r_vec_simd(v, n));
+}
+static inline uint16_t ptlf_p16_sum32_vec(const uint16_t * v) {
+    return ptlf_p16_sum_block256_vec(v, 32);
+}
+static inline uint16_t ptlf_p16_sum_n_vec(const uint16_t * v, size_t n) {
+    if (n <= 256) return ptlf_p16_sum_block256_vec(v, n);
+    uint16_t partials[256];
+    size_t np = 0;
+    for (size_t off = 0; off < n && np < 256; off += 256) {
+        size_t len = ((n - off) < 256) ? (n - off) : 256;
+        partials[np++] = ptlf_p16_sum_block256_vec(v + off, len);
+    }
+    return ptlf_p16_sum_block256_vec(partials, np);
+}
+
+/* Vectorized PTLF16 softmax: SIMD sub_v16 + gather-free exp_v32 + block-256 sum + div_v16 */
+static inline void ptlf_p16_softmax_vec(uint16_t * dst, const uint16_t * x, size_t n) {
+    if (n == 0) return;
+    uint16_t mx = x[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (p16_le_signed(mx, x[i])) mx = x[i];
+    }
+    const ptlf_isa_v16_t vmx = ptlf_isa_v16_set1(mx);
+    size_t i = 0;
+    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
+        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_loadu(x + i), vmx));
+    }
+    for (; i < n; ++i) dst[i] = p16_sub(x[i], mx);
+    ptlf_p16_exp_vec(dst, dst, n);
+    const uint16_t s = ptlf_p16_sum_n_vec(dst, n);
+    ptlf_p16_div_scalar_vec(dst, dst, s, n);
+}
+
+static inline uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n) {
+    ptlf_acc_t acc = {0, 0};
+    for (size_t off = 0; off < n; off += 256) {
+        uint16_t prod[256];
+        size_t len = ((n - off) < 256) ? (n - off) : 256;
+        ptlf_p16_mul_vec(prod, w + off, x + off, len);
+        int32_t cq = 0;
+        int32_t cs = ptlf_p16_sum_block_acc(prod, len, ptlf_p16_max_r_vec_simd(prod, len), &cq);
+        ptlf_acc_merge(&acc, cs, cq);
+    }
+    return ptlf_acc_finish(acc);
+}
+
+static inline void ptlf_p16_gemv(uint16_t * dst, const uint16_t * W, const uint16_t * x, size_t n_rows, size_t n_cols, size_t r0, size_t r1) {
+    ((void)n_rows);
+    for (size_t r = r0; r < r1; ++r) {
+        dst[r] = ptlf_p16_dot_vec(W + r * n_cols, x, n_cols);
+    }
+}
 
 static inline int ptlf_p16_block32_to_i16(int16_t * dst32, const uint16_t * src, size_t len, int32_t * out_q) {
     uint16_t r_max = ptlf_p16_max_r_vec_simd(src, len);
@@ -171,118 +420,363 @@ static inline void ptlf_p16_gemm(uint16_t * dst, const uint16_t * W, const uint1
     ptlf_p16_gemm_blas(dst, W, X, n_rows, n_cols, n_tokens, r0, r1);
 }
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-extern int32_t ptlf_mant_poly3_s32(int32_t k);
-extern int32_t ptlf_scale_down_binexp_s32(int32_t s, int32_t d);
-#ifdef __cplusplus
+static inline int32_t ptlf_mant_poly3_s32(int32_t k) {
+    return ptlf_ext_mant_poly3(k);
 }
-#endif
+
+static inline int32_t ptlf_scale_down_binexp_s32(int32_t s, int32_t d) {
+    return ptlf_ext_scale_down_binexp(s, d);
+}
 
 /* In-place 32-lane int32 FWHT32 via Rocq block-SIMD ISA */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_fwht32_i32_simd(int32_t * v);
+static inline void ptlf_fwht32_i32_simd(int32_t * v) {
+    ptlf_isa_b32_i32_storeu(v, ptlf_ext_isa_fwht32_b32(ptlf_isa_b32_i32_loadu(v)));
+}
 
 /* Fast runtime activation decode into signed Q11 linear int32 via Rocq isa_rot_fx_v32 */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_decode_rot_fx_vec_simd(int32_t * dst_fx, const uint16_t * src_p16, size_t n, int32_t q_max_u);
+static inline void ptlf_decode_rot_fx_vec_simd(int32_t * dst_fx, const uint16_t * src_p16, size_t n, int32_t q_max_u) {
+    size_t i = 0;
+    const ptlf_isa_v32_t vq = ptlf_isa_v32_set1(q_max_u);
+    for (; i + PTLF_ISA_V32_LANES <= n; i += PTLF_ISA_V32_LANES) {
+        int32_t z[16];
+        for (size_t k = 0; k < PTLF_ISA_V32_LANES; ++k) z[k] = (int32_t)src_p16[i + k];
+        ptlf_isa_v32_storeu(dst_fx + i, ptlf_ext_isa_rot_fx_v32(vq, ptlf_isa_v32_loadu(z)));
+    }
+    for (; i < n; ++i) {
+        uint16_t c = src_p16[i];
+        uint16_t r = (uint16_t)(c & PTLF_CODE_MAX16);
+        if (r == 0) {
+            dst_fx[i] = 0;
+        } else {
+            int32_t v = ptlf_ext_scale_down_binexp(ptlf_ext_mant_poly3(r & 255), q_max_u - (int32_t)(r >> 8));
+            dst_fx[i] = (c & PTLF_SIGN16) ? (-v) : v;
+        }
+    }
+}
 
 /* Exact load-time Z[T] Tribonacci decode via Rocq isa_rot_fx_exact_b8 */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_decode_rot_fx_exact_vec_simd(int32_t * dst_fx, const uint16_t * src_p16, size_t n, int32_t q_max_u, int pre_sh);
+static inline void ptlf_decode_rot_fx_exact_vec_simd(int32_t * dst_fx, const uint16_t * src_p16, size_t n, int32_t q_max_u, int pre_sh) {
+    size_t i = 0;
+    const ptlf_isa_b8_t vq = ptlf_isa_b8_set1(q_max_u);
+    for (; i + 8 <= n; i += 8) {
+        ptlf_isa_b8_t v = ptlf_ext_isa_rot_fx_exact_b8(vq, ptlf_isa_b8_loadu_u16_zext(src_p16 + i));
+        if (pre_sh > 0) v = ptlf_isa_b8_sra_var(v, pre_sh);
+        ptlf_isa_b8_storeu_i32(dst_fx + i, v);
+    }
+    for (; i < n; ++i) {
+        int32_t v = ptlf_ext_m_rot_fx_exact(q_max_u, (int32_t)src_p16[i]);
+        dst_fx[i] = (pre_sh > 0) ? ptlf_ext_asr(v, pre_sh) : v;
+    }
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_mirror_sign32_p16(uint16_t tmp[32], const uint16_t * src, size_t len);
+static inline void ptlf_mirror_sign32_p16(uint16_t tmp[32], const uint16_t * src, size_t len) {
+    if (len == 32) {
+        for (size_t i = 0; i < 32; ++i) {
+            uint16_t c = src[i];
+            tmp[i] = ((PTLF_HAD32_SIGN_MASK >> i) & 1u) ? p16_neg(c) : c;
+        }
+    } else {
+        size_t period = 2 * len;
+        for (size_t i = 0; i < 32; ++i) {
+            size_t m = i % period;
+            size_t si = (m < len) ? m : ((period - 1) - m);
+            uint16_t c = src[si];
+            tmp[i] = ((PTLF_HAD32_SIGN_MASK >> i) & 1u) ? p16_neg(c) : c;
+        }
+    }
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_pad_rot32_simd(uint16_t * rot32, const uint16_t * src, size_t len);
+static inline void ptlf_pad_rot32_simd(uint16_t * rot32, const uint16_t * src, size_t len) {
+    if (len == 0) {
+        memset(rot32, 0, 32 * sizeof(uint16_t));
+        return;
+    }
+    uint16_t tmp[32];
+    ptlf_mirror_sign32_p16(tmp, src, len);
+    uint16_t r_max = ptlf_p16_max_r_vec_simd(tmp, 32);
+    if (r_max == 0) {
+        memset(rot32, 0, 32 * sizeof(uint16_t));
+        return;
+    }
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max   = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t fx[32];
+    ptlf_decode_rot_fx_vec_simd(fx, tmp, 32, q_max_u);
+    ptlf_fwht32_i32_simd(fx);
+    int32_t q_out = q_max - 3;
+    uint16_t scale = (len < 32) ? p16_sqrt(p16_div(p16_of_pos_int((int32_t)len), p16_of_pos_int(32))) : PTLF_ONE16;
+    for (size_t i = 0; i < 32; ++i) {
+        int32_t v = fx[i];
+        if (v == 0) {
+            rot32[i] = 0;
+        } else {
+            int is_neg = (v < 0);
+            int32_t mag = is_neg ? (-v) : v;
+            uint16_t code = p16_encode_mant(is_neg, q_out, mag << 11);
+            rot32[i] = (scale != PTLF_ONE16) ? p16_mul(code, scale) : code;
+        }
+    }
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_pad_rot32_exact(uint16_t * rot32, const uint16_t * src, size_t len);
+static inline void ptlf_pad_rot32_exact(uint16_t * rot32, const uint16_t * src, size_t len) {
+    if (len == 0) {
+        memset(rot32, 0, 32 * sizeof(uint16_t));
+        return;
+    }
+    uint16_t tmp[32];
+    ptlf_mirror_sign32_p16(tmp, src, len);
+    uint16_t r_max = ptlf_p16_max_r_vec_simd(tmp, 32);
+    if (r_max == 0) {
+        memset(rot32, 0, 32 * sizeof(uint16_t));
+        return;
+    }
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max   = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t fx[32];
+    ptlf_decode_rot_fx_exact_vec_simd(fx, tmp, 32, q_max_u, 0);
+    ptlf_fwht32_i32_simd(fx);
+    int32_t q_out = q_max - 3;
+    uint16_t scale = (len < 32) ? p16_sqrt(p16_div(p16_of_pos_int((int32_t)len), p16_of_pos_int(32))) : PTLF_ONE16;
+    for (size_t i = 0; i < 32; ++i) {
+        int32_t v = fx[i];
+        if (v == 0) {
+            rot32[i] = 0;
+        } else {
+            int is_neg = (v < 0);
+            int32_t mag = is_neg ? (-v) : v;
+            uint16_t code = p16_encode_mant(is_neg, q_out, ptlf_ext_m_mul_32_div_49(mag));
+            rot32[i] = (scale != PTLF_ONE16) ? p16_mul(code, scale) : code;
+        }
+    }
+}
 
 /* Pack 32 signed odd-m {m9, m7, m5, m3} levels into uint32_t[wpb] via Rocq m_poly_pack* */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_pack_poly_blk_u32(uint32_t * dst_u32, const int32_t qv[32], int B);
+static inline void ptlf_pack_poly_blk_u32(uint32_t * dst_u32, const int32_t qv[32], int B) {
+    const int32_t lv = ptlf_ext_m_lin_levels((int32_t)B);
+    if (B >= 9) {
+        for (int i = 0; i < 8; ++i) {
+            dst_u32[i] = (uint32_t)ptlf_ext_m_poly_pack3(9, qv[i], qv[i + 8], qv[i + 16]);
+        }
+        dst_u32[8]  = (uint32_t)ptlf_ext_m_poly_pack3(9, qv[24], qv[28], qv[27]);
+        dst_u32[9]  = (uint32_t)ptlf_ext_m_poly_pack3(9, qv[25], qv[29], qv[31]);
+        dst_u32[10] = (uint32_t)ptlf_ext_m_poly_pack3(9, qv[26], qv[30], -lv);
+    } else if (B >= 7) {
+        for (int i = 0; i < 8; ++i) {
+            dst_u32[i] = (uint32_t)ptlf_ext_m_poly_pack4(7, qv[i], qv[i + 8], qv[i + 16], qv[i + 24]);
+        }
+    } else if (B >= 5) {
+        for (int i = 0; i < 4; ++i) {
+            dst_u32[i] = (uint32_t)ptlf_ext_m_poly_pack5(5, qv[i], qv[i + 8], qv[i + 16], qv[i + 24], qv[i * 8 + 7]);
+        }
+        for (int i = 4; i < 7; ++i) {
+            dst_u32[i] = (uint32_t)ptlf_ext_m_poly_pack5(5, qv[i], qv[i + 8], qv[i + 16], qv[i + 24], -lv);
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            dst_u32[i] = (uint32_t)ptlf_ext_m_poly_pack8(3,
+                qv[i], qv[i + 4], qv[i + 8], qv[i + 12],
+                qv[i + 16], qv[i + 20], qv[i + 24], qv[i + 28]);
+        }
+    }
+}
 
 /* Fast runtime m9 activation packer (Q18 reciprocal, optional polynomial u32[11] & int16[32]) */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_rot32_to_m9_act_simd( uint32_t * dst_u32, int16_t * dst_i16, uint16_t * out_sc, const uint16_t * src, size_t len);
+static inline void ptlf_rot32_to_m9_act_simd(
+        uint32_t * dst_u32, int16_t * dst_i16,
+        uint16_t * out_sc, const uint16_t * src, size_t len) {
+    if (len == 0) {
+        if (dst_u32) { int32_t zqv[32] = {0}; ptlf_pack_poly_blk_u32(dst_u32, zqv, 9); }
+        if (dst_i16) memset(dst_i16, 0, 32 * sizeof(int16_t));
+        *out_sc = 0;
+        return;
+    }
+    uint16_t tmp[32];
+    ptlf_mirror_sign32_p16(tmp, src, len);
+    uint16_t r_max = ptlf_p16_max_r_vec_simd(tmp, 32);
+    if (r_max == 0) {
+        if (dst_u32) { int32_t zqv[32] = {0}; ptlf_pack_poly_blk_u32(dst_u32, zqv, 9); }
+        if (dst_i16) memset(dst_i16, 0, 32 * sizeof(int16_t));
+        *out_sc = 0;
+        return;
+    }
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max   = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t fx[32];
+    ptlf_decode_rot_fx_vec_simd(fx, tmp, 32, q_max_u);
+    const ptlf_isa_b32_i32_t vfx = ptlf_ext_isa_fwht32_b32(ptlf_isa_b32_i32_loadu(fx));
+    const int32_t max_abs = ptlf_ext_isa_max_abs_b32(vfx);
+    if (max_abs == 0) {
+        if (dst_u32) { int32_t zqv[32] = {0}; ptlf_pack_poly_blk_u32(dst_u32, zqv, 9); }
+        if (dst_i16) memset(dst_i16, 0, 32 * sizeof(int16_t));
+        *out_sc = 0;
+        return;
+    }
+    uint16_t sc = p16_encode_mant(0, q_max - 3, max_abs << 11);
+    if (len < 32) {
+        uint16_t pad_scale = p16_sqrt(p16_div(p16_of_pos_int((int32_t)len), p16_of_pos_int(32)));
+        sc = p16_mul(sc, pad_scale);
+    }
+    *out_sc = sc;
+    const int32_t rec = ptlf_ext_m_quant_lin_rec(9, max_abs);
+    const ptlf_isa_b32_i32_t vq = ptlf_ext_isa_quant32_signed_b32(vfx, 511, rec, 0);
+    if (dst_i16) {
+        ptlf_isa_b32_i16_storeu(dst_i16, ptlf_ext_isa_pack_i32_to_i16_b32(vq));
+    }
+    if (dst_u32) {
+        int32_t qv[32];
+        ptlf_isa_b32_i32_storeu(qv, vq);
+        ptlf_pack_poly_blk_u32(dst_u32, qv, 9);
+    }
+}
 
 /* Exact load-time odd-m {m9, m7, m5, m3} weight block packer (exact Z[T] + exact Euclidean Horner) */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_quant32_exact_b8_all(int32_t qv[32], const int32_t fx[32], int32_t max_abs, int B);
+static inline void ptlf_quant32_exact_b8_all(int32_t qv[32], const int32_t fx[32], int32_t max_abs, int B) {
+    if (B >= 9) {
+        for (int k = 0; k < 32; k += 8) {
+            ptlf_isa_b8_storeu_i32(qv + k, ptlf_ext_isa_quant_exact_b9_b8(ptlf_isa_b8_loadu_i32(fx + k), max_abs));
+        }
+    } else if (B >= 7) {
+        for (int k = 0; k < 32; k += 8) {
+            ptlf_isa_b8_storeu_i32(qv + k, ptlf_ext_isa_quant_exact_b7_b8(ptlf_isa_b8_loadu_i32(fx + k), max_abs));
+        }
+    } else if (B >= 5) {
+        for (int k = 0; k < 32; k += 8) {
+            ptlf_isa_b8_storeu_i32(qv + k, ptlf_ext_isa_quant_exact_b5_b8(ptlf_isa_b8_loadu_i32(fx + k), max_abs));
+        }
+    } else if (B >= 3) {
+        for (int k = 0; k < 32; k += 8) {
+            ptlf_isa_b8_storeu_i32(qv + k, ptlf_ext_isa_quant_exact_b3_b8(ptlf_isa_b8_loadu_i32(fx + k), max_abs));
+        }
+    } else {
+        for (int k = 0; k < 32; ++k) {
+            qv[k] = ptlf_ext_m_quant_lin_exact(2, max_abs, fx[k]);
+        }
+    }
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_rot32_to_m_exact( uint32_t * dst_u32, uint16_t * out_sc, uint16_t * out_res_p16, const uint16_t * src, size_t len, int B);
+static inline void ptlf_rot32_to_m_exact(
+        uint32_t * dst_u32, uint16_t * out_sc, uint16_t * out_res_p16,
+        const uint16_t * src, size_t len, int B) {
+    if (len == 0) {
+        if (dst_u32) { int32_t zqv[32] = {0}; ptlf_pack_poly_blk_u32(dst_u32, zqv, (B <= 2) ? 3 : B); }
+        if (out_res_p16) memset(out_res_p16, 0, 32 * sizeof(uint16_t));
+        *out_sc = 0;
+        return;
+    }
+    uint16_t tmp[32];
+    ptlf_mirror_sign32_p16(tmp, src, len);
+    uint16_t r_max = ptlf_p16_max_r_vec_simd(tmp, 32);
+    if (r_max == 0) {
+        if (dst_u32) { int32_t zqv[32] = {0}; ptlf_pack_poly_blk_u32(dst_u32, zqv, (B <= 2) ? 3 : B); }
+        if (out_res_p16) memset(out_res_p16, 0, 32 * sizeof(uint16_t));
+        *out_sc = 0;
+        return;
+    }
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max   = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t fx[32];
+    ptlf_decode_rot_fx_exact_vec_simd(fx, tmp, 32, q_max_u, 0);
+    ptlf_fwht32_i32_simd(fx);
+    const int32_t max_abs = ptlf_ext_isa_max_abs_b32(ptlf_isa_b32_i32_loadu(fx));
+    if (max_abs == 0) {
+        if (dst_u32) { int32_t zqv[32] = {0}; ptlf_pack_poly_blk_u32(dst_u32, zqv, (B <= 2) ? 3 : B); }
+        if (out_res_p16) memset(out_res_p16, 0, 32 * sizeof(uint16_t));
+        *out_sc = 0;
+        return;
+    }
+    uint16_t pad_scale = (len < 32) ? p16_sqrt(p16_div(p16_of_pos_int((int32_t)len), p16_of_pos_int(32))) : PTLF_ONE16;
+    uint16_t sc = p16_encode_mant(0, q_max - 3, ptlf_ext_m_mul_32_div_49(max_abs));
+    if (len < 32) sc = p16_mul(sc, pad_scale);
+    *out_sc = sc;
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_quant32_exact_m7_i8_simd(int8_t * dst_i8, const int32_t hm[32], int32_t max_abs);
+    int32_t qv[32];
+    ptlf_quant32_exact_b8_all(qv, fx, max_abs, B);
+    if (dst_u32) {
+        ptlf_pack_poly_blk_u32(dst_u32, qv, (B <= 2) ? 3 : B);
+    }
+    if (out_res_p16) {
+        const int32_t lvls = ptlf_ext_m32_levels((int32_t)B);
+        for (size_t i = 0; i < 32; ++i) {
+            int32_t recon = ptlf_ext_m_recon_lin_exact(lvls, qv[i], max_abs);
+            int32_t rfx   = fx[i] - recon;
+            if (rfx == 0) {
+                out_res_p16[i] = 0;
+            } else {
+                int neg = (rfx < 0);
+                int32_t rmag = ptlf_ext_abs(rfx);
+                uint16_t rc = p16_encode_mant(neg, q_max - 3, ptlf_ext_m_mul_32_div_49(rmag));
+                out_res_p16[i] = (len < 32) ? p16_mul(rc, pad_scale) : rc;
+            }
+        }
+    }
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_already_rot32_to_m9_simd(int16_t * dst_i16, uint16_t * out_sc, const uint16_t * rot32);
+static inline void ptlf_quant32_exact_m7_i8_simd(int8_t * dst_i8, const int32_t hm[32], int32_t max_abs) {
+    ptlf_isa_b8_t q0 = ptlf_ext_isa_quant_exact_b7_b8(ptlf_isa_b8_loadu_i32(hm +  0), max_abs);
+    ptlf_isa_b8_t q1 = ptlf_ext_isa_quant_exact_b7_b8(ptlf_isa_b8_loadu_i32(hm +  8), max_abs);
+    ptlf_isa_b8_t q2 = ptlf_ext_isa_quant_exact_b7_b8(ptlf_isa_b8_loadu_i32(hm + 16), max_abs);
+    ptlf_isa_b8_t q3 = ptlf_ext_isa_quant_exact_b7_b8(ptlf_isa_b8_loadu_i32(hm + 24), max_abs);
+    ptlf_isa_b32_storeu_i8(dst_i8, ptlf_isa_b32_pack_s16(ptlf_isa_b16_pack_s32(q0, q1), ptlf_isa_b16_pack_s32(q2, q3)));
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_m9_dequant_block_p16(uint16_t * dst, const int16_t * xq, uint16_t xsc, size_t len);
+static inline void ptlf_already_rot32_to_m9_simd(int16_t * dst_i16, uint16_t * out_sc, const uint16_t * rot32) {
+    uint16_t r_max = ptlf_p16_max_r_vec_simd(rot32, 32);
+    if (r_max == 0) {
+        memset(dst_i16, 0, 32 * sizeof(int16_t));
+        *out_sc = 0;
+        return;
+    }
+    const int32_t q_max_u = (int32_t)(r_max >> 8);
+    const int32_t q_max   = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t fx[32];
+    ptlf_decode_rot_fx_vec_simd(fx, rot32, 32, q_max_u);
+    const ptlf_isa_b32_i32_t vfx = ptlf_isa_b32_i32_loadu(fx);
+    const int32_t max_abs = ptlf_ext_isa_max_abs_b32(vfx);
+    if (max_abs == 0) {
+        memset(dst_i16, 0, 32 * sizeof(int16_t));
+        *out_sc = 0;
+        return;
+    }
+    *out_sc = p16_encode_mant(0, q_max, max_abs << 11);
+    const int32_t rec = ptlf_ext_m_quant_lin_rec(9, max_abs);
+    ptlf_isa_b32_i16_storeu(dst_i16, ptlf_ext_isa_pack_i32_to_i16_b32(ptlf_ext_isa_quant32_signed_b32(vfx, 511, rec, 0)));
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_unrot32_p16_simd(uint16_t * dst, const uint16_t * rot32);
+static inline void ptlf_m9_dequant_block_p16(uint16_t * dst, const int16_t * xq, uint16_t xsc, size_t len) {
+    if (len == 0) return;
+    uint16_t r_sc = (uint16_t)(xsc & PTLF_CODE_MAX16);
+    if (r_sc == 0) {
+        memset(dst, 0, len * sizeof(uint16_t));
+        return;
+    }
+    int sc_neg = (xsc & PTLF_SIGN16) != 0;
+    if (len < 32) {
+        uint16_t inv_pad = p16_sqrt(p16_div(p16_of_pos_int(32), p16_of_pos_int((int32_t)len)));
+        r_sc = p16_code_r(p16_mul(r_sc, inv_pad));
+    }
+    int32_t q_sc = (int32_t)(r_sc >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
+    int32_t m_sc = ptlf_mant_poly3_s32(r_sc & 255);
+    int32_t fx[32];
+    ptlf_isa_b32_i32_storeu(fx, ptlf_ext_isa_fwht32_b32(ptlf_ext_isa_scale_i16_b32(ptlf_isa_b32_i16_loadu(xq), m_sc)));
+    for (size_t i = 0; i < len; ++i) {
+        int32_t v = fx[i];
+        if (v == 0) {
+            dst[i] = 0;
+        } else {
+            int neg = (v < 0) ^ sc_neg ^ (int)((PTLF_HAD32_SIGN_MASK >> i) & 1u);
+            int32_t av = ptlf_ext_abs(v);
+            int32_t s_enc = ((av << 3) + 255) / 511;
+            dst[i] = p16_encode_mant(neg, q_sc + 3, s_enc << 3);
+        }
+    }
+}
+
+static inline void ptlf_unrot32_p16_simd(uint16_t * dst, const uint16_t * rot32) {
+    int16_t q[32];
+    uint16_t sc = 0;
+    ptlf_already_rot32_to_m9_simd(q, &sc, rot32);
+    ptlf_m9_dequant_block_p16(dst, q, sc, 32);
+}
 
 static inline void ptlf_m9_block_add_simd(
         int16_t * dst_q, uint16_t * dst_sc,
@@ -414,60 +908,100 @@ static inline void ptlf_m9_pack_hmodes_from_m9_simd(
 }
 
 /* Convert 32 linear m9 lanes [-511..511] to exact m7 int8 [-127..127] via Rocq block-SIMD ISA */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_m9_to_i8_block_simd(int8_t * dst_i8, const int16_t * src_i16);
+static inline void ptlf_m9_to_i8_block_simd(int8_t * dst_i8, const int16_t * src_i16) {
+    ptlf_isa_b32_storeu_i8(dst_i8, ptlf_ext_isa_m9_to_i8_b32(ptlf_isa_b32_i16_loadu(src_i16)));
+}
 
 /* Precompute Q12 relative block scales [0..7534] once per token via Rocq isa_m_rel_scale_v32 */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_m9_compute_rel_scales_simd( int16_t * x_rel, int16_t * out_tok_q, uint16_t * out_tok_nz, const uint16_t * x_sc, size_t nb);
+static inline void ptlf_m9_compute_rel_scales_simd(
+        int16_t * x_rel, int16_t * out_tok_q, uint16_t * out_tok_nz,
+        const uint16_t * x_sc, size_t nb) {
+    uint16_t rx_max = ptlf_p16_max_r_vec_simd(x_sc, nb);
+    if (rx_max == 0) {
+        *out_tok_q  = 0;
+        *out_tok_nz = 0;
+        if (nb > 0) memset(x_rel, 0, nb * sizeof(int16_t));
+        return;
+    }
+    const int32_t q_max_u = (int32_t)(rx_max >> 8);
+    *out_tok_q  = (int16_t)(q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16));
+    *out_tok_nz = 1;
+    size_t b = 0;
+    const ptlf_isa_v32_t vq = ptlf_isa_v32_set1(q_max_u);
+    for (; b + PTLF_ISA_V32_LANES <= nb; b += PTLF_ISA_V32_LANES) {
+        int32_t z[16], r[16];
+        for (size_t k = 0; k < PTLF_ISA_V32_LANES; ++k) z[k] = (int32_t)x_sc[b + k];
+        ptlf_isa_v32_storeu(r, ptlf_ext_isa_m_rel_scale_v32(vq, ptlf_isa_v32_loadu(z)));
+        for (size_t k = 0; k < PTLF_ISA_V32_LANES; ++k) x_rel[b + k] = (int16_t)r[k];
+    }
+    for (; b < nb; ++b) {
+        x_rel[b] = (int16_t)ptlf_ext_m_rel_scale_q12(q_max_u, (int32_t)x_sc[b]);
+    }
+}
 
 /* O(1) epilogue delegating directly to Rocq ptlf_ext_m_q8_encode_hsum */
-#ifdef __cplusplus
-extern "C" {
-#endif
-extern uint16_t ptlf_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int32_t sh_tot);
-#ifdef __cplusplus
+static inline uint16_t ptlf_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int32_t sh_tot) {
+    return (uint16_t)ptlf_ext_m_q8_encode_hsum(hsum, r_bias, sh_tot);
 }
-#endif
 
 /* =========================================================================
  * Odd-m {m9, m7, m5, m3} Horner Polynomial Unpackers (Rocq Block-SIMD ISA)
  * ========================================================================= */
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_unpack_poly_m9_i16_simd(int16_t * dst32, const uint32_t * u);
+static inline void ptlf_unpack_poly_m9_i16_simd(int16_t * dst32, const uint32_t * u) {
+    ptlf_isa_b32_i16_storeu(dst32, ptlf_ext_isa_unpack_m9_b32(ptlf_isa_b8_loadu_u32(u), ptlf_isa_b8_load_m9_tail(u)));
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_unpack_poly_i8_simd(int8_t * dst32, const uint32_t * u, int B);
+static inline void ptlf_unpack_poly_i8_simd(int8_t * dst32, const uint32_t * u, int B) {
+    ptlf_isa_b32_t wv;
+    if (B >= 7)      wv = ptlf_ext_isa_unpack_m7_b32(ptlf_isa_b8_loadu_u32(u));
+    else if (B >= 5) wv = ptlf_ext_isa_unpack_m5_b32(ptlf_isa_b8_load_m5(u));
+    else             wv = ptlf_ext_isa_unpack_m3_b32(ptlf_isa_b8_load4_u32(u));
+    ptlf_isa_b32_storeu_i8(dst32, wv);
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_unpack_tile4_poly_m9_i16(int16_t * dst_tile, const uint32_t * wu32_tile, size_t nb);
+static inline void ptlf_unpack_tile4_poly_m9_i16(int16_t * dst_tile, const uint32_t * wu32_tile, size_t nb) {
+    for (size_t b = 0; b < nb; ++b) {
+        const uint32_t * wp = wu32_tile + b * 44;
+        int16_t * dp = dst_tile + b * 128;
+        ptlf_unpack_poly_m9_i16_simd(dp +  0, wp +  0);
+        ptlf_unpack_poly_m9_i16_simd(dp + 32, wp + 11);
+        ptlf_unpack_poly_m9_i16_simd(dp + 64, wp + 22);
+        ptlf_unpack_poly_m9_i16_simd(dp + 96, wp + 33);
+    }
+}
 
-#ifdef __cplusplus
-extern "C"
-#else
-extern
-#endif
-void ptlf_unpack_tile4_poly_i8(int8_t * dst_tile, const uint32_t * wu32_tile, size_t nb, int B);
+static inline void ptlf_unpack_tile4_poly_i8(int8_t * dst_tile, const uint32_t * wu32_tile, size_t nb, int B) {
+    if (B >= 7) {
+        for (size_t b = 0; b < nb; ++b) {
+            const uint32_t * wp = wu32_tile + b * 32;
+            int8_t * dp = dst_tile + b * 128;
+            ptlf_isa_b32_storeu_i8(dp +  0, ptlf_ext_isa_unpack_m7_b32(ptlf_isa_b8_loadu_u32(wp +  0)));
+            ptlf_isa_b32_storeu_i8(dp + 32, ptlf_ext_isa_unpack_m7_b32(ptlf_isa_b8_loadu_u32(wp +  8)));
+            ptlf_isa_b32_storeu_i8(dp + 64, ptlf_ext_isa_unpack_m7_b32(ptlf_isa_b8_loadu_u32(wp + 16)));
+            ptlf_isa_b32_storeu_i8(dp + 96, ptlf_ext_isa_unpack_m7_b32(ptlf_isa_b8_loadu_u32(wp + 24)));
+        }
+    } else if (B >= 5) {
+        for (size_t b = 0; b < nb; ++b) {
+            const uint32_t * wp = wu32_tile + b * 28;
+            int8_t * dp = dst_tile + b * 128;
+            ptlf_isa_b32_storeu_i8(dp +  0, ptlf_ext_isa_unpack_m5_b32(ptlf_isa_b8_load_m5(wp +  0)));
+            ptlf_isa_b32_storeu_i8(dp + 32, ptlf_ext_isa_unpack_m5_b32(ptlf_isa_b8_load_m5(wp +  7)));
+            ptlf_isa_b32_storeu_i8(dp + 64, ptlf_ext_isa_unpack_m5_b32(ptlf_isa_b8_load_m5(wp + 14)));
+            ptlf_isa_b32_storeu_i8(dp + 96, ptlf_ext_isa_unpack_m5_b32(ptlf_isa_b8_load_m5(wp + 21)));
+        }
+    } else {
+        for (size_t b = 0; b < nb; ++b) {
+            const uint32_t * wp = wu32_tile + b * 16;
+            int8_t * dp = dst_tile + b * 128;
+            ptlf_isa_b32_pair_t p01 = ptlf_ext_isa_unpack2_m3_b32(ptlf_isa_b8_loadu_u32(wp + 0));
+            ptlf_isa_b32_pair_t p23 = ptlf_ext_isa_unpack2_m3_b32(ptlf_isa_b8_loadu_u32(wp + 8));
+            ptlf_isa_b32_storeu_i8(dp +  0, p01.b32_p0);
+            ptlf_isa_b32_storeu_i8(dp + 32, p01.b32_p1);
+            ptlf_isa_b32_storeu_i8(dp + 64, p23.b32_p0);
+            ptlf_isa_b32_storeu_i8(dp + 96, p23.b32_p1);
+        }
+    }
+}
 
 /* =========================================================================
  * Raw L1-Cached 4x2 / 4x1 GEMM Kernels (Rocq Block-SIMD ISA)
@@ -479,6 +1013,9 @@ static inline void ptlf_q8_tile4x2_raw_i16_simd(
         const int16_t * xi16_1, const int16_t * xrel_1,
         size_t nb, int sh_chunk) {
     ((void)B);
+    if (ptlf_isa_tile4x2_raw_i16_fast(out_hsum, wi16_tile, wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot00 = ptlf_isa_b8_set1(0), tot01 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot02 = ptlf_isa_b8_set1(0), tot03 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot10 = ptlf_isa_b8_set1(0), tot11 = ptlf_isa_b8_set1(0);
@@ -534,6 +1071,9 @@ static inline void ptlf_q8_tile4x1_raw_i16_simd(
         const int16_t * xi16, const int16_t * xrel,
         size_t nb, int sh_chunk) {
     ((void)B);
+    if (ptlf_isa_tile4x1_raw_i16_fast(out_hsum, wi16_tile, wrel_tile, xi16, xrel, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot0 = ptlf_isa_b8_set1(0), tot1 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot2 = ptlf_isa_b8_set1(0), tot3 = ptlf_isa_b8_set1(0);
     for (size_t b0 = 0; b0 < nb; b0 += 2) {
@@ -583,6 +1123,9 @@ static inline void ptlf_q8_tile4x2_raw_i8_simd(
         const int8_t * xi8_0, const int16_t * xrel_0,
         const int8_t * xi8_1, const int16_t * xrel_1,
         size_t nb, int sh_chunk) {
+    if (ptlf_isa_tile4x2_raw_i8_fast(out_hsum, wi8_tile, wrel_tile, xi8_0, xrel_0, xi8_1, xrel_1, nb, sh_chunk)) {
+        return;
+    }
     if (ptlf_isa_has_i8mm()) {
         ptlf_isa_b8_t tot = ptlf_isa_b8_set1(0);
         for (size_t b0 = 0; b0 < nb; b0 += 16) {
@@ -649,6 +1192,9 @@ static inline void ptlf_q8_tile4x1_raw_i8_simd(
         const int8_t * wi8_tile, const int16_t * wrel_tile,
         const int8_t * xi8, const int16_t * xrel,
         size_t nb, int sh_chunk) {
+    if (ptlf_isa_tile4x1_raw_i8_fast(out_hsum, wi8_tile, wrel_tile, xi8, xrel, nb, sh_chunk)) {
+        return;
+    }
     ptlf_isa_b8_t tot0 = ptlf_isa_b8_set1(0), tot1 = ptlf_isa_b8_set1(0);
     ptlf_isa_b8_t tot2 = ptlf_isa_b8_set1(0), tot3 = ptlf_isa_b8_set1(0);
     for (size_t b0 = 0; b0 < nb; b0 += 16) {

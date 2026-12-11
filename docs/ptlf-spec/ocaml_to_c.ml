@@ -2730,6 +2730,85 @@ PTLF_FINLINE int ptlf_isa_amx_gemm_16x16_fast(
   return 0;
 }
 
+#if defined(__x86_64__) && defined(__AVX2__)
+#ifdef __cplusplus
+extern \"C\" {
+#endif
+extern void ptlf_mc_q8_tile4x1_raw_i8(
+    int32_t out_hsum[4], const int8_t * wi8_tile, const int16_t * wrel_tile,
+    const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk);
+extern void ptlf_mc_q8_tile4x2_raw_i8(
+    int32_t out_hsum[2][4], const int8_t * wi8_tile, const int16_t * wrel_tile,
+    const int8_t * xi8_0, const int16_t * xrel_0,
+    const int8_t * xi8_1, const int16_t * xrel_1, size_t nb, int sh_chunk);
+extern void ptlf_mc_q8_tile4x1_raw_i16(
+    int32_t out_hsum[4], const int16_t * wi16_tile, const int16_t * wrel_tile,
+    const int16_t * xi16, const int16_t * xrel, size_t nb, int sh_chunk);
+extern void ptlf_mc_q8_tile4x2_raw_i16(
+    int32_t out_hsum[2][4], const int16_t * wi16_tile, const int16_t * wrel_tile,
+    const int16_t * xi16_0, const int16_t * xrel_0,
+    const int16_t * xi16_1, const int16_t * xrel_1, size_t nb, int sh_chunk);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+PTLF_FINLINE int ptlf_isa_tile4x1_raw_i8_fast(
+    int32_t out_hsum[4], const int8_t * wi8_tile, const int16_t * wrel_tile,
+    const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk) {
+#if defined(__x86_64__) && defined(__AVX2__)
+  ptlf_mc_q8_tile4x1_raw_i8(out_hsum, wi8_tile, wrel_tile, xi8, xrel, nb, sh_chunk);
+  return 1;
+#else
+  ((void)out_hsum); ((void)wi8_tile); ((void)wrel_tile);
+  ((void)xi8); ((void)xrel); ((void)nb); ((void)sh_chunk);
+  return 0;
+#endif
+}
+
+PTLF_FINLINE int ptlf_isa_tile4x2_raw_i8_fast(
+    int32_t out_hsum[2][4], const int8_t * wi8_tile, const int16_t * wrel_tile,
+    const int8_t * xi8_0, const int16_t * xrel_0,
+    const int8_t * xi8_1, const int16_t * xrel_1, size_t nb, int sh_chunk) {
+#if defined(__x86_64__) && defined(__AVX2__)
+  ptlf_mc_q8_tile4x2_raw_i8(out_hsum, wi8_tile, wrel_tile, xi8_0, xrel_0, xi8_1, xrel_1, nb, sh_chunk);
+  return 1;
+#else
+  ((void)out_hsum); ((void)wi8_tile); ((void)wrel_tile);
+  ((void)xi8_0); ((void)xrel_0); ((void)xi8_1); ((void)xrel_1);
+  ((void)nb); ((void)sh_chunk);
+  return 0;
+#endif
+}
+
+PTLF_FINLINE int ptlf_isa_tile4x1_raw_i16_fast(
+    int32_t out_hsum[4], const int16_t * wi16_tile, const int16_t * wrel_tile,
+    const int16_t * xi16, const int16_t * xrel, size_t nb, int sh_chunk) {
+#if defined(__x86_64__) && defined(__AVX2__)
+  ptlf_mc_q8_tile4x1_raw_i16(out_hsum, wi16_tile, wrel_tile, xi16, xrel, nb, sh_chunk);
+  return 1;
+#else
+  ((void)out_hsum); ((void)wi16_tile); ((void)wrel_tile);
+  ((void)xi16); ((void)xrel); ((void)nb); ((void)sh_chunk);
+  return 0;
+#endif
+}
+
+PTLF_FINLINE int ptlf_isa_tile4x2_raw_i16_fast(
+    int32_t out_hsum[2][4], const int16_t * wi16_tile, const int16_t * wrel_tile,
+    const int16_t * xi16_0, const int16_t * xrel_0,
+    const int16_t * xi16_1, const int16_t * xrel_1, size_t nb, int sh_chunk) {
+#if defined(__x86_64__) && defined(__AVX2__)
+  ptlf_mc_q8_tile4x2_raw_i16(out_hsum, wi16_tile, wrel_tile, xi16_0, xrel_0, xi16_1, xrel_1, nb, sh_chunk);
+  return 1;
+#else
+  ((void)out_hsum); ((void)wi16_tile); ((void)wrel_tile);
+  ((void)xi16_0); ((void)xrel_0); ((void)xi16_1); ((void)xrel_1);
+  ((void)nb); ((void)sh_chunk);
+  return 0;
+#endif
+}
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 static __attribute__((unused, target(\"avx512f,avx512bw,avx512vl,avx512vnni\")))
 void ptlf_isa_amx_gemv_16x1_hw(
