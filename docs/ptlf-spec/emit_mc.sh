@@ -32,7 +32,7 @@ for f in $SPEC_FILES; do
 done
 
 # 2. Build direct machine-code compiler (ptlf_mc)
-for f in elf64.ml mir.ml frontend_ast.ml mc_lemmas.ml mc_block_isa.ml mc_loader.ml mc_simd.ml enc_x86_64.ml enc_aarch64.ml abi_header.ml ptlf_mc.ml; do
+for f in elf64.ml mir.ml frontend_ast.ml mc_lemmas.ml mc_block_isa.ml mc_loader.ml mc_simd.ml mc_simd_quant.ml enc_x86_64.ml enc_aarch64.ml abi_header.ml ptlf_mc.ml; do
   cp "$MC_DIR/$f" "$BUILD_DIR/$f"
 done
 
@@ -44,6 +44,7 @@ ocamlopt -I +compiler-libs ocamlcommon.cmxa \
   "$BUILD_DIR/mc_block_isa.ml" \
   "$BUILD_DIR/mc_loader.ml" \
   "$BUILD_DIR/mc_simd.ml" \
+  "$BUILD_DIR/mc_simd_quant.ml" \
   "$BUILD_DIR/enc_x86_64.ml" \
   "$BUILD_DIR/enc_aarch64.ml" \
   "$BUILD_DIR/abi_header.ml" \

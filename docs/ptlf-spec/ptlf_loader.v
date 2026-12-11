@@ -165,11 +165,19 @@ Qed.
 
 (* ===================================================================== *)
 (* Model Loader Architecture, Layer, Role & Packing Policies             *)
-(* arch_id: 0=OTHER, 1=GEMMA2/3, 2=GEMMA4, 3=SMALLTHINKER, 4=QWEN3MOE    *)
+(* arch_id: 0=OTHER, 1=GEMMA2/3, 2=GEMMA4, 3=SMALLTHINKER, 4=QWEN3MOE,   *)
+(*   5=GEMMA and GEMMA_EMBEDDING, 6=GEMMA3N and GEMMA_EMBEDDING2,        *)
+(*   7=GEMMA4_ASSISTANT, 8=SPARK2_5, 9=GROK,                             *)
+(*   10=DEEPSEEK41, HY_V4_FLASH and QWEN4EXP (PLE with SiLU)             *)
 (* ===================================================================== *)
 
+(* GELU feed-forward: ids 1, 2 and 5 to 9.  A PLE or AltUp tensor also
+   selects it, but not for id 10. *)
 Definition loader_use_geglu (arch_id : Z) (has_ple_or_altup : bool) : bool :=
-  orb (orb (arch_id =? 1) (arch_id =? 2)) has_ple_or_altup.
+  andb (negb (arch_id =? 10))
+    (orb (orb (orb (arch_id =? 1) (arch_id =? 2))
+              (andb (5 <=? arch_id) (arch_id <=? 9)))
+         has_ple_or_altup).
 
 Definition loader_use_reglu (arch_id : Z) : bool :=
   arch_id =? 3.
@@ -184,11 +192,43 @@ Definition loader_moe_norm_weights
     (arch_id : Z) (expert_weights_norm has_gate_inp_b has_gate_inp_s : bool) : bool :=
   orb expert_weights_norm (orb has_gate_inp_b (orb has_gate_inp_s (arch_id =? 4))).
 
+(* The source passes an attention scale of 1: ids 2, 6, 7 and 9. *)
 Definition loader_attn_scale_is_one (arch_id : Z) (has_altup : bool) : bool :=
-  orb (arch_id =? 2) has_altup.
+  orb (orb (orb (arch_id =? 2) (arch_id =? 6))
+           (orb (arch_id =? 7) (arch_id =? 9)))
+      has_altup.
 
+(* Token embeddings times sqrt(n_embd): ids 1, 2, 5 and 6. *)
 Definition loader_embd_scale_enabled (arch_id : Z) (has_ple_or_altup : bool) : bool :=
-  orb (orb (arch_id =? 1) (arch_id =? 2)) has_ple_or_altup.
+  andb (negb (arch_id =? 10))
+    (orb (orb (orb (arch_id =? 1) (arch_id =? 2))
+              (orb (arch_id =? 5) (arch_id =? 6)))
+         has_ple_or_altup).
+
+(* The embedding scale is on only where the GELU feed-forward is on. *)
+Theorem loader_embd_scale_implies_geglu : forall a pa,
+  loader_embd_scale_enabled a pa = true -> loader_use_geglu a pa = true.
+Proof.
+  intros a pa. unfold loader_embd_scale_enabled, loader_use_geglu.
+  destruct (a =? 10); cbn [negb andb]; [discriminate|].
+  destruct pa; [rewrite !orb_true_r; reflexivity|]. rewrite !orb_false_r.
+  destruct (Z.eqb_spec a 1); [reflexivity|].
+  destruct (Z.eqb_spec a 2); [reflexivity|]. cbn [orb].
+  destruct (Z.eqb_spec a 5) as [-> |]; [reflexivity|].
+  destruct (Z.eqb_spec a 6) as [-> |]; [reflexivity|]. discriminate.
+Qed.
+
+(* Ids 0 to 4 keep the flags they had before ids 5 to 10 existed. *)
+Theorem loader_flags_legacy : forall a pa altup,
+  0 <= a <= 4 ->
+  loader_use_geglu a pa = orb (orb (a =? 1) (a =? 2)) pa /\
+  loader_embd_scale_enabled a pa = orb (orb (a =? 1) (a =? 2)) pa /\
+  loader_attn_scale_is_one a altup = orb (a =? 2) altup.
+Proof.
+  intros a pa altup H.
+  assert (Ha : a = 0 \/ a = 1 \/ a = 2 \/ a = 3 \/ a = 4) by lia.
+  destruct Ha as [-> | [-> | [-> | [-> | ->]]]]; destruct pa, altup; repeat split; reflexivity.
+Qed.
 
 Definition loader_kv_src_layer (has_kv : bool) (kv_src l : Z) : Z :=
   if andb (negb has_kv) (andb (0 <=? kv_src) (kv_src <? l))

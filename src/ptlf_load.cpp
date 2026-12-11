@@ -116,6 +116,16 @@ static inline int32_t ptlf_arch_id(llm_arch arch) {
         case LLM_ARCH_GEMMA4:       return 2;
         case LLM_ARCH_SMALLTHINKER: return 3;
         case LLM_ARCH_QWEN3MOE:     return 4;
+        case LLM_ARCH_GEMMA:
+        case LLM_ARCH_GEMMA_EMBEDDING:  return 5;
+        case LLM_ARCH_GEMMA3N:
+        case LLM_ARCH_GEMMA_EMBEDDING2: return 6;
+        case LLM_ARCH_GEMMA4_ASSISTANT: return 7;
+        case LLM_ARCH_SPARK2_5:         return 8;
+        case LLM_ARCH_GROK:             return 9;
+        case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_QWEN4EXP:         return 10;
         default:                    return 0;
     }
 }

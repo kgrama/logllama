@@ -203,7 +203,7 @@ Some models limit the gate and the up value before the activation. For the real 
 
 ### GeGLU
 
-GeGLU uses the GELU activation in its `tanh` form. [ptlf_gemma4.v](../ptlf-spec/ptlf_gemma4.v) proves these properties of the real functions:
+GeGLU uses the GELU activation in its `tanh` form. [ptlf_model_sandwich.v](../ptlf-spec/ptlf_model_sandwich.v) proves these properties of the real functions:
 
 - the sigmoid is between 0 and 1 (`r_sigmoid_bounds`)
 - `sigmoid(-x) = 1 - sigmoid(x)` (`r_sigmoid_sym`)
