@@ -66,7 +66,7 @@ Record model_opt_settings : Type := mk_model_opt_settings {
 (* Optimal runtime settings per model class (mirrors ptlf_model_opt_settings in src/ptlf_load.cpp). *)
 Definition opt_settings_of (is_causal : bool) : model_opt_settings :=
   if is_causal
-  then mk_model_opt_settings 7 8 32 16 true
+  then mk_model_opt_settings 7 8 32 16 false
   else mk_model_opt_settings 7 0 0 16 false.
 
 Theorem opt_settings_causal_diffusion :

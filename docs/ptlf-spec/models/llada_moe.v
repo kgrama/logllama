@@ -27,7 +27,7 @@ Proof. reflexivity. Qed.
 Definition m_llada_moe_opt : model_opt_settings := opt_settings_of true.
 
 Theorem m_llada_moe_opt_eq :
-  m_llada_moe_opt = mk_model_opt_settings 7 8 32 16 true.
+  m_llada_moe_opt = mk_model_opt_settings 7 8 32 16 false.
 Proof. reflexivity. Qed.
 
 Definition m_llada_moe_glu : glu_kind := dense_glu_kind (model_flags_of m_llada_moe_cfg).

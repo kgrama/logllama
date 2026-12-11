@@ -26,7 +26,7 @@ Proof. reflexivity. Qed.
 Definition m_deci_opt : model_opt_settings := opt_settings_of true.
 
 Theorem m_deci_opt_eq :
-  m_deci_opt = mk_model_opt_settings 7 8 32 16 true.
+  m_deci_opt = mk_model_opt_settings 7 8 32 16 false.
 Proof. reflexivity. Qed.
 
 Definition m_deci_glu : glu_kind := dense_glu_kind (model_flags_of m_deci_cfg).

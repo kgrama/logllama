@@ -4986,7 +4986,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
     const int use_staged_tg = ((ptlf_ext_ptlf_tg_enable_m3_stage() || pm->tg_enable_staged) && n_tokens == 1 && n_outputs == 1 && pm->output_w_m3.n_rows > 0 && pm->tg_h_buf != NULL && pm->tg_logits_m9 != NULL);
     struct ggml_tensor * logits_p16 = use_staged_tg
         ? ptlf_graph_tg_lmhead(ctx, pm, x_out_m7, s_out, t_tokens)
-        : (pm->lmhead_oracle_ready
+        : ((pm->lmhead_oracle_ready && n_tokens == 1 && n_outputs == 1)
             ? ptlf_graph_oracle_lmhead(ctx, pm, x_out_m7, s_out)
             : ptlf_graph_gemm_scaled(ctx, (&pm->output_w), x_out_m7, s_out));
     if ((pm->logit_scale_p16 != 0)) {

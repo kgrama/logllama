@@ -204,7 +204,7 @@ def cfg_part(n, arch_name, fl, altup, ple, src, is_causal):
         f"Definition {n}_opt : model_opt_settings := opt_settings_of {b(is_causal)}.",
         "",
         f"Theorem {n}_opt_eq :",
-        f"  {n}_opt = mk_model_opt_settings 7 {opt_diff} {opt_ref} 16 {b(is_causal)}.",
+        f"  {n}_opt = mk_model_opt_settings 7 {opt_diff} {opt_ref} 16 false.",
         "Proof. reflexivity. Qed.",
         "",
         f"Definition {n}_glu : glu_kind := dense_glu_kind (model_flags_of {n}_cfg).",

@@ -27,7 +27,7 @@ Proof. reflexivity. Qed.
 Definition m_phimoe_opt : model_opt_settings := opt_settings_of true.
 
 Theorem m_phimoe_opt_eq :
-  m_phimoe_opt = mk_model_opt_settings 7 8 32 16 true.
+  m_phimoe_opt = mk_model_opt_settings 7 8 32 16 false.
 Proof. reflexivity. Qed.
 
 Definition m_phimoe_glu : glu_kind := dense_glu_kind (model_flags_of m_phimoe_cfg).
