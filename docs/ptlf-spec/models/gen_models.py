@@ -34,6 +34,13 @@ ARCH = {
 # qwen35.cpp:21 and qwen3next.cpp:21 set is_recr from a full-attention interval
 INTERVAL_SCHEDULE = {"qwen35", "qwen3next"}
 
+# Non-causal / encoder-only models (mirrors ptlf_arch_is_non_causal in src/ptlf_load.cpp)
+NON_CAUSAL = {
+    "bert", "jina-bert-v2", "jina-bert-v3", "nomic-bert", "nomic-bert-moe",
+    "neo-bert", "modern-bert", "eurobert", "gemma-embedding", "gemma-embedding2",
+    "llama-embed", "pangu-embed", "t5encoder", "clip",
+}
+
 # labels of source features that have no node in the spec graph
 NO_NODE = {
     "ffn_seq": "feed-forward with no gate (LLM_FFN_SEQ)",
@@ -182,14 +189,22 @@ def imports(classes, F):
     ]
 
 
-def cfg_part(n, arch_name, fl, altup, ple, src):
+def cfg_part(n, arch_name, fl, altup, ple, src, is_causal):
     dense = "GluGe" if fl["geglu"] else "GluSwi"
+    opt_diff = 8 if is_causal else 0
+    opt_ref  = 32 if is_causal else 0
     return [
         f"Definition {n}_cfg : model_cfg := mk_model_cfg {arch_name} {b(altup)} {b(ple)}.",
         "",
         f"Theorem {n}_flags :",
         f"  model_flags_of {n}_cfg = mk_model_flags {b(fl['geglu'])} {b(fl['reglu'])} "
         f"{b(fl['v_norm'])} {b(fl['pre_attn'])} {b(fl['scale_one'])} {b(fl['embd'])}.",
+        "Proof. reflexivity. Qed.",
+        "",
+        f"Definition {n}_opt : model_opt_settings := opt_settings_of {b(is_causal)}.",
+        "",
+        f"Theorem {n}_opt_eq :",
+        f"  {n}_opt = mk_model_opt_settings 7 {opt_diff} {opt_ref} 16 {b(is_causal)}.",
         "Proof. reflexivity. Qed.",
         "",
         f"Definition {n}_glu : glu_kind := dense_glu_kind (model_flags_of {n}_cfg).",
@@ -433,8 +448,9 @@ def emit(stem, F):
     fl = flags_of(arch_id, altup, ple)
     classes, reason = classes_of(stem, F)
     src = src_ffn(F)
+    is_causal = stem not in NON_CAUSAL
     lines = header(stem, ident, F, classes, reason) + imports(classes, F)
-    lines += cfg_part(n, arch_name, fl, altup, ple, src)
+    lines += cfg_part(n, arch_name, fl, altup, ple, src, is_causal)
     if "dense" in classes:
         lines += dense_part(n, fl, src)
     if "sandwich" in classes:

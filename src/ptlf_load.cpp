@@ -130,6 +130,47 @@ static inline int32_t ptlf_arch_id(llm_arch arch) {
     }
 }
 
+struct ptlf_opt_settings_t {
+    int     bpw;
+    int32_t diffusion_blk;
+    int32_t oracle_refresh;
+    int32_t oracle_kfrac_q8;
+    int     tg_staged;
+};
+
+static inline bool ptlf_arch_is_non_causal(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_BERT:
+        case LLM_ARCH_JINA_BERT_V2:
+        case LLM_ARCH_JINA_BERT_V3:
+        case LLM_ARCH_NOMIC_BERT:
+        case LLM_ARCH_NOMIC_BERT_MOE:
+        case LLM_ARCH_NEO_BERT:
+        case LLM_ARCH_MODERN_BERT:
+        case LLM_ARCH_EUROBERT:
+        case LLM_ARCH_GEMMA_EMBEDDING:
+        case LLM_ARCH_GEMMA_EMBEDDING2:
+        case LLM_ARCH_LLAMA_EMBED:
+        case LLM_ARCH_PANGU_EMBED:
+        case LLM_ARCH_T5ENCODER:
+        case LLM_ARCH_CLIP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline ptlf_opt_settings_t ptlf_model_opt_settings(const llama_model & model) {
+    const bool non_causal = ptlf_arch_is_non_causal(model.arch);
+    ptlf_opt_settings_t opt = {};
+    opt.bpw             = 7;
+    opt.diffusion_blk   = non_causal ? 0 : PTLF_DIFF_DEFAULT_BLK;
+    opt.oracle_refresh  = non_causal ? 0 : PTLF_ORACLE_DEFAULT_REFRESH;
+    opt.oracle_kfrac_q8 = PTLF_ORACLE_DEFAULT_KFRAC_Q8;
+    opt.tg_staged       = non_causal ? 0 : (ptlf_ext_ptlf_tg_enable_m3_stage() != 0 ? 1 : 0);
+    return opt;
+}
+
 void * ptlf_get_or_init_packed_model(const llama_model & model) {
     if (model.tok_embd == nullptr || model.tok_embd->type != GGML_TYPE_PTLF16) {
         return nullptr;
@@ -143,8 +184,10 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             (void) p16_mant_table();
             (void) p16_inv_q_table();
             pm = (ptlf_packed_model_t *) calloc(1, sizeof(ptlf_packed_model_t));
+            const ptlf_opt_settings_t opt = ptlf_model_opt_settings(model);
             const char * bpw_env = std::getenv("PTLF_BPW");
-            pm->bpw_user   = bpw_env ? std::atoi(bpw_env) : 7;
+            pm->bpw_user   = (bpw_env && bpw_env[0]) ? std::atoi(bpw_env) : opt.bpw;
+            const int ov_bpw = (bpw_env && bpw_env[0] && pm->bpw_user != opt.bpw) ? 1 : 0;
             pm->n_layer    = (int) model.hparams.n_layer();
             pm->n_embd     = (int) model.hparams.n_embd;
             pm->n_ff       = (int) model.hparams.n_ff();
@@ -229,12 +272,13 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             const ggml_tensor * out_t = tied_output ? model.tok_embd : model.output;
             pm->output_w_raw = ptlf_wrap_native_2d(out_t);
             pm->tg_rollback_pos = -1;
+            const char * tg_st_env = std::getenv("PTLF_TG_STAGED");
+            const int tg_staged_val = (tg_st_env && tg_st_env[0]) ? (std::atoi(tg_st_env) != 0 ? 1 : 0) : opt.tg_staged;
+            const int ov_tg_staged = (tg_st_env && tg_st_env[0] && tg_staged_val != opt.tg_staged) ? 1 : 0;
             if (pm->bpw_user > 0) {
                 ptlf_pack_ggml_2d_gamma(pm->bpw_user, "output.weight", out_t, pm->output_norm, &pm->output_w);
-                const char * tg_st_env = std::getenv("PTLF_TG_STAGED");
-                const int tg_staged = tg_st_env ? (std::atoi(tg_st_env) != 0) : (ptlf_ext_ptlf_tg_enable_m3_stage() != 0);
-                pm->tg_enable_staged = tg_staged;
-                if (tg_staged && out_t && out_t->data) {
+                pm->tg_enable_staged = tg_staged_val;
+                if (tg_staged_val && out_t && out_t->data) {
                     const int draft_b = (int) ptlf_ext_ptlf_lmhead_draft_bpw();
                     const int batch_n = (int) ptlf_ext_ptlf_tg_batch_size();
                     ptlf_pack_tensor_from_ptlf16_gamma_explicit(
@@ -498,8 +542,33 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             }
             reg[&model] = pm;
             {
-                const int32_t diff_blk = ptlf_diffusion_env_block_len();
-                const int32_t ora_ref  = ptlf_oracle_env_refresh();
+                int ov_diff = 0;
+                int ov_ora_ref = 0;
+                int ov_ora_kf = 0;
+                const int32_t diff_blk = ptlf_diffusion_resolve_block_len(opt.diffusion_blk, &ov_diff);
+                const int32_t ora_ref  = ptlf_oracle_resolve_refresh(opt.oracle_refresh, &ov_ora_ref);
+                const int32_t ora_kf   = ptlf_oracle_resolve_kfrac_q8(opt.oracle_kfrac_q8, &ov_ora_kf);
+                const int any_override = ov_bpw || ov_diff || ov_ora_ref || ov_ora_kf || ov_tg_staged;
+                if (ov_bpw) {
+                    std::fprintf(stderr, "[ptlf-config] OVERRIDDEN PTLF_BPW=%d (optimal=%d)\n", pm->bpw_user, opt.bpw);
+                }
+                if (ov_diff) {
+                    std::fprintf(stderr, "[ptlf-config] OVERRIDDEN PTLF_DIFFUSION=%d (optimal=%d)\n", diff_blk, opt.diffusion_blk);
+                }
+                if (ov_ora_ref) {
+                    std::fprintf(stderr, "[ptlf-config] OVERRIDDEN PTLF_ORACLE_REFRESH=%d (optimal=%d)\n", ora_ref, opt.oracle_refresh);
+                }
+                if (ov_ora_kf) {
+                    std::fprintf(stderr, "[ptlf-config] OVERRIDDEN PTLF_ORACLE_KFRAC_Q8=%d (optimal=%d)\n", ora_kf, opt.oracle_kfrac_q8);
+                }
+                if (ov_tg_staged) {
+                    std::fprintf(stderr, "[ptlf-config] OVERRIDDEN PTLF_TG_STAGED=%d (optimal=%d)\n", tg_staged_val, opt.tg_staged);
+                }
+                std::fprintf(stderr,
+                    "[ptlf-config] arch=%s status=%s bpw=%d diffusion=%d oracle_refresh=%d oracle_kfrac_q8=%d tg_staged=%d\n",
+                    llm_arch_name(model.arch),
+                    any_override ? "OVERRIDDEN" : "optimal",
+                    pm->bpw_user, diff_blk, ora_ref, ora_kf, tg_staged_val);
                 if (diff_blk > 0 || ora_ref > 0) {
                     if (pm->output_w.raw_i8 != nullptr && pm->output_w.w_rel != nullptr) {
                         if (ptlf_oracle_pack_m7_i8(pm->output_w.raw_i8, pm->output_w.w_rel,
@@ -507,7 +576,7 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                                                    pm->output_w.n_cols, PTLF_ORACLE_ROLE_HEAD,
                                                    &pm->lmhead_oracle)) {
                             ptlf_oracle_batch_cache_init(&pm->lmhead_oracle_cache, 256u,
-                                                         pm->output_w.n_rows, ora_ref > 0 ? ora_ref : 32);
+                                                         pm->output_w.n_rows, ora_ref > 0 ? ora_ref : PTLF_ORACLE_DEFAULT_REFRESH);
                             pm->lmhead_oracle_ready = 1;
                             std::fprintf(stderr,
                                 "[ptlf-oracle] LIVE rotated-m7 LMHEAD %zux%zu (%zu blks/row, lmhead=%dbpw, peel=%dbpw, top_k=%zu, refresh=%d)\n",
@@ -519,7 +588,8 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                         }
                     }
                     if (diff_blk > 0) {
-                        std::fprintf(stderr, "[ptlf-diffusion] causal block_len=%d active on PTLF16 causal attention\n", diff_blk);
+                        std::fprintf(stderr, "[ptlf-diffusion] causal block_len=%d active on PTLF16 causal attention%s\n",
+                            diff_blk, ov_diff ? " (OVERRIDDEN)" : " (optimal)");
                     }
                 }
             }
@@ -532,8 +602,8 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
 
 class llm_graph_input_ptlf_seq : public llm_graph_input_i {
 public:
-    explicit llm_graph_input_ptlf_seq(ptlf_packed_model_t * pm) : pm(pm) {
-        diff_blk = ptlf_diffusion_env_block_len();
+    explicit llm_graph_input_ptlf_seq(ptlf_packed_model_t * pm, int32_t default_diff_blk) : pm(pm) {
+        diff_blk = ptlf_diffusion_resolve_block_len(default_diff_blk, nullptr);
         if (diff_blk > 0) {
             ptlf_diff_block_init(&diff_st, diff_blk, 0);
         }
@@ -590,7 +660,8 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
     ggml_set_input(t_tokens);
     inp_tok->tokens = t_tokens;
     llm->res->add_input(std::move(inp_tok));
-    llm->res->add_input(std::make_unique<llm_graph_input_ptlf_seq>(pm));
+    const ptlf_opt_settings_t opt = ptlf_model_opt_settings(model);
+    llm->res->add_input(std::make_unique<llm_graph_input_ptlf_seq>(pm, opt.diffusion_blk));
     ggml_tensor * t_pos = llm->build_inp_pos();
     ggml_tensor * t_out_ids = llm->build_inp_out_ids();
     llm->res->t_logits = (pm->bpw_user > 0)

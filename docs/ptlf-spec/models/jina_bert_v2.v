@@ -24,6 +24,12 @@ Theorem m_jina_bert_v2_flags :
   model_flags_of m_jina_bert_v2_cfg = mk_model_flags false false false false false false.
 Proof. reflexivity. Qed.
 
+Definition m_jina_bert_v2_opt : model_opt_settings := opt_settings_of false.
+
+Theorem m_jina_bert_v2_opt_eq :
+  m_jina_bert_v2_opt = mk_model_opt_settings 7 0 0 16 false.
+Proof. reflexivity. Qed.
+
 Definition m_jina_bert_v2_glu : glu_kind := dense_glu_kind (model_flags_of m_jina_bert_v2_cfg).
 
 Theorem m_jina_bert_v2_glu_eq : m_jina_bert_v2_glu = GluSwi.

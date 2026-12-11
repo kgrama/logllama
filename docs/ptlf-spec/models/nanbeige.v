@@ -23,6 +23,12 @@ Theorem m_nanbeige_flags :
   model_flags_of m_nanbeige_cfg = mk_model_flags false false false false false false.
 Proof. reflexivity. Qed.
 
+Definition m_nanbeige_opt : model_opt_settings := opt_settings_of true.
+
+Theorem m_nanbeige_opt_eq :
+  m_nanbeige_opt = mk_model_opt_settings 7 8 32 16 true.
+Proof. reflexivity. Qed.
+
 Definition m_nanbeige_glu : glu_kind := dense_glu_kind (model_flags_of m_nanbeige_cfg).
 
 Theorem m_nanbeige_glu_eq : m_nanbeige_glu = GluSwi.

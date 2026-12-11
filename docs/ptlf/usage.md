@@ -37,13 +37,35 @@ You can also convert `F16`, `BF16` and `F32` files with the Python script [f16_t
 
 ## Run a model
 
-The standard `llama.cpp` tools load a `PTLF16` file. You do not need to train it first.
+Use the guarded launcher [ptlf-run.sh](../../scripts/ptlf-run.sh) to run `PTLF16` models with optimal defaults. It enforces each model's optimal runtime settings (including causal block diffusion enabled by default) and blocks random non-optimal switches or environment overrides.
 
 ```sh
-./build/bin/llama-cli -m /path/to/model-PTLF16.gguf -t 8
+./scripts/ptlf-run.sh llama-cli -m /path/to/model-PTLF16.gguf -t 8
+./scripts/ptlf-run.sh llama-perplexity -m /path/to/model-PTLF16.gguf -f /path/to/wiki.test.raw --chunks 1 -c 512 -t 8
 ```
 
-On a CPU with AMX, use one thread for each physical core.
+Optimal defaults applied automatically at model load (see `ptlf_model_opt_settings` in [ptlf_load.cpp](../../src/ptlf_load.cpp) and `opt_settings_of` in [ptlf_model_common.v](../ptlf-spec/ptlf_model_common.v)):
+
+| Setting | Causal decoder default | Non-causal / encoder default | Purpose |
+| :--- | ---: | ---: | :--- |
+| `PTLF_BPW` | `7` (`m7`) | `7` (`m7`) | Optimal speed/quality packed weight format |
+| `PTLF_DIFFUSION` | `8` | `0` | Causal block-diffusion lookahead enabled by default |
+| `PTLF_ORACLE_REFRESH` | `32` | `0` | Amortized rotated-m7 LM-head sign oracle refresh |
+| `PTLF_ORACLE_KFRAC_Q8` | `16` | `16` | Oracle top-K candidate budget (`16/256 = 6.25%`) |
+| `PTLF_TG_STAGED` | `1` | `0` | Two-stage token-generation LM head |
+
+When a model loads, `ptlf_load.cpp` logs its active configuration:
+
+- Optimal run: `[ptlf-config] arch=... status=optimal bpw=7 diffusion=8 oracle_refresh=32 oracle_kfrac_q8=16 tg_staged=1`
+- Overridden run: `[ptlf-config] OVERRIDDEN <VAR>=<val> (optimal=<opt>)` followed by `status=OVERRIDDEN`
+
+`scripts/ptlf-run.sh` rejects non-optimal environment overrides, unknown `PTLF_*` variables, and conflicting CLI flags (`--no-mmap`, `--mlock`, `-fa off`, `-ctk`/`-ctv`, `-nkvo`, `-kvu`, `--no-op-offload`, `--numa`, `-ngl > 0` without `PTLF_CUDA=1`, and `-ub < 512` on `llama-perplexity`). To run an intentional diagnostic or width ablation, pass `--allow-override` (which logs `[ptlf-run] OVERRIDDEN: ...`):
+
+```sh
+PTLF_BPW=3 ./scripts/ptlf-run.sh --allow-override llama-perplexity -m /path/to/model-PTLF16.gguf -f /path/to/wiki.test.raw --chunks 1 -c 128 -t 8
+```
+
+Use `--dry-run` to validate flags and environment settings without launching the binary. On a CPU with AMX, use one thread for each physical core.
 
 ## Choose a weight width
 

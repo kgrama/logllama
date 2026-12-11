@@ -23,6 +23,12 @@ Theorem m_grok_flags :
   model_flags_of m_grok_cfg = mk_model_flags true false false false true false.
 Proof. reflexivity. Qed.
 
+Definition m_grok_opt : model_opt_settings := opt_settings_of true.
+
+Theorem m_grok_opt_eq :
+  m_grok_opt = mk_model_opt_settings 7 8 32 16 true.
+Proof. reflexivity. Qed.
+
 Definition m_grok_glu : glu_kind := dense_glu_kind (model_flags_of m_grok_cfg).
 
 Theorem m_grok_glu_eq : m_grok_glu = GluGe.

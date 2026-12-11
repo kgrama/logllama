@@ -23,6 +23,12 @@ Theorem m_pangu_embed_flags :
   model_flags_of m_pangu_embed_cfg = mk_model_flags false false false false false false.
 Proof. reflexivity. Qed.
 
+Definition m_pangu_embed_opt : model_opt_settings := opt_settings_of false.
+
+Theorem m_pangu_embed_opt_eq :
+  m_pangu_embed_opt = mk_model_opt_settings 7 0 0 16 false.
+Proof. reflexivity. Qed.
+
 Definition m_pangu_embed_glu : glu_kind := dense_glu_kind (model_flags_of m_pangu_embed_cfg).
 
 Theorem m_pangu_embed_glu_eq : m_pangu_embed_glu = GluSwi.

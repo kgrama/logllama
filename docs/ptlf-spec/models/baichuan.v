@@ -23,6 +23,12 @@ Theorem m_baichuan_flags :
   model_flags_of m_baichuan_cfg = mk_model_flags false false false false false false.
 Proof. reflexivity. Qed.
 
+Definition m_baichuan_opt : model_opt_settings := opt_settings_of true.
+
+Theorem m_baichuan_opt_eq :
+  m_baichuan_opt = mk_model_opt_settings 7 8 32 16 true.
+Proof. reflexivity. Qed.
+
 Definition m_baichuan_glu : glu_kind := dense_glu_kind (model_flags_of m_baichuan_cfg).
 
 Theorem m_baichuan_glu_eq : m_baichuan_glu = GluSwi.

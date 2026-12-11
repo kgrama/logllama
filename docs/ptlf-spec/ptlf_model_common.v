@@ -55,6 +55,24 @@ Record model_flags : Type := mk_model_flags {
   mf_embd_scale     : bool
 }.
 
+Record model_opt_settings : Type := mk_model_opt_settings {
+  mos_bpw             : Z;
+  mos_diffusion_blk   : Z;
+  mos_oracle_refresh  : Z;
+  mos_oracle_kfrac_q8 : Z;
+  mos_tg_staged       : bool
+}.
+
+(* Optimal runtime settings per model class (mirrors ptlf_model_opt_settings in src/ptlf_load.cpp). *)
+Definition opt_settings_of (is_causal : bool) : model_opt_settings :=
+  if is_causal
+  then mk_model_opt_settings 7 8 32 16 true
+  else mk_model_opt_settings 7 0 0 16 false.
+
+Theorem opt_settings_causal_diffusion :
+  mos_diffusion_blk (opt_settings_of true) = 8.
+Proof. reflexivity. Qed.
+
 (* The flag calls of ptlf_get_or_init_packed_model. *)
 Definition model_flags_of (c : model_cfg) : model_flags :=
   let pa := orb (mc_has_ple c) (mc_has_altup c) in

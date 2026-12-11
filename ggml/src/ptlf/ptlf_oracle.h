@@ -55,20 +55,44 @@ typedef struct {
     uint32_t * cand_idx;
 } ptlf_oracle_cache_t;
 
-static inline int32_t ptlf_oracle_env_refresh(void) {
+#define PTLF_ORACLE_DEFAULT_REFRESH  32
+#define PTLF_ORACLE_DEFAULT_KFRAC_Q8 16
+
+static inline int32_t ptlf_oracle_resolve_refresh(int32_t default_refresh, int * out_overridden) {
+    if (out_overridden) *out_overridden = 0;
     const char * env = getenv("PTLF_ORACLE_REFRESH");
-    if (!env || !env[0]) return 0;
+    if (!env || !env[0]) {
+        return default_refresh > 0 ? default_refresh : 0;
+    }
     int v = atoi(env);
-    return v > 0 ? (int32_t) v : 0;
+    int32_t res = v > 0 ? (int32_t) v : 0;
+    if (out_overridden && res != default_refresh) {
+        *out_overridden = 1;
+    }
+    return res;
 }
 
-static inline int32_t ptlf_oracle_env_kfrac_q8(void) {
+static inline int32_t ptlf_oracle_env_refresh(void) {
+    return ptlf_oracle_resolve_refresh(0, NULL);
+}
+
+static inline int32_t ptlf_oracle_resolve_kfrac_q8(int32_t default_kfrac, int * out_overridden) {
+    if (out_overridden) *out_overridden = 0;
     const char * env = getenv("PTLF_ORACLE_KFRAC_Q8");
-    if (!env || !env[0]) return 16; /* 16 / 256 = 6.25% default */
+    if (!env || !env[0]) {
+        return default_kfrac;
+    }
     int v = atoi(env);
     if (v < 1) v = 1;
     if (v > 256) v = 256;
+    if (out_overridden && (int32_t) v != default_kfrac) {
+        *out_overridden = 1;
+    }
     return (int32_t) v;
+}
+
+static inline int32_t ptlf_oracle_env_kfrac_q8(void) {
+    return ptlf_oracle_resolve_kfrac_q8(PTLF_ORACLE_DEFAULT_KFRAC_Q8, NULL);
 }
 
 static inline bool ptlf_oracle_is_enabled_role(int32_t role_id) {

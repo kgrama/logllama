@@ -23,6 +23,12 @@ Theorem m_dbrx_flags :
   model_flags_of m_dbrx_cfg = mk_model_flags false false false false false false.
 Proof. reflexivity. Qed.
 
+Definition m_dbrx_opt : model_opt_settings := opt_settings_of true.
+
+Theorem m_dbrx_opt_eq :
+  m_dbrx_opt = mk_model_opt_settings 7 8 32 16 true.
+Proof. reflexivity. Qed.
+
 Definition m_dbrx_glu : glu_kind := dense_glu_kind (model_flags_of m_dbrx_cfg).
 
 Theorem m_dbrx_glu_eq : m_dbrx_glu = GluSwi.

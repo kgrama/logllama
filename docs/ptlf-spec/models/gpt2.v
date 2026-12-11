@@ -24,6 +24,12 @@ Theorem m_gpt2_flags :
   model_flags_of m_gpt2_cfg = mk_model_flags false false false false false false.
 Proof. reflexivity. Qed.
 
+Definition m_gpt2_opt : model_opt_settings := opt_settings_of true.
+
+Theorem m_gpt2_opt_eq :
+  m_gpt2_opt = mk_model_opt_settings 7 8 32 16 true.
+Proof. reflexivity. Qed.
+
 Definition m_gpt2_glu : glu_kind := dense_glu_kind (model_flags_of m_gpt2_cfg).
 
 Theorem m_gpt2_glu_eq : m_gpt2_glu = GluSwi.

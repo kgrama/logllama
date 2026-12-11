@@ -24,7 +24,8 @@
 extern "C" {
 #endif
 
-#define PTLF_DIFF_MAX_BLK 64u
+#define PTLF_DIFF_MAX_BLK     64u
+#define PTLF_DIFF_DEFAULT_BLK 8
 
 typedef struct {
     int32_t block_len;
@@ -37,7 +38,7 @@ typedef struct {
 
 /* Transparent lookahead cache for standard single-token causal runs */
 typedef struct {
-    int32_t   block_len;      /* PTLF_DIFFUSION=K (0 = disabled) */
+    int32_t   block_len;      /* PTLF_DIFFUSION=K (default 8, 0 = disabled) */
     int32_t   base_pos;       /* KV position of slot 0 */
     int32_t   n_valid;        /* number of verified lookahead slots */
     int32_t   cursor;         /* next slot to serve */
@@ -49,13 +50,26 @@ typedef struct {
     int32_t   rollbacks;
 } ptlf_diff_causal_cache_t;
 
-static inline int32_t ptlf_diffusion_env_block_len(void) {
+static inline int32_t ptlf_diffusion_resolve_block_len(int32_t default_blk, int * out_overridden) {
+    if (out_overridden) *out_overridden = 0;
     const char * env = getenv("PTLF_DIFFUSION");
-    if (!env || !env[0]) return 0;
+    if (!env || !env[0]) {
+        int32_t v = default_blk;
+        if (v < 0) v = 0;
+        if (v > (int32_t) PTLF_DIFF_MAX_BLK) v = (int32_t) PTLF_DIFF_MAX_BLK;
+        return v;
+    }
     int v = atoi(env);
-    if (v <= 0) return 0;
+    if (v <= 0) v = 0;
     if (v > (int) PTLF_DIFF_MAX_BLK) v = (int) PTLF_DIFF_MAX_BLK;
+    if (out_overridden && (int32_t) v != default_blk) {
+        *out_overridden = 1;
+    }
     return (int32_t) v;
+}
+
+static inline int32_t ptlf_diffusion_env_block_len(void) {
+    return ptlf_diffusion_resolve_block_len(PTLF_DIFF_DEFAULT_BLK, NULL);
 }
 
 static inline void ptlf_diff_block_init(ptlf_diff_block_state_t * st, int32_t block_len, int32_t init_tok) {
