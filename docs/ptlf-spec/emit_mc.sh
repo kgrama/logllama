@@ -74,4 +74,7 @@ for obj in "$OBJ_DIR/ptlf_extracted_aarch64_neon.o" "$OBJ_DIR/ptlf_extracted_aar
   readelf -S "$obj" >/dev/null
 done
 
+# 5. Verify all 6 model-class specs + 192 per-architecture model specs
+sh "$SCRIPT_DIR/verify_models.sh"
+
 echo "OK: Direct Rocq -> ELF64 machine code emitted and verified for all 4 ISAs in $OBJ_DIR"

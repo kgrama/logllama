@@ -114,4 +114,7 @@ if [ -x /opt/rocm/bin/hipcc ]; then
   /opt/rocm/bin/hipcc -O3 -x hip --offload-arch=gfx90c -Wno-parentheses-equality -Wno-unused-value -c -I"$ROOT_DIR/ggml/src/ptlf" "$ROOT_DIR/ggml/src/ptlf/ptlf_cuda_runtime.cu" -o /tmp/ptlf_cuda_runtime_hip.o
 fi
 
+# 7. Verify all 6 model-class specs + 192 per-architecture model specs
+sh "$SCRIPT_DIR/verify_models.sh"
+
 echo "OK: Rocq -> OCaml -> C99+SIMD emitted and verified: $OUT_H + $OUT_SIMD + $OUT_LEMMAS + $OUT_TV + $OUT_KSIMD + $OUT_GRAPH + $OUT_LOADER + $OUT_TRAIN"
