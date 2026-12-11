@@ -317,6 +317,18 @@ let shr_r32_imm8 a dst imm =
   rex a ~w:0 ~r:0 ~x:0 ~b:(dst lsr 3);
   emit_u8 a 0xC1; modrm a ~md:3 ~reg:5 ~rm:dst; emit_u8 a imm
 
+let sar_r32_imm8 a dst imm =
+  rex a ~w:0 ~r:0 ~x:0 ~b:(dst lsr 3);
+  emit_u8 a 0xC1; modrm a ~md:3 ~reg:7 ~rm:dst; emit_u8 a imm
+
+let shl_r32_imm8 a dst imm =
+  rex a ~w:0 ~r:0 ~x:0 ~b:(dst lsr 3);
+  emit_u8 a 0xC1; modrm a ~md:3 ~reg:4 ~rm:dst; emit_u8 a imm
+
+let cmp_r64_imm32 a dst imm =
+  rex a ~w:1 ~r:0 ~x:0 ~b:(dst lsr 3);
+  emit_u8 a 0x81; modrm a ~md:3 ~reg:7 ~rm:dst; emit_i32 a imm
+
 let shl_r64_imm8 a dst imm =
   rex a ~w:1 ~r:0 ~x:0 ~b:(dst lsr 3);
   emit_u8 a 0xC1; modrm a ~md:3 ~reg:4 ~rm:dst; emit_u8 a imm
@@ -410,6 +422,19 @@ let vpmulhuw  a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0xE4 ~dst:d ~sr
 let vpmulhrsw a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x0B ~dst:d ~src1:s1 ~src2:s2
 let vpabsw    a d s     = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x1D ~dst:d ~src1:0 ~src2:s
 let vpsignw   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x09 ~dst:d ~src1:s1 ~src2:s2
+let vpabsb    a d s     = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x1C ~dst:d ~src1:0 ~src2:s
+let vpsignb   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x08 ~dst:d ~src1:s1 ~src2:s2
+let vpmaddubsw a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x04 ~dst:d ~src1:s1 ~src2:s2
+let vpmaddwd  a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0xF5 ~dst:d ~src1:s1 ~src2:s2
+let vpsrad_xmm a d s1 cnt = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0xE2 ~dst:d ~src1:s1 ~src2:cnt
+let vpaddd_128 a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:0 ~op:0xFE ~dst:d ~src1:s1 ~src2:s2
+let vpshufd_128 a d s imm =
+  vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:0 ~op:0x70 ~dst:d ~src1:0 ~src2:s;
+  emit_u8 a imm
+let vmovd_r32_xmm a dst src =
+  vex3 a ~r:(src lsr 3) ~x:0 ~b:(dst lsr 3) ~mmmmm:1 ~w:0 ~vvvv:0 ~l:0 ~pp:1;
+  emit_u8 a 0x7E;
+  modrm a ~md:3 ~reg:src ~rm:dst
 let vpcmpeqw  a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x75 ~dst:d ~src1:s1 ~src2:s2
 let vpcmpgtw  a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x65 ~dst:d ~src1:s1 ~src2:s2
 
@@ -1493,6 +1518,317 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   { s_name = fn.fn_name; s_sec = SecText; s_bind = BindGlobal;
     s_type = TypeFunc; s_value = start_off; s_size = end_off - start_off }
 
+(* ---- Fast zero-spill register-allocated x86-64 hot kernels (AVX2 + AVX-512) ---- *)
+
+let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
+  let r12 = 12 and r13 = 13 and r14 = 14 and r15 = 15 in
+  let lanes = match isa with AVX2 -> 16 | AVX512_AMX -> 32 in
+  let vbytes = lanes * 2 in
+  let vload d base =
+    match isa with
+    | AVX2 -> vmovdqu_load a d ~base ~disp:0
+    | AVX512_AMX -> z_vmovdqu32_load a d ~base ~disp:0
+  in
+  let vstore base s =
+    match isa with
+    | AVX2 -> vmovdqu_store a ~base ~disp:0 s
+    | AVX512_AMX -> z_vmovdqu32_store a ~base ~disp:0 s
+  in
+  let vbcast16 reg imm =
+    mov_r32_imm32 a rax imm;
+    vmovd_xmm_r32 a reg rax;
+    match isa with
+    | AVX2 -> vpbroadcastw a reg reg
+    | AVX512_AMX -> z_vpbroadcastw a reg reg
+  in
+  let vand d s1 s2 = match isa with AVX2 -> vpand a d s1 s2 | AVX512_AMX -> z_vpandd a d s1 s2 in
+  let vor  d s1 s2 = match isa with AVX2 -> vpor  a d s1 s2 | AVX512_AMX -> z_vpord  a d s1 s2 in
+  let vxor d s1 s2 = match isa with AVX2 -> vpxor a d s1 s2 | AVX512_AMX -> z_vpxord a d s1 s2 in
+  let vandn d s1 s2 = match isa with AVX2 -> vpandn a d s1 s2 | AVX512_AMX -> z_vpandnd a d s1 s2 in
+  let vadds d s1 s2 = match isa with AVX2 -> vpaddusw a d s1 s2 | AVX512_AMX -> z_vpaddusw a d s1 s2 in
+  let vsubs d s1 s2 = match isa with AVX2 -> vpsubusw a d s1 s2 | AVX512_AMX -> z_vpsubusw a d s1 s2 in
+  let vminu d s1 s2 = match isa with AVX2 -> vpminuw a d s1 s2 | AVX512_AMX -> z_vpminuw a d s1 s2 in
+  let vmaxu d s1 s2 = match isa with AVX2 -> vpmaxuw a d s1 s2 | AVX512_AMX -> z_vpmaxuw a d s1 s2 in
+  let vcmpeq16 d s1 s2 =
+    match isa with
+    | AVX2 -> vpcmpeqw a d s1 s2
+    | AVX512_AMX -> z_vpcmpeqw_k a 1 s1 s2; z_vpmovm2w a d 1
+  in
+  let finish start_off =
+    let end_off = cur_off a in
+    Some { s_name = name; s_sec = SecText; s_bind = BindGlobal;
+           s_type = TypeFunc; s_value = start_off; s_size = end_off - start_off }
+  in
+  match name with
+  | "ptlf_p16_max_r_vec_simd" ->
+    (* uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v [rdi], size_t n [rsi]) *)
+    let start_off = cur_off a in
+    let l_vloop = fresh_lbl a in
+    let l_vdone = fresh_lbl a in
+    let l_sloop = fresh_lbl a in
+    let l_sdone = fresh_lbl a in
+    vxor 0 0 0;
+    vbcast16 1 32767;
+    bind_lbl a l_vloop;
+    cmp_r64_imm32 a rsi lanes;
+    jcc_lbl a 0x82 l_vdone; (* jb *)
+    vload 2 rdi;
+    vand 2 2 1;
+    vmaxu 0 0 2;
+    add_r64_imm32 a rdi vbytes;
+    sub_r64_imm32 a rsi lanes;
+    jmp_lbl a l_vloop;
+    bind_lbl a l_vdone;
+    (* Preserve rdi/rsi across hmax call? hmax only touches rax, rcx, rbp, rsp! *)
+    call_sym a "ptlf_mc_v16_hmax_u16";
+    bind_lbl a l_sloop;
+    cmp_r64_imm32 a rsi 0;
+    jcc_lbl a 0x84 l_sdone; (* je *)
+    movzx_r32_m16 a rcx ~base:rdi ~disp:0;
+    and_r32_imm32 a rcx 32767;
+    cmp_r32_r32 a rax rcx;
+    cmovcc_r32 a 0x42 rax rcx; (* cmovb *)
+    add_r64_imm32 a rdi 2;
+    sub_r64_imm32 a rsi 1;
+    jmp_lbl a l_sloop;
+    bind_lbl a l_sdone;
+    ret a;
+    finish start_off
+
+  | "ptlf_p16_mul_vec" ->
+    (* void ptlf_p16_mul_vec(uint16_t * dst [rdi], const uint16_t * a [rsi], const uint16_t * b [rdx], size_t n [rcx]) *)
+    let start_off = cur_off a in
+    let l_vloop = fresh_lbl a in
+    let l_vdone = fresh_lbl a in
+    let l_sloop = fresh_lbl a in
+    let l_sdone = fresh_lbl a in
+    vbcast16 10 32767;
+    vbcast16 11 32768;
+    vbcast16 12 16384;
+    vbcast16 13 1;
+    vxor 14 14 14;
+    bind_lbl a l_vloop;
+    cmp_r64_imm32 a rcx lanes;
+    jcc_lbl a 0x82 l_vdone; (* jb *)
+    vload 0 rsi;
+    vload 1 rdx;
+    vand 2 0 10;        (* ra *)
+    vand 3 1 10;        (* rb *)
+    vadds 4 2 3;        (* adds_u16(ra, rb) *)
+    vsubs 4 4 12;       (* subs_u16(..., bias) *)
+    vmaxu 4 4 13;       (* max_u16(1, ...) *)
+    vminu 4 4 10;       (* min_u16(32767, ...) *)
+    vxor 5 0 1;
+    vand 5 5 11;        (* s = (a ^ b) & 0x8000 *)
+    vor  4 4 5;         (* s | r *)
+    vcmpeq16 6 2 14;    (* ra == 0 *)
+    vcmpeq16 7 3 14;    (* rb == 0 *)
+    vor  6 6 7;         (* zmask *)
+    vandn 0 6 4;        (* andnot(zmask, s | r) *)
+    vstore rdi 0;
+    add_r64_imm32 a rdi vbytes;
+    add_r64_imm32 a rsi vbytes;
+    add_r64_imm32 a rdx vbytes;
+    sub_r64_imm32 a rcx lanes;
+    jmp_lbl a l_vloop;
+    bind_lbl a l_vdone;
+    cmp_r64_imm32 a rcx 0;
+    jcc_lbl a 0x84 l_sdone; (* fast exit when n is a multiple of lanes *)
+    push_r64 a rbx; push_r64 a r12; push_r64 a r13; push_r64 a r14; push_r64 a r15;
+    mov_r64_r64 a r12 rdi;
+    mov_r64_r64 a r13 rsi;
+    mov_r64_r64 a r14 rdx;
+    mov_r64_r64 a r15 rcx;
+    bind_lbl a l_sloop;
+    movzx_r32_m16 a rdi ~base:r13 ~disp:0;
+    movzx_r32_m16 a rsi ~base:r14 ~disp:0;
+    call_sym a "p16_mul";
+    mov_m16_r16 a ~base:r12 ~disp:0 rax;
+    add_r64_imm32 a r12 2;
+    add_r64_imm32 a r13 2;
+    add_r64_imm32 a r14 2;
+    sub_r64_imm32 a r15 1;
+    cmp_r64_imm32 a r15 0;
+    jcc_lbl a 0x85 l_sloop; (* jne *)
+    pop_r64 a r15; pop_r64 a r14; pop_r64 a r13; pop_r64 a r12; pop_r64 a rbx;
+    bind_lbl a l_sdone;
+    ret a;
+    finish start_off
+
+  | "ptlf_p16_sum_block_acc" ->
+    (* int32_t ptlf_p16_sum_block_acc(const uint16_t * v [rdi], size_t n [rsi], uint16_t r_max [edx], int32_t * out_q [rcx]) *)
+    let start_off = cur_off a in
+    let l_zero = fresh_lbl a in
+    let l_loop = fresh_lbl a in
+    let l_next = fresh_lbl a in
+    let l_pos = fresh_lbl a in
+    let l_done = fresh_lbl a in
+    let l_kahan = fresh_lbl a in
+    let l_ret = fresh_lbl a in
+    let l_nz = fresh_lbl a in
+    let l_knz = fresh_lbl a in
+    and_r32_imm32 a rdx 0xffff;
+    test_r32_r32 a rdx rdx;
+    jcc_lbl a 0x84 l_zero; (* je *)
+    push_r64 a rbx; push_r64 a r12; push_r64 a r13; push_r64 a r14; push_r64 a r15;
+    mov_r64_r64 a r12 rdi; (* v *)
+    mov_r64_r64 a r13 rsi; (* n *)
+    mov_r64_r64 a r14 rcx; (* out_q *)
+    mov_r32_r32 a r10 rdx;
+    shr_r32_imm8 a r10 8;  (* r10d = q_max_u *)
+    lea_r64_sym a r8 ".L_ptlf_ext_tbl_p16_mant_vals";
+    lea_r64_sym a r9 ".L_ptlf_ext_tbl_p16_inv_q_vals";
+    xor_r32_r32 a r11 r11; (* r11d = sum *)
+    xor_r64_r64 a rbx rbx; (* rbx = i *)
+    bind_lbl a l_loop;
+    cmp_r64_r64 a rbx r13;
+    jcc_lbl a 0x83 l_done; (* jae *)
+    (* movzx eax, word [r12 + rbx*2] *)
+    rex a ~w:0 ~r:0 ~x:(rbx lsr 3) ~b:(r12 lsr 3);
+    emit_u8 a 0x0F; emit_u8 a 0xB7;
+    modrm a ~md:0 ~reg:rax ~rm:4;
+    sib a ~scale:1 ~index:rbx ~base:r12;
+    mov_r32_r32 a rcx rax;
+    and_r32_imm32 a rcx 32767; (* ecx = r *)
+    test_r32_r32 a rcx rcx;
+    jcc_lbl a 0x84 l_next; (* je *)
+    mov_r32_r32 a rdx rcx;
+    shr_r32_imm8 a rdx 8;      (* edx = r >> 8 *)
+    mov_r32_r32 a r15 r10;
+    sub_r32_r32 a r15 rdx;     (* r15d = d = q_max_u - (r >> 8) *)
+    cmp_r32_imm32 a r15 14;
+    jcc_lbl a 0x8D l_next;         (* jge 14 *)
+    and_r32_imm32 a rcx 255;   (* ecx = k *)
+    mov_r32_indexed4 a rdx ~base:r8 ~idx:rcx; (* edx = mant[k] *)
+    mov_r32_indexed4 a rcx ~base:r9 ~idx:r15; (* ecx = inv_q[d] *)
+    imul_r32_r32 a rdx rcx;    (* edx = vl *)
+    and_r32_imm32 a rax 32768;
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x84 l_pos;          (* je -> positive *)
+    sub_r32_r32 a r11 rdx;
+    jmp_lbl a l_next;
+    bind_lbl a l_pos;
+    add_r32_r32 a r11 rdx;
+    bind_lbl a l_next;
+    add_r64_imm32 a rbx 1;
+    jmp_lbl a l_loop;
+    bind_lbl a l_done;
+    test_r32_r32 a r11 r11;
+    jcc_lbl a 0x85 l_nz;
+    xor_r32_r32 a rax rax;
+    mov_mem_r32 a ~base:r14 ~disp:0 rax;
+    jmp_lbl a l_ret;
+    bind_lbl a l_nz;
+    (* s = abs(sum) *)
+    mov_r32_r32 a rax r11;
+    mov_r32_r32 a rdx r11;
+    neg_r32 a rdx;
+    test_r32_r32 a rax rax;
+    cmovcc_r32 a 0x48 rax rdx; (* cmovs: if sum < 0, rax = -sum *)
+    cmp_r32_imm32 a rax 16384;
+    jcc_lbl a 0x8C l_kahan;        (* jl 16384 *)
+    sub_r32_imm32 a r10 64;    (* q_max = q_max_u - 64 *)
+    mov_mem_r32 a ~base:r14 ~disp:0 r10;
+    mov_r32_r32 a rax r11;
+    sar_r32_imm8 a rax 10;
+    jmp_lbl a l_ret;
+    bind_lbl a l_kahan;
+    (* Rare cancellation fallback: exact = p16_sum_kahan(v, n) *)
+    mov_r64_r64 a rdi r12;
+    mov_r64_r64 a rsi r13;
+    call_sym a "p16_sum_kahan";
+    mov_r32_r32 a r15 rax;     (* exact *)
+    mov_r32_r32 a rcx rax;
+    and_r32_imm32 a rcx 32767; (* re *)
+    test_r32_r32 a rcx rcx;
+    jcc_lbl a 0x85 l_knz;
+    xor_r32_r32 a rax rax;
+    mov_mem_r32 a ~base:r14 ~disp:0 rax;
+    jmp_lbl a l_ret;
+    bind_lbl a l_knz;
+    mov_r32_r32 a rdx rcx;
+    shr_r32_imm8 a rdx 8;
+    sub_r32_imm32 a rdx 64;
+    mov_mem_r32 a ~base:r14 ~disp:0 rdx;
+    and_r32_imm32 a rcx 255;
+    lea_r64_sym a r8 ".L_ptlf_ext_tbl_p16_mant_vals";
+    mov_r32_indexed4 a rax ~base:r8 ~idx:rcx;
+    shl_r32_imm8 a rax 1;
+    mov_r32_r32 a rdx rax;
+    neg_r32 a rdx;
+    and_r32_imm32 a r15 32768;
+    test_r32_r32 a r15 r15;
+    cmovcc_r32 a 0x45 rax rdx; (* cmovne -> neg *)
+    bind_lbl a l_ret;
+    pop_r64 a r15; pop_r64 a r14; pop_r64 a r13; pop_r64 a r12; pop_r64 a rbx;
+    ret a;
+    bind_lbl a l_zero;
+    xor_r32_r32 a rax rax;
+    mov_mem_r32 a ~base:rcx ~disp:0 rax;
+    ret a;
+    finish start_off
+
+  | "ptlf_isa_b8_mac_i8" | "ptlf_isa_b8_swar2_mac_m7" | "ptlf_ext_isa_swar2_mac_m7_b8" ->
+    (* b8_t(acc=ymm0, vx=ymm1, w=ymm2, sc=edi) -> ymm0: acc[k] += dot4(vx, w) * sc *)
+    let start_off = cur_off a in
+    vpabsb a 3 1;
+    vpsignb a 4 2 1;
+    vpmaddubsw a 3 3 4;
+    mov_r32_imm32 a rax 1;
+    vmovd_xmm_r32 a 4 rax;
+    vpbroadcastw a 4 4;
+    vpmaddwd a 3 3 4;
+    vmovd_xmm_r32 a 4 rdi;
+    vpbroadcastd a 4 4;
+    vpmulld a 3 3 4;
+    vpaddd a 0 0 3;
+    ret a;
+    finish start_off
+
+  | "ptlf_isa_b8_mac_m9" | "ptlf_ext_isa_mac_m9_b8"
+  | "ptlf_isa_b8_swar2_mac_m9" | "ptlf_ext_isa_swar2_mac_m9_b8" ->
+    (* b8_t(acc=ymm0, x=[rsp+8], w=[rsp+72], sc=edi) -> ymm0: acc[k] += (dot4_i16(x, w) >> 1) * sc *)
+    let start_off = cur_off a in
+    vmovdqu_load a 1 ~base:rsp ~disp:8;
+    vmovdqu_load a 2 ~base:rsp ~disp:40;
+    vmovdqu_load a 3 ~base:rsp ~disp:72;
+    vmovdqu_load a 4 ~base:rsp ~disp:104;
+    vpmaddwd a 1 1 3;
+    vpmaddwd a 2 2 4;
+    vpaddd a 1 1 2;
+    vpsrad_imm a 1 1 1;
+    vmovd_xmm_r32 a 3 rdi;
+    vpbroadcastd a 3 3;
+    vpmulld a 1 1 3;
+    vpaddd a 0 0 1;
+    ret a;
+    finish start_off
+
+  | "ptlf_ext_isa_chunk_acc_b8" ->
+    (* b8_t(tot=ymm0, c=ymm1, sh=edi) -> ymm0: tot + (c >> sh) *)
+    let start_off = cur_off a in
+    vmovd_xmm_r32 a 2 rdi;
+    vpsrad_xmm a 1 1 2;
+    vpaddd a 0 0 1;
+    ret a;
+    finish start_off
+
+  | "ptlf_ext_isa_hsum8_shr3_b8" ->
+    (* int32_t(v=ymm0) -> eax: sum_{k=0..7} (v[k] >> 3) -- exact match to Coq b8_hsum (b8_srai tot 3) *)
+    let start_off = cur_off a in
+    vpsrad_imm a 0 0 3;
+    vextracti128 a 1 0 1;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 78;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 177;
+    vpaddd_128 a 0 0 1;
+    vmovd_r32_xmm a rax 0;
+    ret a;
+    finish start_off
+
+  | _ -> None
+
 let compile_program ~(isa : x86_isa) (prog : Mir.program) (out_obj : string) : int =
   let structs = Hashtbl.create 16 in
   List.iter (fun sd -> Hashtbl.replace structs sd.sd_name sd) prog.p_structs;
@@ -1526,7 +1862,11 @@ let compile_program ~(isa : x86_isa) (prog : Mir.program) (out_obj : string) : i
   List.iter (fun fn ->
     (* Align each function to 16 bytes with NOP (0x90) *)
     while cur_off a land 15 <> 0 do emit_u8 a 0x90 done;
-    let s = compile_func isa a structs fn in
+    let s =
+      match emit_fast_hot_fn isa a fn.fn_name with
+      | Some fast_sym -> fast_sym
+      | None -> compile_func isa a structs fn
+    in
     syms := s :: !syms;
     incr n_funcs
   ) prog.p_funcs;
