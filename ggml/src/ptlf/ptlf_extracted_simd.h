@@ -23,7 +23,7 @@
 #endif
 #include "ptlf_extracted.h"
 
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2)
 #include <immintrin.h>
 #define PTLF_ISA_V16_LANES 32
 #define PTLF_ISA_V32_LANES 16
@@ -780,7 +780,7 @@ PTLF_FINLINE int ptlf_isa_amx_available(void) {
 PTLF_FINLINE int32_t ptlf_isa_active_id(void) {
   if (ptlf_isa_amx_available()) return 4;
   if (ptlf_isa_has_vnni()) return 3;
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2)
   return 2;
 #elif defined(__AVX2__)
   return 1;
@@ -962,7 +962,7 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_mac_i8(ptlf_isa_b8_t acc, ptlf_isa_b32_t 
 PTLF_FINLINE ptlf_isa_b32_i32_t ptlf_isa_b8_mac2x2_i8(
     ptlf_isa_b32_i32_t acc, ptlf_isa_b32_t vx0, ptlf_isa_b32_t vx1,
     ptlf_isa_b32_t wa, ptlf_isa_b32_t wb, int32_t sc0a, int32_t sc0b, int32_t sc1a, int32_t sc1b) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2) && defined(__AVX512VNNI__)
   __m512i w_ab = _mm512_inserti64x4(_mm512_castsi256_si512(wa), wb, 1);
   __m512i v128 = _mm512_set1_epi8((char)0x80);
   __m512i nwb  = _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_dpbusd_epi32(_mm512_setzero_si512(), v128, w_ab));
@@ -1193,7 +1193,7 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_dpbusd(ptlf_isa_b8_t acc, ptlf_isa_b32_t 
 #endif
 }
 PTLF_FINLINE ptlf_isa_b8_pair_t ptlf_isa_b8_dpbusd_pair(ptlf_isa_b8_t acc0, ptlf_isa_b8_t acc1, ptlf_isa_b32_t u, ptlf_isa_b32_t wa, ptlf_isa_b32_t wb) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2) && defined(__AVX512VNNI__)
   __m512i a512 = _mm512_inserti64x4(_mm512_castsi256_si512(acc0), acc1, 1);
   __m512i w512 = _mm512_inserti64x4(_mm512_castsi256_si512(wa), wb, 1);
   __m512i u512 = _mm512_broadcast_i64x4(u);
@@ -1250,7 +1250,7 @@ PTLF_FINLINE ptlf_isa_b8_t ptlf_isa_b8_sdot_i8(ptlf_isa_b8_t acc, ptlf_isa_b32_t
   return ptlf_isa_b8_mac_i8(acc, vx, w, 1);
 }
 PTLF_FINLINE int32_t ptlf_isa_b32_oracle_dot_i8(int32_t sign, int32_t keep, ptlf_isa_b32_t a) {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2)
   __m512i a16  = _mm512_cvtepi8_epi16(a);
   __m512i neg  = _mm512_sub_epi16(_mm512_setzero_si512(), a16);
   __m512i sgn  = _mm512_mask_mov_epi16(a16, (__mmask32)(uint32_t)sign, neg);
@@ -2708,7 +2708,7 @@ void ptlf_isa_amx_gemm_16x16_hw(
       for (int m = 0; m < 16; ++m) {
         const __m512i vdot = _mm512_load_si512((const void *)dot_tile[m]);
         const __m512i vsc  = _mm512_cvtepi16_epi32(_mm256_mulhrs_epi16(vwrel, _mm256_set1_epi16(arel[m])));
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2)
         c[m] = ptlf_ext_isa_amx_epilogue_v32(c[m], vdot, vwsum, vsc);
 #else
         c[m] = _mm512_add_epi32(c[m], _mm512_srai_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(vdot, vwsum), vsc), 3));
@@ -2763,7 +2763,7 @@ void ptlf_isa_amx_gemv_16x1_hw(
       const __m512i vwsum = _mm512_loadu_si512((const void *)(b_wsum128_panel + b * 16));
       const __m256i vwrel = _mm256_loadu_si256((const __m256i *)(b_rel_panel + b * 16));
       const __m512i vsc   = _mm512_cvtepi16_epi32(_mm256_mulhrs_epi16(vwrel, _mm256_set1_epi16(a_rel[b])));
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && !defined(PTLF_MC_FORCE_AVX2)
       c = ptlf_ext_isa_amx_epilogue_v32(c, vdot, vwsum, vsc);
 #else
       c = _mm512_add_epi32(c, _mm512_srai_epi32(_mm512_mullo_epi32(_mm512_sub_epi32(vdot, vwsum), vsc), 3));

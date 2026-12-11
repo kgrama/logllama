@@ -69,6 +69,11 @@ for obj in "$OBJ_DIR/ptlf_extracted_x86_64_avx2.o" "$OBJ_DIR/ptlf_extracted_x86_
     exit 1
   fi
 done
+bad_m2b=$(objdump -d "$OBJ_DIR/ptlf_extracted_x86_64_avx512_amx.o" | grep -c "vpmovm2b" || true)
+if [ "$bad_m2b" -ne 0 ]; then
+  echo "ERROR: $bad_m2b accidental vpmovm2b opcode(s) in AVX-512 object (expected vpmovm2w)" >&2
+  exit 1
+fi
 for obj in "$OBJ_DIR/ptlf_extracted_aarch64_neon.o" "$OBJ_DIR/ptlf_extracted_aarch64_i8mm.o"; do
   readelf -h "$obj" | grep -q "AArch64"
   readelf -S "$obj" >/dev/null
