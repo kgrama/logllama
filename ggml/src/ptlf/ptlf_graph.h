@@ -3096,9 +3096,14 @@ static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, con
     }
 #endif
     const int64_t total = (n_tokens * n_head);
-    const int64_t j0 = ((total * ith) / nth);
-    const int64_t j1 = ((total * (ith + 1)) / nth);
-    for (int64_t j = j0; (j < j1); (++j)) {
+    const int64_t j_init = (int64_t)ptlf_ext_ptlf_attn_sched_init((int32_t)ith);
+    const int64_t j_step = (int64_t)ptlf_ext_ptlf_attn_sched_step((int32_t)nth);
+    uint16_t scores_stk[512], probs_stk[512], vcol_stk[512];
+    uint16_t * scores_heap = NULL;
+    uint16_t * probs_heap  = NULL;
+    uint16_t * vcol_heap   = NULL;
+    size_t heap_cap = 0;
+    for (int64_t j = j_init; (j < total); j += j_step) {
         const int64_t t = (j / n_head);
         const int h = ((int)((j % n_head)));
         const int kh_idx = (h / kv_group);
@@ -3107,10 +3112,28 @@ static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, con
         const size_t c_end = (size_t)ptlf_ext_ptlf_attn_ctx_end(ly->non_causal != 0, (int32_t)kh->batch_pos[t], (int32_t)kh->seq_len);
         const size_t n_ctx = ((c_end >= c_start) ? ((c_end - c_start) + 1) : 1);
         const uint16_t * qt_h = ((((const uint16_t *)(q_rope->data)) + (((size_t)(t)) * q_dim)) + (h * hd));
-        uint16_t * scores = ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t)))));
-        uint16_t * probs = ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t)))));
+        uint16_t * scores = scores_stk;
+        uint16_t * probs  = probs_stk;
+        uint16_t * v_col  = vcol_stk;
+        if (n_ctx > 512u) {
+            if (n_ctx > heap_cap) {
+                free(scores_heap);
+                free(probs_heap);
+                free(vcol_heap);
+                heap_cap = n_ctx;
+                scores_heap = (uint16_t *)malloc(heap_cap * sizeof(uint16_t));
+                probs_heap  = (uint16_t *)malloc(heap_cap * sizeof(uint16_t));
+                vcol_heap   = (uint16_t *)malloc(heap_cap * sizeof(uint16_t));
+            }
+            scores = scores_heap;
+            probs  = probs_heap;
+            v_col  = vcol_heap;
+        }
         for (size_t c = 0; (c < n_ctx); (++c)) {
-            scores[c] = p16_mul(ly->attn_scale, ptlf_p16_dot_vec(qt_h, kh->seq[(c_start + c)]->k, ((size_t)(hd))));
+            scores[c] = ptlf_p16_dot_vec(qt_h, kh->seq[(c_start + c)]->k, ((size_t)(hd)));
+        }
+        if (ly->attn_scale != PTLF_ONE16) {
+            ptlf_p16_mul_scalar_vec(scores, scores, ly->attn_scale, n_ctx);
         }
         if (ly->attn_sinks) {
             ptlf_softmax_with_sink(probs, scores, n_ctx, ly->attn_sinks[h]);
@@ -3118,17 +3141,16 @@ static inline void ptlf_graph_native_radix_attn_op(struct ggml_tensor * dst, con
             vk_softmax(probs, scores, n_ctx);
         }
         uint16_t * out_h = ((((uint16_t *)(dst->data)) + (((size_t)(t)) * q_dim)) + (h * hd));
-        uint16_t * tmp_c = ((uint16_t *)(malloc((n_ctx * sizeof(uint16_t)))));
         for (int i = 0; (i < hd); (++i)) {
             for (size_t c = 0; (c < n_ctx); (++c)) {
-                tmp_c[c] = p16_mul(probs[c], kh->seq[(c_start + c)]->v[i]);
+                v_col[c] = kh->seq[(c_start + c)]->v[i];
             }
-            out_h[i] = p16_sum_n(tmp_c, n_ctx);
+            out_h[i] = ptlf_p16_dot_vec(probs, v_col, n_ctx);
         }
-        free(tmp_c);
-        free(scores);
-        free(probs);
     }
+    free(scores_heap);
+    free(probs_heap);
+    free(vcol_heap);
 }
 static inline struct ggml_tensor * ptlf_graph_native_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor * * out_kv_sync) {
     struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_native_kv_push_op, GGML_N_TASKS_MAX, ly);

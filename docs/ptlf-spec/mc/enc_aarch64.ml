@@ -136,6 +136,10 @@ let eor_x a rd rn rm  = emit_u32 a (0xCA000000 lor ((rm land 31) lsl 16) lor ((r
 let lslv_x a rd rn rm = emit_u32 a (0x9AC02000 lor ((rm land 31) lsl 16) lor ((rn land 31) lsl 5) lor (rd land 31))
 let lsrv_x a rd rn rm = emit_u32 a (0x9AC02400 lor ((rm land 31) lsl 16) lor ((rn land 31) lsl 5) lor (rd land 31))
 let cmp_x a rn rm     = emit_u32 a (0xEB00001F lor ((rm land 31) lsl 16) lor ((rn land 31) lsl 5))
+let cmp_x_imm a rn imm12 = emit_u32 a (0xF100001F lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5))
+let add_x_imm a rd rn imm12 = emit_u32 a (0x91000000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rd land 31))
+let sub_x_imm a rd rn imm12 = emit_u32 a (0xD1000000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rd land 31))
+let clz_w a rd rn = emit_u32 a (0x5AC01000 lor ((rn land 31) lsl 5) lor (rd land 31))
 
 let ldr_w_0 a rt rn = emit_u32 a (0xB9400000 lor ((rn land 31) lsl 5) lor (rt land 31))
 let str_w_0 a rt rn = emit_u32 a (0xB9000000 lor ((rn land 31) lsl 5) lor (rt land 31))
@@ -911,6 +915,214 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
   { s_name = fn.fn_name; s_sec = SecText; s_bind = BindGlobal;
     s_type = TypeFunc; s_value = start_off; s_size = end_off - start_off }
 
+(* ---- Fast zero-spill register-allocated AArch64 NEON hot kernels ---- *)
+(* Only caller-saved SIMD regs v0..v7 and v16..v23 are used (v8..v15 untouched). *)
+let emit_fast_hot_fn (a : asm) (name : string) : sym option =
+  let x13 = 13 and x14 = 14 and x15 = 15 in
+  let finish start_off =
+    let end_off = cur_off a in
+    Some { s_name = name; s_sec = SecText; s_bind = BindGlobal;
+           s_type = TypeFunc; s_value = start_off; s_size = end_off - start_off }
+  in
+  let emit_scalar_p16_mul ~dst ~r1 ~r2 =
+    let l_zero = fresh_lbl a and l_done = fresh_lbl a in
+    mov_w_imm32 a x12 32767;
+    and_w a x9 r1 x12;
+    cmp_w_imm a x9 0;
+    bcond_lbl a 0 l_zero;
+    and_w a x10 r2 x12;
+    cmp_w_imm a x10 0;
+    bcond_lbl a 0 l_zero;
+    add_w a x9 x9 x10;
+    mov_w_imm32 a x11 16384;
+    sub_w a x9 x9 x11;
+    mov_w_imm32 a x11 1;
+    cmp_w a x9 x11;
+    csel_w a x9 x11 x9 11; (* LT -> 1 *)
+    cmp_w a x9 x12;
+    csel_w a x9 x12 x9 12; (* GT -> 32767 *)
+    eor_w a x10 r1 r2;
+    mov_w_imm32 a x11 32768;
+    and_w a x10 x10 x11;
+    orr_w a dst x9 x10;
+    b_lbl a l_done;
+    bind_lbl a l_zero;
+    mov_w_imm32 a dst 0;
+    bind_lbl a l_done
+  in
+  match name with
+  | "p16_mul" | "ptlf_ext_p16_mul_z" ->
+    let start_off = cur_off a in
+    emit_scalar_p16_mul ~dst:x0 ~r1:x0 ~r2:x1;
+    ret a;
+    finish start_off
+
+  | "ptlf_ext_m_msb32" ->
+    let start_off = cur_off a in
+    let l_zero = fresh_lbl a in
+    cmp_w_imm a x0 0;
+    bcond_lbl a 13 l_zero; (* LE *)
+    clz_w a x9 x0;
+    mov_w_imm32 a x10 31;
+    sub_w a x0 x10 x9;
+    ret a;
+    bind_lbl a l_zero;
+    mov_w_imm32 a x0 0;
+    ret a;
+    finish start_off
+
+  | "p16_sum_n" ->
+    let start_off = cur_off a in
+    stp_x29_x30_pre a;
+    bl_sym a "ptlf_p16_sum_n_vec";
+    ldp_x29_x30_post a;
+    ret a;
+    finish start_off
+
+  | "p16_sum_block256" ->
+    let start_off = cur_off a in
+    stp_x29_x30_pre a;
+    bl_sym a "ptlf_p16_sum_block256_vec";
+    ldp_x29_x30_post a;
+    ret a;
+    finish start_off
+
+  | "ptlf_p16_max_r_vec_simd" ->
+    (* uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v [x0], size_t n [x1]) *)
+    let start_off = cur_off a in
+    let l_vloop = fresh_lbl a and l_vdone = fresh_lbl a
+    and l_sloop = fresh_lbl a and l_sdone = fresh_lbl a in
+    mov_w_imm32 a x9 0;
+    dup_8h_w a 0 x9;     (* v0 = 0 *)
+    mov_w_imm32 a x10 32767;
+    dup_8h_w a 1 x10;    (* v1 = 0x7fff *)
+    bind_lbl a l_vloop;
+    cmp_x_imm a x1 8;
+    bcond_lbl a 3 l_vdone; (* CC/LO: unsigned < 8 *)
+    ldr_q_0 a 2 x0;
+    and_16b a 2 2 1;
+    umax_8h a 0 0 2;
+    add_x_imm a x0 x0 16;
+    sub_x_imm a x1 x1 8;
+    b_lbl a l_vloop;
+    bind_lbl a l_vdone;
+    umaxv_h_8h a 0 0;
+    umov_w_h a x9 0 0; (* w9 = hmax *)
+    bind_lbl a l_sloop;
+    cmp_x_imm a x1 0;
+    bcond_lbl a 0 l_sdone;
+    ldrh_w_0 a x11 x0;
+    and_w a x11 x11 x10;
+    cmp_w a x9 x11;
+    csel_w a x9 x11 x9 3; (* LO: w9 < w11 -> w11 *)
+    add_x_imm a x0 x0 2;
+    sub_x_imm a x1 x1 1;
+    b_lbl a l_sloop;
+    bind_lbl a l_sdone;
+    mov_w a x0 x9;
+    ret a;
+    finish start_off
+
+  | "ptlf_p16_mul_vec" ->
+    (* void ptlf_p16_mul_vec(uint16_t * dst [x0], const uint16_t * a [x1], const uint16_t * b [x2], size_t n [x3]) *)
+    let start_off = cur_off a in
+    let l_vloop = fresh_lbl a and l_vdone = fresh_lbl a
+    and l_sloop = fresh_lbl a and l_sdone = fresh_lbl a in
+    mov_w_imm32 a x9 32767; dup_8h_w a 16 x9; (* v16 = 0x7fff *)
+    mov_w_imm32 a x9 32768; dup_8h_w a 17 x9; (* v17 = 0x8000 *)
+    mov_w_imm32 a x9 16384; dup_8h_w a 18 x9; (* v18 = 16384 *)
+    mov_w_imm32 a x9 1;     dup_8h_w a 19 x9; (* v19 = 1 *)
+    bind_lbl a l_vloop;
+    cmp_x_imm a x3 8;
+    bcond_lbl a 3 l_vdone;
+    ldr_q_0 a 0 x1;
+    ldr_q_0 a 1 x2;
+    and_16b a 2 0 16;   (* ra *)
+    and_16b a 3 1 16;   (* rb *)
+    uqadd_8h a 4 2 3;
+    uqsub_8h a 4 4 18;
+    umax_8h a 4 4 19;
+    umin_8h a 4 4 16;
+    eor_16b a 5 0 1;
+    and_16b a 5 5 17;   (* s *)
+    orr_16b a 4 4 5;
+    cmeq_8h_z a 6 2;
+    cmeq_8h_z a 7 3;
+    orr_16b a 6 6 7;
+    bic_16b a 0 4 6;
+    str_q_0 a 0 x0;
+    add_x_imm a x0 x0 16;
+    add_x_imm a x1 x1 16;
+    add_x_imm a x2 x2 16;
+    sub_x_imm a x3 x3 8;
+    b_lbl a l_vloop;
+    bind_lbl a l_vdone;
+    bind_lbl a l_sloop;
+    cmp_x_imm a x3 0;
+    bcond_lbl a 0 l_sdone;
+    ldrh_w_0 a x13 x1;
+    ldrh_w_0 a x14 x2;
+    emit_scalar_p16_mul ~dst:x15 ~r1:x13 ~r2:x14;
+    strh_w_0 a x15 x0;
+    add_x_imm a x0 x0 2;
+    add_x_imm a x1 x1 2;
+    add_x_imm a x2 x2 2;
+    sub_x_imm a x3 x3 1;
+    b_lbl a l_sloop;
+    bind_lbl a l_sdone;
+    ret a;
+    finish start_off
+
+  | "ptlf_p16_mul_scalar_vec" ->
+    (* void ptlf_p16_mul_scalar_vec(uint16_t * dst [x0], const uint16_t * a [x1], uint16_t s [w2], size_t n [x3]) *)
+    let start_off = cur_off a in
+    let l_vloop = fresh_lbl a and l_vdone = fresh_lbl a
+    and l_sloop = fresh_lbl a and l_sdone = fresh_lbl a in
+    dup_8h_w a 1 x2;                          (* v1 = s *)
+    mov_w_imm32 a x9 32767; dup_8h_w a 16 x9; (* v16 = 0x7fff *)
+    mov_w_imm32 a x9 32768; dup_8h_w a 17 x9; (* v17 = 0x8000 *)
+    mov_w_imm32 a x9 16384; dup_8h_w a 18 x9; (* v18 = 16384 *)
+    mov_w_imm32 a x9 1;     dup_8h_w a 19 x9; (* v19 = 1 *)
+    and_16b a 3 1 16;                         (* v3 = rb *)
+    cmeq_8h_z a 7 3;                          (* v7 = (rb == 0) *)
+    bind_lbl a l_vloop;
+    cmp_x_imm a x3 8;
+    bcond_lbl a 3 l_vdone;
+    ldr_q_0 a 0 x1;
+    and_16b a 2 0 16;   (* ra *)
+    uqadd_8h a 4 2 3;
+    uqsub_8h a 4 4 18;
+    umax_8h a 4 4 19;
+    umin_8h a 4 4 16;
+    eor_16b a 5 0 1;
+    and_16b a 5 5 17;
+    orr_16b a 4 4 5;
+    cmeq_8h_z a 6 2;
+    orr_16b a 6 6 7;
+    bic_16b a 0 4 6;
+    str_q_0 a 0 x0;
+    add_x_imm a x0 x0 16;
+    add_x_imm a x1 x1 16;
+    sub_x_imm a x3 x3 8;
+    b_lbl a l_vloop;
+    bind_lbl a l_vdone;
+    bind_lbl a l_sloop;
+    cmp_x_imm a x3 0;
+    bcond_lbl a 0 l_sdone;
+    ldrh_w_0 a x13 x1;
+    mov_w a x14 x2;
+    emit_scalar_p16_mul ~dst:x15 ~r1:x13 ~r2:x14;
+    strh_w_0 a x15 x0;
+    add_x_imm a x0 x0 2;
+    add_x_imm a x1 x1 2;
+    sub_x_imm a x3 x3 1;
+    b_lbl a l_sloop;
+    bind_lbl a l_sdone;
+    ret a;
+    finish start_off
+
+  | _ -> None
+
 let compile_program ~(isa : aarch64_isa) (prog : Mir.program) (out_obj : string) : int =
   let structs = Hashtbl.create 16 in
   List.iter (fun sd -> Hashtbl.replace structs sd.sd_name sd) prog.p_structs;
@@ -941,7 +1153,11 @@ let compile_program ~(isa : aarch64_isa) (prog : Mir.program) (out_obj : string)
   let n_funcs = ref 0 in
   List.iter (fun fn ->
     while cur_off a land 15 <> 0 do emit_u32 a 0xD503201F done; (* NOP *)
-    let s = compile_func a structs fn in
+    let s =
+      match emit_fast_hot_fn a fn.fn_name with
+      | Some fast_sym -> fast_sym
+      | None -> compile_func a structs fn
+    in
     syms := s :: !syms;
     incr n_funcs
   ) prog.p_funcs;
