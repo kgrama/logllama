@@ -727,3 +727,117 @@ Proof.
   - apply Z.eqb_eq in E. contradiction.
   - reflexivity.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 13. Phase A Row-Scale Ranking & Race-Free 4-Row Tile Partitioning     *)
+(* --------------------------------------------------------------------- *)
+
+Definition oracle_default_refresh : Z := 1.
+
+Theorem oracle_default_refresh_every_step : forall step,
+  oracle_should_refresh oracle_default_refresh step = true.
+Proof.
+  intro step. reflexivity.
+Qed.
+
+Definition oracle_row_scale_q12 (max_rb rb : Z) : Z :=
+  if rb <=? -1000000000 then 0
+  else
+    let diff := max_rb - rb in
+    if diff <? 0 then m_rel_scale_q12_exact 64 16384
+    else if diff <? 16384 then m_rel_scale_q12_exact 64 (16384 - diff)
+    else 0.
+
+Theorem oracle_row_scale_q12_zero : forall max_rb rb,
+  rb <= -1000000000 ->
+  oracle_row_scale_q12 max_rb rb = 0.
+Proof.
+  intros max_rb rb Hle. unfold oracle_row_scale_q12.
+  destruct (rb <=? -1000000000) eqn:H; [reflexivity | lia].
+Qed.
+
+Definition oracle_phase_a_scale_score (raw_sc rscale_q12 : Z) : Z :=
+  Z.shiftr raw_sc 6 * rscale_q12.
+
+Theorem oracle_phase_a_scale_score_zero : forall raw_sc,
+  oracle_phase_a_scale_score raw_sc 0 = 0.
+Proof.
+  intro raw_sc. unfold oracle_phase_a_scale_score. lia.
+Qed.
+
+Theorem oracle_phase_a_scale_score_mono : forall s1 s2 rsc,
+  0 <= rsc ->
+  s1 <= s2 ->
+  oracle_phase_a_scale_score s1 rsc <= oracle_phase_a_scale_score s2 rsc.
+Proof.
+  intros s1 s2 rsc Hr Hle. unfold oracle_phase_a_scale_score.
+  assert (Hsh : Z.shiftr s1 6 <= Z.shiftr s2 6).
+  { rewrite !Z.shiftr_div_pow2 by lia. apply Z.div_le_mono; lia. }
+  nia.
+Qed.
+
+Definition oracle_tile4_part_start (n_rows ith nth : Z) : Z :=
+  if (n_rows <=? 0) || (nth <=? 0) || (ith <=? 0) then 0
+  else
+    let n_tiles := (n_rows + 3) / 4 in
+    let r := ((n_tiles * ith) / nth) * 4 in
+    if n_rows <? r then n_rows else r.
+
+Definition oracle_tile4_part_end (n_rows ith nth : Z) : Z :=
+  if (n_rows <=? 0) || (nth <=? 0) then 0
+  else if nth <=? ith + 1 then n_rows
+  else
+    let n_tiles := (n_rows + 3) / 4 in
+    let r := ((n_tiles * (ith + 1)) / nth) * 4 in
+    if n_rows <? r then n_rows else r.
+
+Theorem oracle_tile4_part_start_aligned : forall n_rows ith nth,
+  0 < n_rows -> 0 < nth -> 0 <= ith ->
+  oracle_tile4_part_start n_rows ith nth < n_rows ->
+  oracle_tile4_part_start n_rows ith nth mod 4 = 0.
+Proof.
+  intros n_rows ith nth Hn Hnth Hith Hlt.
+  unfold oracle_tile4_part_start in *.
+  destruct (n_rows <=? 0) eqn:E1; [lia |].
+  destruct (nth <=? 0) eqn:E2; [lia |].
+  destruct (ith <=? 0) eqn:E3; simpl in *; [reflexivity |].
+  set (r := ((n_rows + 3) / 4 * ith / nth) * 4) in *.
+  destruct (n_rows <? r) eqn:E4; [lia |].
+  unfold r. apply Z.mod_mul. lia.
+Qed.
+
+Theorem oracle_tile4_part_contiguous : forall n_rows ith nth,
+  0 < n_rows -> 0 < nth -> 0 <= ith -> ith + 1 < nth ->
+  oracle_tile4_part_end n_rows ith nth = oracle_tile4_part_start n_rows (ith + 1) nth.
+Proof.
+  intros n_rows ith nth Hn Hnth Hith Hlt.
+  unfold oracle_tile4_part_end, oracle_tile4_part_start.
+  destruct (n_rows <=? 0) eqn:E1; [lia |].
+  destruct (nth <=? 0) eqn:E2; [lia |].
+  destruct (nth <=? ith + 1) eqn:E3; [lia |].
+  destruct (ith + 1 <=? 0) eqn:E4; simpl; [lia |].
+  reflexivity.
+Qed.
+
+Theorem oracle_tile4_part_bounds : forall n_rows ith nth,
+  0 < n_rows -> 0 < nth -> 0 <= ith -> ith < nth ->
+  0 <= oracle_tile4_part_start n_rows ith nth /\
+  oracle_tile4_part_start n_rows ith nth <= oracle_tile4_part_end n_rows ith nth /\
+  oracle_tile4_part_end n_rows ith nth <= n_rows.
+Proof.
+  intros n_rows ith nth Hn Hnth Hith Hlt.
+  unfold oracle_tile4_part_start, oracle_tile4_part_end.
+  destruct (n_rows <=? 0) eqn:E1; [lia |].
+  destruct (nth <=? 0) eqn:E2; [lia |].
+  assert (Hnt : 0 <= (n_rows + 3) / 4) by (apply Z.div_pos; lia).
+  assert (Hmul0 : 0 <= (n_rows + 3) / 4 * ith) by nia.
+  assert (Hdiv0 : 0 <= (n_rows + 3) / 4 * ith / nth) by (apply Z.div_pos; lia).
+  assert (Hmul1 : (n_rows + 3) / 4 * ith <= (n_rows + 3) / 4 * (ith + 1)) by nia.
+  assert (Hdiv1 : (n_rows + 3) / 4 * ith / nth <= (n_rows + 3) / 4 * (ith + 1) / nth)
+    by (apply Z.div_le_mono; lia).
+  destruct (ith <=? 0) eqn:E3; simpl;
+  destruct (nth <=? ith + 1) eqn:E4; simpl;
+  try (destruct (n_rows <? ((n_rows + 3) / 4 * ith / nth) * 4) eqn:E5);
+  try (destruct (n_rows <? ((n_rows + 3) / 4 * (ith + 1) / nth) * 4) eqn:E6);
+  lia.
+Qed.

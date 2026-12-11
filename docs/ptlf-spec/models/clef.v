@@ -26,7 +26,7 @@ Proof. reflexivity. Qed.
 Definition m_clef_opt : model_opt_settings := opt_settings_of true.
 
 Theorem m_clef_opt_eq :
-  m_clef_opt = mk_model_opt_settings 7 8 32 16 false.
+  m_clef_opt = mk_model_opt_settings 7 8 1 16 false.
 Proof. reflexivity. Qed.
 
 Definition m_clef_glu : glu_kind := dense_glu_kind (model_flags_of m_clef_cfg).

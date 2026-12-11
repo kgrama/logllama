@@ -50,13 +50,13 @@ Optimal defaults applied automatically at model load (see `ptlf_model_opt_settin
 | :--- | ---: | ---: | :--- |
 | `PTLF_BPW` | `7` (`m7`) | `7` (`m7`) | Optimal speed/quality packed weight format |
 | `PTLF_DIFFUSION` | `8` | `0` | Causal block-diffusion lookahead enabled by default |
-| `PTLF_ORACLE_REFRESH` | `32` | `0` | Amortized rotated-m7 LM-head sign oracle refresh |
+| `PTLF_ORACLE_REFRESH` | `1` | `0` | Per-step rotated-m7 LM-head sign oracle refresh |
 | `PTLF_ORACLE_KFRAC_Q8` | `16` | `16` | Oracle top-K candidate budget (`16/256 = 6.25%`) |
 | `PTLF_TG_STAGED` | `0` | `0` | Two-stage token-generation LM head (off by default) |
 
 When a model loads, `ptlf_load.cpp` logs its active configuration:
 
-- Optimal run: `[ptlf-config] arch=... status=optimal bpw=7 diffusion=8 oracle_refresh=32 oracle_kfrac_q8=16 tg_staged=0`
+- Optimal run: `[ptlf-config] arch=... status=optimal bpw=7 diffusion=8 oracle_refresh=1 oracle_kfrac_q8=16 tg_staged=0`
 - Overridden run: `[ptlf-config] OVERRIDDEN <VAR>=<val> (optimal=<opt>)` followed by `status=OVERRIDDEN`
 
 `scripts/ptlf-run.sh` rejects non-optimal environment overrides, unknown `PTLF_*` variables, and conflicting CLI flags (`--no-mmap`, `--mlock`, `-fa off`, `-ctk`/`-ctv`, `-nkvo`, `-kvu`, `--no-op-offload`, `--numa`, `-ngl > 0` without `PTLF_CUDA=1`, and `-ub < 512` on `llama-perplexity`). To run an intentional diagnostic or width ablation, pass `--allow-override` (which logs `[ptlf-run] OVERRIDDEN: ...`):

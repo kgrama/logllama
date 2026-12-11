@@ -27,7 +27,7 @@ usage() {
 Usage: scripts/ptlf-run.sh [--allow-override] [--dry-run] <tool> [args...]
 
 Enforces optimal PTLF runtime settings (PTLF_BPW=7, PTLF_DIFFUSION=8,
-PTLF_ORACLE_REFRESH=32, PTLF_ORACLE_KFRAC_Q8=16, PTLF_TG_STAGED=0) and blocks
+PTLF_ORACLE_REFRESH=1, PTLF_ORACLE_KFRAC_Q8=16, PTLF_TG_STAGED=0) and blocks
 non-optimal runtime switches unless --allow-override is passed explicitly.
 
 Supported tools:
@@ -63,7 +63,7 @@ case "$TOOL" in
     llama-cli|llama-server|llama-perplexity|llama-bench|llama-completion)
         OPT_BPW="7"
         OPT_DIFFUSION="8"
-        OPT_ORACLE_REFRESH="32"
+        OPT_ORACLE_REFRESH="1"
         OPT_ORACLE_KFRAC_Q8="16"
         OPT_TG_STAGED="0"
         TOOL_KIND="causal"

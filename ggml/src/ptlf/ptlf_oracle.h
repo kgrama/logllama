@@ -40,6 +40,7 @@ typedef struct {
 
 typedef struct {
     ptlf_oracle_blk_t * blks;
+    int16_t *           row_scale_q12; /* optional per-row relative scale (Q12) from row_r_bias */
     size_t              n_rows;
     size_t              n_cols;
     size_t              nb;       /* (n_cols + 31) / 32 */
@@ -55,7 +56,7 @@ typedef struct {
     uint32_t * cand_idx;
 } ptlf_oracle_cache_t;
 
-#define PTLF_ORACLE_DEFAULT_REFRESH  32
+#define PTLF_ORACLE_DEFAULT_REFRESH  1
 #define PTLF_ORACLE_DEFAULT_KFRAC_Q8 16
 
 static inline int32_t ptlf_oracle_resolve_refresh(int32_t default_refresh, int * out_overridden) {
@@ -102,6 +103,7 @@ static inline bool ptlf_oracle_is_enabled_role(int32_t role_id) {
 static inline void ptlf_oracle_tensor_free(ptlf_oracle_tensor_t * ot) {
     if (!ot) return;
     free(ot->blks);
+    free(ot->row_scale_q12);
     memset(ot, 0, sizeof(*ot));
 }
 
@@ -172,11 +174,12 @@ static inline bool ptlf_oracle_pack_p16(const uint16_t * p16_data, size_t n_rows
         }
     }
 
-    out->blks    = blks;
-    out->n_rows  = n_rows;
-    out->n_cols  = n_cols;
-    out->nb      = nb;
-    out->role_id = role_id;
+    out->blks          = blks;
+    out->row_scale_q12 = NULL;
+    out->n_rows        = n_rows;
+    out->n_cols        = n_cols;
+    out->nb            = nb;
+    out->role_id       = role_id;
     return true;
 }
 
@@ -342,9 +345,10 @@ static inline void ptlf_oracle_batch_cache_free(ptlf_oracle_batch_cache_t * bc) 
     memset(bc, 0, sizeof(*bc));
 }
 
-static inline bool ptlf_oracle_pack_m7_i8(const int8_t * raw_i8, const int16_t * w_rel,
-                                          size_t n_rows, size_t n_rows4, size_t n_cols,
-                                          int32_t role_id, ptlf_oracle_tensor_t * out) {
+static inline bool ptlf_oracle_pack_m7_i8_ex(const int8_t * raw_i8, const int16_t * w_rel,
+                                             const int32_t * row_r_bias,
+                                             size_t n_rows, size_t n_rows4, size_t n_cols,
+                                             int32_t role_id, ptlf_oracle_tensor_t * out) {
     memset(out, 0, sizeof(*out));
     if (!raw_i8 || !w_rel || n_rows == 0 || n_cols == 0 || !ptlf_oracle_is_enabled_role(role_id)) {
         return false;
@@ -352,6 +356,19 @@ static inline bool ptlf_oracle_pack_m7_i8(const int8_t * raw_i8, const int16_t *
     const size_t nb = (n_cols + PTLF_ORACLE_LANE_W - 1u) / PTLF_ORACLE_LANE_W;
     ptlf_oracle_blk_t * blks = (ptlf_oracle_blk_t *) calloc(n_rows * nb, sizeof(ptlf_oracle_blk_t));
     if (!blks) return false;
+    int16_t * row_scale_q12 = NULL;
+    if (row_r_bias) {
+        row_scale_q12 = (int16_t *) calloc(n_rows, sizeof(int16_t));
+        if (row_scale_q12) {
+            int32_t max_rb = -1000000000;
+            for (size_t r = 0; r < n_rows; ++r) {
+                if (row_r_bias[r] > max_rb) max_rb = row_r_bias[r];
+            }
+            for (size_t r = 0; r < n_rows; ++r) {
+                row_scale_q12[r] = (int16_t) ptlf_ext_oracle_row_scale_q12(max_rb, row_r_bias[r]);
+            }
+        }
+    }
 
     for (size_t r = 0; r < n_rows; ++r) {
         ptlf_oracle_blk_t * dst_row = blks + r * nb;
@@ -389,12 +406,19 @@ static inline bool ptlf_oracle_pack_m7_i8(const int8_t * raw_i8, const int16_t *
         }
     }
 
-    out->blks    = blks;
-    out->n_rows  = n_rows;
-    out->n_cols  = n_cols;
-    out->nb      = nb;
-    out->role_id = role_id;
+    out->blks          = blks;
+    out->row_scale_q12 = row_scale_q12;
+    out->n_rows        = n_rows;
+    out->n_cols        = n_cols;
+    out->nb            = nb;
+    out->role_id       = role_id;
     return true;
+}
+
+static inline bool ptlf_oracle_pack_m7_i8(const int8_t * raw_i8, const int16_t * w_rel,
+                                          size_t n_rows, size_t n_rows4, size_t n_cols,
+                                          int32_t role_id, ptlf_oracle_tensor_t * out) {
+    return ptlf_oracle_pack_m7_i8_ex(raw_i8, w_rel, NULL, n_rows, n_rows4, n_cols, role_id, out);
 }
 
 static inline int32_t ptlf_oracle_phase_a_m7_row(const ptlf_oracle_blk_t * row_blks, size_t nb,
@@ -423,9 +447,13 @@ static inline size_t ptlf_oracle_surface_m7_range(const ptlf_oracle_tensor_t * o
     int32_t * top_vals = (int32_t *) calloc(k, sizeof(int32_t));
     if (!top_vals) return 0;
 
+    const int16_t * rsc = ot->row_scale_q12;
     size_t count = 0;
     for (size_t r = r0; r < r1; ++r) {
         int32_t sc = ptlf_oracle_phase_a_m7_row(ot->blks + r * ot->nb, ot->nb, act_i8, xrel);
+        if (rsc) {
+            sc = ptlf_ext_oracle_phase_a_scale_score(sc, (int32_t) rsc[r]);
+        }
         if (count < k) {
             out_cands[count] = (uint32_t) r;
             top_vals[count] = sc;

@@ -192,7 +192,7 @@ def imports(classes, F):
 def cfg_part(n, arch_name, fl, altup, ple, src, is_causal):
     dense = "GluGe" if fl["geglu"] else "GluSwi"
     opt_diff = 8 if is_causal else 0
-    opt_ref  = 32 if is_causal else 0
+    opt_ref  = 1 if is_causal else 0
     return [
         f"Definition {n}_cfg : model_cfg := mk_model_cfg {arch_name} {b(altup)} {b(ple)}.",
         "",

@@ -165,7 +165,7 @@ static inline ptlf_opt_settings_t ptlf_model_opt_settings(const llama_model & mo
     ptlf_opt_settings_t opt = {};
     opt.bpw             = 7;
     opt.diffusion_blk   = non_causal ? 0 : PTLF_DIFF_DEFAULT_BLK;
-    opt.oracle_refresh  = non_causal ? 0 : PTLF_ORACLE_DEFAULT_REFRESH;
+    opt.oracle_refresh  = non_causal ? 0 : ptlf_ext_oracle_default_refresh();
     opt.oracle_kfrac_q8 = PTLF_ORACLE_DEFAULT_KFRAC_Q8;
     opt.tg_staged       = non_causal ? 0 : (ptlf_ext_ptlf_tg_enable_m3_stage() != 0 ? 1 : 0);
     return opt;
@@ -571,12 +571,13 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                     pm->bpw_user, diff_blk, ora_ref, ora_kf, tg_staged_val);
                 if (diff_blk > 0 || ora_ref > 0) {
                     if (pm->output_w.raw_i8 != nullptr && pm->output_w.w_rel != nullptr) {
-                        if (ptlf_oracle_pack_m7_i8(pm->output_w.raw_i8, pm->output_w.w_rel,
-                                                   pm->output_w.n_rows, pm->output_w.n_rows4,
-                                                   pm->output_w.n_cols, PTLF_ORACLE_ROLE_HEAD,
-                                                   &pm->lmhead_oracle)) {
+                        if (ptlf_oracle_pack_m7_i8_ex(pm->output_w.raw_i8, pm->output_w.w_rel,
+                                                      pm->output_w.row_r_bias,
+                                                      pm->output_w.n_rows, pm->output_w.n_rows4,
+                                                      pm->output_w.n_cols, PTLF_ORACLE_ROLE_HEAD,
+                                                      &pm->lmhead_oracle)) {
                             ptlf_oracle_batch_cache_init(&pm->lmhead_oracle_cache, 256u,
-                                                         pm->output_w.n_rows, ora_ref > 0 ? ora_ref : PTLF_ORACLE_DEFAULT_REFRESH);
+                                                         pm->output_w.n_rows, ora_ref > 0 ? ora_ref : ptlf_ext_oracle_default_refresh());
                             pm->lmhead_oracle_ready = 1;
                             std::fprintf(stderr,
                                 "[ptlf-oracle] LIVE rotated-m7 LMHEAD %zux%zu (%zu blks/row, lmhead=%dbpw, peel=%dbpw, top_k=%zu, refresh=%d)\n",

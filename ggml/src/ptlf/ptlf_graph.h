@@ -4519,8 +4519,8 @@ static inline void ptlf_graph_oracle_lmhead_phase_a_op(struct ggml_tensor * dst,
         const ptlf_oracle_tensor_t * ot = &pm->lmhead_oracle;
         const size_t n_rows = ot->n_rows;
         const size_t k = bc->k_budget < n_rows ? bc->k_budget : n_rows;
-        const size_t r0 = (n_rows * (size_t)ith) / (size_t)nth;
-        const size_t r1 = (n_rows * (size_t)(ith + 1)) / (size_t)nth;
+        const size_t r0 = (size_t)ptlf_ext_oracle_tile4_part_start((int32_t)n_rows, (int32_t)ith, (int32_t)nth);
+        const size_t r1 = (size_t)ptlf_ext_oracle_tile4_part_end((int32_t)n_rows, (int32_t)ith, (int32_t)nth);
         const size_t c0 = (k * (size_t)ith) / (size_t)nth;
         const size_t c1 = (k * (size_t)(ith + 1)) / (size_t)nth;
         for (int64_t t = 0; t < n_tok; ++t) {
@@ -4534,7 +4534,8 @@ static inline void ptlf_graph_oracle_lmhead_phase_a_op(struct ggml_tensor * dst,
                     const size_t got = ptlf_oracle_surface_m7_range(
                         ot, ptlf_m8_tok_i8_c(base, nb), ptlf_m8_tok_rel_c(base, nb),
                         r0, r1, cands + c0, want);
-                    for (size_t j = got; j < want; ++j) cands[c0 + j] = (uint32_t)r0;
+                    const size_t n_uniq = ptlf_oracle_dedup_tiles4(cands + c0, got);
+                    for (size_t j = n_uniq; j < want; ++j) cands[c0 + j] = UINT32_MAX;
                     if (ith == 0) {
                         bc->k_valid[slot] = k;
                     }
@@ -4598,8 +4599,8 @@ static inline void ptlf_graph_oracle_lmhead_phase_b_op(struct ggml_tensor * dst,
             const uint8_t * base = ((const uint8_t *)x_out_m7->data) + (size_t)t * stride;
             const uint16_t rs0 = p16_code_r(s_rms[t]);
             const int32_t rs0_off = (int32_t)rs0 - PTLF_BIAS16;
-            const size_t r0_clr = (n_rows * (size_t)ith) / (size_t)nth;
-            const size_t r1_clr = (n_rows * (size_t)(ith + 1)) / (size_t)nth;
+            const size_t r0_clr = (size_t)ptlf_ext_oracle_tile4_part_start((int32_t)n_rows, (int32_t)ith, (int32_t)nth);
+            const size_t r1_clr = (size_t)ptlf_ext_oracle_tile4_part_end((int32_t)n_rows, (int32_t)ith, (int32_t)nth);
             for (size_t r = r0_clr; r < r1_clr; ++r) out_t[r] = floor_p16;
             const size_t slot = (size_t)t;
             if (slot < bc->max_slots && bc->k_valid[slot] > 0) {
@@ -4608,7 +4609,8 @@ static inline void ptlf_graph_oracle_lmhead_phase_b_op(struct ggml_tensor * dst,
                 const size_t c0 = (kv * (size_t)ith) / (size_t)nth;
                 const size_t c1 = (kv * (size_t)(ith + 1)) / (size_t)nth;
                 for (size_t ci = c0; ci < c1; ++ci) {
-                    const size_t r0 = (size_t)ptlf_ext_oracle_tile4_base(ptlf_ext_oracle_tile4_id((int32_t)cands[ci]));
+                    if (cands[ci] == UINT32_MAX) break;
+                    const size_t r0 = (size_t)cands[ci];
                     if (r0 + 4u <= W->n_rows4) {
                         uint16_t out4[4];
                         ptlf_gemm_tile4x1_q8(out4, W, r0, sh_chunk, r_sT, r_sT_off, 1, rs0, rs0_off, base, nb, nb_pow2);

@@ -461,4 +461,9 @@ Extraction "ptlf_extracted.ml"
   dn_decay_p16
   dn_delta_err_p16
   dn_state_update_p16
-  dn_out_gate_p16.
+  dn_out_gate_p16
+  oracle_default_refresh
+  oracle_row_scale_q12
+  oracle_phase_a_scale_score
+  oracle_tile4_part_start
+  oracle_tile4_part_end.

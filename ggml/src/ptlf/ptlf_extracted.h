@@ -393,6 +393,11 @@ extern int32_t ptlf_ext_dn_decay_p16(int32_t alpha_p16, int32_t dt_bias_p16, int
 extern int32_t ptlf_ext_dn_delta_err_p16(int32_t beta, int32_t v_target, int32_t v_pred);
 extern int32_t ptlf_ext_dn_state_update_p16(int32_t s_decayed, int32_t k_i, int32_t delta_j);
 extern int32_t ptlf_ext_dn_out_gate_p16(int32_t yn, int32_t z_j);
+extern int32_t ptlf_ext_oracle_default_refresh(void);
+extern int32_t ptlf_ext_oracle_row_scale_q12(int32_t max_rb, int32_t rb);
+extern int32_t ptlf_ext_oracle_phase_a_scale_score(int32_t raw_sc, int32_t rscale_q12);
+extern int32_t ptlf_ext_oracle_tile4_part_start(int32_t n_rows, int32_t ith, int32_t nth0);
+extern int32_t ptlf_ext_oracle_tile4_part_end(int32_t n_rows, int32_t ith, int32_t nth0);
 
 #ifdef __cplusplus
 }
