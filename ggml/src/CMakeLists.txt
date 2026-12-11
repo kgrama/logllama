@@ -202,6 +202,24 @@ add_library(ggml-base
             ggml-quants.h
             gguf.cpp)
 
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+    if (PTLF_I8MM)
+        set(PTLF_MC_OBJ "${CMAKE_CURRENT_SOURCE_DIR}/ptlf/obj/ptlf_extracted_aarch64_i8mm.o")
+    else()
+        set(PTLF_MC_OBJ "${CMAKE_CURRENT_SOURCE_DIR}/ptlf/obj/ptlf_extracted_aarch64_neon.o")
+    endif()
+elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    if (PTLF_AVX512)
+        set(PTLF_MC_OBJ "${CMAKE_CURRENT_SOURCE_DIR}/ptlf/obj/ptlf_extracted_x86_64_avx512_amx.o")
+    else()
+        set(PTLF_MC_OBJ "${CMAKE_CURRENT_SOURCE_DIR}/ptlf/obj/ptlf_extracted_x86_64_avx2.o")
+    endif()
+endif()
+if (DEFINED PTLF_MC_OBJ AND EXISTS "${PTLF_MC_OBJ}")
+    set_source_files_properties("${PTLF_MC_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    target_sources(ggml-base PRIVATE "${PTLF_MC_OBJ}")
+endif()
+
 set_target_properties(ggml-base PROPERTIES
     VERSION ${GGML_VERSION}
     SOVERSION ${GGML_VERSION_MAJOR}

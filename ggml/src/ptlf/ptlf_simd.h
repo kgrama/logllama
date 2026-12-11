@@ -14,291 +14,42 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Vectorized branchless mixed-m (Bw, Ba) relative element product via Rocq ISA */
-static inline void ptlf_m32_mixed_rel_prod_vec(uint16_t * out, int Bw, int Ba, const uint8_t * ws, const uint8_t * as_, size_t n) {
-    size_t i = 0;
-    const ptlf_isa_v16_t v_lw = ptlf_isa_v16_set1(ptlf_ext_m32_levels(Bw));
-    const ptlf_isa_v16_t v_la = ptlf_isa_v16_set1(ptlf_ext_m32_levels(Ba));
-    const ptlf_isa_v16_t v_sw = ptlf_isa_v16_set1(ptlf_ext_m32_stride(Bw));
-    const ptlf_isa_v16_t v_sa = ptlf_isa_v16_set1(ptlf_ext_m32_stride(Ba));
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(out + i, ptlf_ext_isa_m32_mixed_rel_prod_v16(
-            v_lw, v_sw, v_la, v_sa,
-            ptlf_isa_v16_loadu_u8(ws + i), ptlf_isa_v16_loadu_u8(as_ + i)));
-    }
-    for (; i < n; ++i) {
-        out[i] = m32_mixed_rel_prod(Bw, Ba, m32_unpack_u8(ws[i]), m32_unpack_u8(as_[i]));
-    }
-}
-
-/* Vectorized branchless PTLF16 multiply/divide/relu/neg via Rocq ISA */
-static inline void ptlf_p16_mul_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_mul_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
-    }
-    for (; i < n; ++i) {
-        dst[i] = p16_mul(a[i], b[i]);
-    }
-}
-
-static inline void ptlf_p16_div_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_div_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
-    }
-    for (; i < n; ++i) {
-        dst[i] = p16_div(a[i], b[i]);
-    }
-}
-
-static inline void ptlf_p16_div_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n) {
-    size_t i = 0;
-    const ptlf_isa_v16_t vs = ptlf_isa_v16_set1((int32_t)s);
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_div_v16(ptlf_isa_v16_loadu(a + i), vs));
-    }
-    for (; i < n; ++i) {
-        dst[i] = p16_div(a[i], s);
-    }
-}
-
-static inline void ptlf_p16_mul_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n) {
-    size_t i = 0;
-    const ptlf_isa_v16_t vs = ptlf_isa_v16_set1((int32_t)s);
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_mul_v16(ptlf_isa_v16_loadu(a + i), vs));
-    }
-    for (; i < n; ++i) {
-        dst[i] = p16_mul(a[i], s);
-    }
-}
-
-static inline void ptlf_p16_relu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_relu_v16(ptlf_isa_v16_loadu(src + i)));
-    }
-    for (; i < n; ++i) {
-        dst[i] = p16_relu(src[i]);
-    }
-}
-
-static inline void ptlf_p16_neg_vec(uint16_t * dst, const uint16_t * src, size_t n) {
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_neg_v16(ptlf_isa_v16_loadu(src + i)));
-    }
-    for (; i < n; ++i) {
-        dst[i] = p16_neg(src[i]);
-    }
-}
-
-static inline void ptlf_p16_add_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_add_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
-    }
-    for (; i < n; ++i) dst[i] = p16_add(a[i], b[i]);
-}
-static inline void ptlf_p16_sub_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n) {
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_loadu(a + i), ptlf_isa_v16_loadu(b + i)));
-    }
-    for (; i < n; ++i) dst[i] = p16_sub(a[i], b[i]);
-}
-static inline void ptlf_p16_exp_vec(uint16_t * dst, const uint16_t * src, size_t n) {
-    for (size_t i = 0; i < n; ++i) dst[i] = p16_exp(src[i]);
-}
-static inline void ptlf_p16_silu_vec(uint16_t * dst, const uint16_t * src, size_t n) {
-    for (size_t i = 0; i < n; ++i) dst[i] = p16_silu(src[i]);
-}
-static inline void ptlf_p16_swiglu_vec(uint16_t * dst, const uint16_t * gate, const uint16_t * up, size_t n) {
-    ptlf_p16_silu_vec(dst, gate, n);
-    ptlf_p16_mul_vec(dst, dst, up, n);
-}
-static inline void ptlf_fwht32_vec(uint16_t * v) {
-    p16_fwht(5, v);
-    for (size_t i = 0; i < 32; ++i) v[i] = p16_shift_rung(-3, v[i]);
-}
-
-/* SIMD horizontal max-r over uint16_t array via Rocq v16 ISA */
-static inline uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v, size_t n) {
-    size_t i = 0;
-    ptlf_isa_v16_t vmax = ptlf_isa_v16_set1(0);
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        vmax = ptlf_isa_v16_max_u16(vmax, ptlf_ext_isa_p16_code_r_v16(ptlf_isa_v16_loadu(v + i)));
-    }
-    uint16_t r_max = ptlf_isa_v16_hmax_u16(vmax);
-    for (; i < n; ++i) {
-        uint16_t r = (uint16_t)(v[i] & PTLF_CODE_MAX16);
-        if (r > r_max) r_max = r;
-    }
-    return r_max;
-}
-
 /* Row-level linear int32_t accumulator for native PTLF16 reference ops */
 typedef struct {
     int32_t sum;
     int32_t q;
 } ptlf_acc_t;
 
-static inline int32_t ptlf_p16_sum_block_acc(const uint16_t * v, size_t n, uint16_t r_max, int32_t * out_q) {
-    if (r_max == 0) {
-        *out_q = 0;
-        return 0;
-    }
-    const int32_t * mant = p16_mant_table();
-    const int32_t * inv_q = p16_inv_q_table();
-    const int32_t q_max_u = (int32_t)(r_max >> 8);
-    const int32_t q_max = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
-    int32_t sum = 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint16_t c = v[i];
-        uint16_t r = (uint16_t)(c & PTLF_CODE_MAX16);
-        if (r == 0) continue;
-        int32_t d = q_max_u - (int32_t)(r >> 8);
-        if (d >= PTLF_ADD_CUTOFF) continue;
-        int32_t val = mant[r & 255] * inv_q[d];
-        sum += (c & PTLF_SIGN16) ? (-val) : val;
-    }
-    if (sum == 0) {
-        *out_q = 0;
-        return 0;
-    }
-    int neg = (sum < 0);
-    int32_t s = neg ? (-sum) : sum;
-    if (s < 16384) {
-        uint16_t exact = p16_sum_kahan(v, n);
-        uint16_t re = p16_code_r(exact);
-        if (re == 0) {
-            *out_q = 0;
-            return 0;
-        }
-        *out_q = (int32_t)(re >> 8) - (PTLF_BIAS16 / PTLF_RUNGS16);
-        int32_t val = mant[re & 255] * 2;
-        return (exact & PTLF_SIGN16) ? (-val) : val;
-    }
-    *out_q = q_max;
-    return (sum >> 10);
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern void ptlf_m32_mixed_rel_prod_vec(uint16_t * out, int Bw, int Ba, const uint8_t * ws, const uint8_t * as_, size_t n);
+extern void ptlf_p16_mul_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
+extern void ptlf_p16_div_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
+extern void ptlf_p16_div_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n);
+extern void ptlf_p16_mul_scalar_vec(uint16_t * dst, const uint16_t * a, uint16_t s, size_t n);
+extern void ptlf_p16_relu_vec(uint16_t * dst, const uint16_t * src, size_t n);
+extern void ptlf_p16_neg_vec(uint16_t * dst, const uint16_t * src, size_t n);
+extern void ptlf_p16_add_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
+extern void ptlf_p16_sub_vec(uint16_t * dst, const uint16_t * a, const uint16_t * b, size_t n);
+extern void ptlf_p16_exp_vec(uint16_t * dst, const uint16_t * src, size_t n);
+extern void ptlf_p16_silu_vec(uint16_t * dst, const uint16_t * src, size_t n);
+extern void ptlf_p16_swiglu_vec(uint16_t * dst, const uint16_t * gate, const uint16_t * up, size_t n);
+extern void ptlf_fwht32_vec(uint16_t * v);
+extern uint16_t ptlf_p16_max_r_vec_simd(const uint16_t * v, size_t n);
+extern int32_t ptlf_p16_sum_block_acc(const uint16_t * v, size_t n, uint16_t r_max, int32_t * out_q);
+extern void ptlf_acc_merge(ptlf_acc_t * acc, int32_t c_sum, int32_t c_q);
+extern uint16_t ptlf_acc_finish(ptlf_acc_t acc);
+extern uint16_t ptlf_p16_sum_block256_rmax_vec(const uint16_t * v, size_t n, uint16_t r_max);
+extern uint16_t ptlf_p16_sum_block256_vec(const uint16_t * v, size_t n);
+extern uint16_t ptlf_p16_sum32_vec(const uint16_t * v);
+extern uint16_t ptlf_p16_sum_n_vec(const uint16_t * v, size_t n);
+extern void ptlf_p16_softmax_vec(uint16_t * dst, const uint16_t * x, size_t n);
+extern uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n);
+extern void ptlf_p16_gemv(uint16_t * dst, const uint16_t * W, const uint16_t * x, size_t n_rows, size_t n_cols, size_t r0, size_t r1);
+#ifdef __cplusplus
 }
-
-static inline void ptlf_acc_merge(ptlf_acc_t * acc, int32_t c_sum, int32_t c_q) {
-    if (c_sum == 0) return;
-    if (acc->sum == 0) {
-        acc->sum = c_sum;
-        acc->q = c_q;
-    } else {
-        const int32_t * inv_q = p16_inv_q_table();
-        if (c_q == acc->q) {
-            acc->sum += c_sum;
-        } else if (c_q > acc->q) {
-            int32_t d = c_q - acc->q;
-            acc->sum = c_sum + ((d < PTLF_ADD_CUTOFF) ? ((acc->sum * inv_q[d]) >> 11) : 0);
-            acc->q = c_q;
-        } else {
-            int32_t d = acc->q - c_q;
-            if (d < PTLF_ADD_CUTOFF) acc->sum += (c_sum * inv_q[d]) >> 11;
-        }
-    }
-    int32_t s = ptlf_ext_abs(acc->sum);
-    while (s >= (1 << 20)) {
-        ptlf_ext_pair2_t norm = ptlf_ext_acc_norm1(acc->sum, acc->q);
-        acc->sum = norm.fst;
-        acc->q = norm.snd;
-        s = ptlf_ext_abs(acc->sum);
-    }
-}
-
-static inline uint16_t ptlf_acc_finish(ptlf_acc_t acc) {
-    if (acc.sum == 0) return 0;
-    int neg = (acc.sum < 0);
-    int32_t s = neg ? (-acc.sum) : acc.sum;
-    while (s >= (1 << 20)) {
-        s = (s * 1113) >> 11;
-        ++acc.q;
-    }
-    return p16_encode_mant(neg, acc.q, s << 10);
-}
-
-static inline uint16_t ptlf_p16_sum_block256_rmax_vec(const uint16_t * v, size_t n, uint16_t r_max) {
-    if (r_max == 0) return 0;
-    const int32_t * mant = p16_mant_table();
-    const int32_t * inv_q = p16_inv_q_table();
-    const int32_t q_max_u = (int32_t)(r_max >> 8);
-    const int32_t q_max = q_max_u - (PTLF_BIAS16 / PTLF_RUNGS16);
-    int32_t sum = 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint16_t c = v[i];
-        uint16_t r = (uint16_t)(c & PTLF_CODE_MAX16);
-        if (r == 0) continue;
-        int32_t d = q_max_u - (int32_t)(r >> 8);
-        if (d >= PTLF_ADD_CUTOFF) continue;
-        int32_t val = mant[r & 255] * inv_q[d];
-        sum += (c & PTLF_SIGN16) ? (-val) : val;
-    }
-    if (sum == 0) return 0;
-    int neg = (sum < 0);
-    int32_t s = neg ? (-sum) : sum;
-    if (s < 16384) return p16_sum_kahan(v, n);
-    return p16_encode_mant(neg, q_max, s);
-}
-
-static inline uint16_t ptlf_p16_sum_block256_vec(const uint16_t * v, size_t n) {
-    return ptlf_p16_sum_block256_rmax_vec(v, n, ptlf_p16_max_r_vec_simd(v, n));
-}
-static inline uint16_t ptlf_p16_sum32_vec(const uint16_t * v) {
-    return ptlf_p16_sum_block256_vec(v, 32);
-}
-static inline uint16_t ptlf_p16_sum_n_vec(const uint16_t * v, size_t n) {
-    if (n <= 256) return ptlf_p16_sum_block256_vec(v, n);
-    uint16_t partials[256];
-    size_t np = 0;
-    for (size_t off = 0; off < n && np < 256; off += 256) {
-        size_t len = ((n - off) < 256) ? (n - off) : 256;
-        partials[np++] = ptlf_p16_sum_block256_vec(v + off, len);
-    }
-    return ptlf_p16_sum_block256_vec(partials, np);
-}
-
-/* Vectorized PTLF16 softmax: SIMD sub_v16 + gather-free exp_v32 + block-256 sum + div_v16 */
-static inline void ptlf_p16_softmax_vec(uint16_t * dst, const uint16_t * x, size_t n) {
-    if (n == 0) return;
-    uint16_t mx = x[0];
-    for (size_t i = 1; i < n; ++i) {
-        if (p16_le_signed(mx, x[i])) mx = x[i];
-    }
-    const ptlf_isa_v16_t vmx = ptlf_isa_v16_set1(mx);
-    size_t i = 0;
-    for (; i + PTLF_ISA_V16_LANES <= n; i += PTLF_ISA_V16_LANES) {
-        ptlf_isa_v16_storeu(dst + i, ptlf_ext_isa_p16_sub_v16(ptlf_isa_v16_loadu(x + i), vmx));
-    }
-    for (; i < n; ++i) dst[i] = p16_sub(x[i], mx);
-    ptlf_p16_exp_vec(dst, dst, n);
-    const uint16_t s = ptlf_p16_sum_n_vec(dst, n);
-    ptlf_p16_div_scalar_vec(dst, dst, s, n);
-}
-
-static inline uint16_t ptlf_p16_dot_vec(const uint16_t * w, const uint16_t * x, size_t n) {
-    ptlf_acc_t acc = {0, 0};
-    for (size_t off = 0; off < n; off += 256) {
-        uint16_t prod[256];
-        size_t len = ((n - off) < 256) ? (n - off) : 256;
-        ptlf_p16_mul_vec(prod, w + off, x + off, len);
-        int32_t cq = 0;
-        int32_t cs = ptlf_p16_sum_block_acc(prod, len, ptlf_p16_max_r_vec_simd(prod, len), &cq);
-        ptlf_acc_merge(&acc, cs, cq);
-    }
-    return ptlf_acc_finish(acc);
-}
-
-static inline void ptlf_p16_gemv(uint16_t * dst, const uint16_t * W, const uint16_t * x, size_t n_rows, size_t n_cols, size_t r0, size_t r1) {
-    ((void)n_rows);
-    for (size_t r = r0; r < r1; ++r) {
-        dst[r] = ptlf_p16_dot_vec(W + r * n_cols, x, n_cols);
-    }
-}
+#endif
 
 static inline int ptlf_p16_block32_to_i16(int16_t * dst32, const uint16_t * src, size_t len, int32_t * out_q) {
     uint16_t r_max = ptlf_p16_max_r_vec_simd(src, len);
@@ -420,13 +171,14 @@ static inline void ptlf_p16_gemm(uint16_t * dst, const uint16_t * W, const uint1
     ptlf_p16_gemm_blas(dst, W, X, n_rows, n_cols, n_tokens, r0, r1);
 }
 
-static inline int32_t ptlf_mant_poly3_s32(int32_t k) {
-    return ptlf_ext_mant_poly3(k);
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int32_t ptlf_mant_poly3_s32(int32_t k);
+extern int32_t ptlf_scale_down_binexp_s32(int32_t s, int32_t d);
+#ifdef __cplusplus
 }
-
-static inline int32_t ptlf_scale_down_binexp_s32(int32_t s, int32_t d) {
-    return ptlf_ext_scale_down_binexp(s, d);
-}
+#endif
 
 /* In-place 32-lane int32 FWHT32 via Rocq block-SIMD ISA */
 static inline void ptlf_fwht32_i32_simd(int32_t * v) {
@@ -940,9 +692,13 @@ static inline void ptlf_m9_compute_rel_scales_simd(
 }
 
 /* O(1) epilogue delegating directly to Rocq ptlf_ext_m_q8_encode_hsum */
-static inline uint16_t ptlf_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int32_t sh_tot) {
-    return (uint16_t)ptlf_ext_m_q8_encode_hsum(hsum, r_bias, sh_tot);
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern uint16_t ptlf_m_q8_encode_hsum(int32_t hsum, int32_t r_bias, int32_t sh_tot);
+#ifdef __cplusplus
 }
+#endif
 
 /* =========================================================================
  * Odd-m {m9, m7, m5, m3} Horner Polynomial Unpackers (Rocq Block-SIMD ISA)

@@ -12,18 +12,13 @@
 #include "ptlf_graph.h"
 #include <string.h>
 
-static inline ptlf_role_t ptlf_classify_tensor_role(const char * name, int n_dims) {
-    int32_t mask = 0;
-    if (name != NULL) {
-        if (strstr(name, "norm") != NULL || strstr(name, "bias") != NULL) mask |= 1;
-        if (strstr(name, "altup") != NULL || strstr(name, "per_layer") != NULL || strstr(name, "ple") != NULL) mask |= 2;
-        if (strstr(name, "moe") != NULL || strstr(name, "exp") != NULL || strstr(name, "ffn_gate_inp") != NULL) mask |= 4;
-        if (strstr(name, "token_embd") != NULL || strstr(name, "embd") != NULL) mask |= 8;
-        if ((strncmp(name, "output", 6) == 0) || strstr(name, "lm_head") != NULL) mask |= 16;
-        if (strstr(name, "lora") != NULL || strstr(name, "laurel") != NULL) mask |= 32;
-    }
-    return (ptlf_role_t) ptlf_ext_loader_classify_role((int32_t) n_dims, mask);
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern ptlf_role_t ptlf_classify_tensor_role(const char * name, int n_dims);
+#ifdef __cplusplus
 }
+#endif
 
 static inline void ptlf_pack_tensor_from_ptlf16_gamma_explicit(
         int B, int enable_corr,
