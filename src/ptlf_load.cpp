@@ -192,8 +192,24 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             const int has_altup = (model.altup_proj != nullptr) ? 1 : 0;
             const int has_ple_or_altup = (model.per_layer_tok_embd != nullptr || model.altup_proj != nullptr) ? 1 : 0;
             pm->eps_p16    = ptlf_encode_f64((double) model.hparams.f_norm_rms_eps);
-            pm->attn_scale = ptlf_ext_loader_attn_scale_is_one(arch_id, has_altup) ? PTLF_ONE16 : p16_inv_sqrt_dim(pm->head_dim);
-            pm->embd_scale_p16    = ptlf_ext_loader_embd_scale_enabled(arch_id, has_ple_or_altup) ? p16_sqrt(p16_of_pos_int(pm->n_embd)) : 0;
+            if (model.hparams.f_attention_scale != 0.0f) {
+                pm->attn_scale = ptlf_encode_f64((double) model.hparams.f_attention_scale);
+            } else {
+                pm->attn_scale = ptlf_ext_loader_attn_scale_is_one(arch_id, has_altup) ? PTLF_ONE16 : p16_inv_sqrt_dim(pm->head_dim);
+            }
+            if (model.hparams.f_embedding_scale != 0.0f && model.hparams.f_embedding_scale != 1.0f) {
+                pm->embd_scale_p16 = ptlf_encode_f64((double) model.hparams.f_embedding_scale);
+            } else {
+                pm->embd_scale_p16 = ptlf_ext_loader_embd_scale_enabled(arch_id, has_ple_or_altup) ? p16_sqrt(p16_of_pos_int(pm->n_embd)) : 0;
+            }
+            pm->residual_scale_p16 = (model.hparams.f_residual_scale != 0.0f && model.hparams.f_residual_scale != 1.0f)
+                ? ptlf_encode_f64((double) model.hparams.f_residual_scale) : 0;
+            if (model.hparams.f_logit_scale != 0.0f && model.hparams.f_logit_scale != 1.0f) {
+                const bool inv_logit_scale =
+                    (model.arch == LLM_ARCH_GRANITE || model.arch == LLM_ARCH_GRANITE_MOE || model.arch == LLM_ARCH_GRANITE_HYBRID);
+                const double ls = inv_logit_scale ? (1.0 / (double) model.hparams.f_logit_scale) : (double) model.hparams.f_logit_scale;
+                pm->logit_scale_p16 = ptlf_encode_f64(ls);
+            }
             pm->final_softcap_p16 = (model.hparams.f_final_logit_softcapping > 0.0f) ? ptlf_encode_f64((double) model.hparams.f_final_logit_softcapping) : 0;
             pm->tok_embd    = ptlf_load_1d_p16(model.tok_embd);
             pm->output_norm = ptlf_load_1d_p16(model.output_norm);

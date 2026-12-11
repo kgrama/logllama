@@ -662,6 +662,8 @@ typedef struct {
     uint16_t eps_p16;
     uint16_t attn_scale;
     uint16_t embd_scale_p16;
+    uint16_t residual_scale_p16;
+    uint16_t logit_scale_p16;
     uint16_t final_softcap_p16;
     const uint16_t * tok_embd;
     const uint16_t * output_norm;
@@ -4770,7 +4772,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
             }
             }
             struct ggml_tensor * ctx_m7 = (q_gate ? ptlf_graph_pack_m7_ex(ctx, ptlf_graph_unrot_mul_sigmoid(ctx, attn_ctx, q_gate), 1, need_hmodes) : ptlf_graph_pack_m7_ex(ctx, attn_ctx, ((ly->head_dim % 32) != 0 ? 1 : 0), need_hmodes));
-            const int fuse_wo_res = (n_tokens >= 8 && ly->wo.amx_b == NULL &&
+            const int fuse_wo_res = (n_tokens >= 8 && ly->wo.amx_b == NULL && pm->residual_scale_p16 == 0 &&
                 ptlf_ext_ptlf_should_fuse_gemm_res(ly->attn_post_norm != NULL, laurel_out != NULL, has_altup, ly->bo != NULL, x_p16 != NULL));
             if (fuse_wo_res) {
                 ly->wo_res_args.W = &ly->wo;
@@ -4789,6 +4791,9 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
             ly->attn_post_norm_args.eps = pm->eps_p16;
             ly->attn_post_norm_args.gamma = ly->attn_post_norm;
             attn_out = ptlf_graph_rmsnorm_p16(ctx, attn_out, (&ly->attn_post_norm_args));
+        }
+        if (pm->residual_scale_p16 != 0) {
+            attn_out = ptlf_graph_scale_p16(ctx, attn_out, pm->residual_scale_p16);
         }
         if (laurel_out) {
             struct ggml_tensor * cur_p16 = ptlf_graph_add(ctx, (has_altup ? act_pred : x_p16), attn_out);
@@ -4881,7 +4886,7 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
 #endif
                 ff_m7 = ptlf_graph_pack_m7_ex(ctx, ff_h, 1, need_hmodes);
             }
-            const int fuse_wd_res = (n_tokens >= 8 && ly->w_down.amx_b == NULL && !has_ple &&
+            const int fuse_wd_res = (n_tokens >= 8 && ly->w_down.amx_b == NULL && !has_ple && pm->residual_scale_p16 == 0 &&
                 ptlf_ext_ptlf_should_fuse_gemm_res(ly->ffn_post_norm != NULL, 0, has_altup, 0, x_p16 != NULL));
             if (fuse_wd_res) {
                 ly->wdown_res_args.W = &ly->w_down;
@@ -4899,6 +4904,9 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
             ly->ffn_post_norm_args.eps = pm->eps_p16;
             ly->ffn_post_norm_args.gamma = ly->ffn_post_norm;
             ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, (&ly->ffn_post_norm_args));
+        }
+        if (pm->residual_scale_p16 != 0) {
+            ff_out = ptlf_graph_scale_p16(ctx, ff_out, pm->residual_scale_p16);
         }
         if (has_altup) {
             struct ggml_tensor * act_ffn = ptlf_graph_add(ctx, attn_laurel, ff_out);
@@ -4966,6 +4974,9 @@ static inline struct ggml_tensor * ptlf_llama_build_graph(struct ggml_context * 
         : (pm->lmhead_oracle_ready
             ? ptlf_graph_oracle_lmhead(ctx, pm, x_out_m7, s_out)
             : ptlf_graph_gemm_scaled(ctx, (&pm->output_w), x_out_m7, s_out));
+    if ((pm->logit_scale_p16 != 0)) {
+        logits_p16 = ptlf_graph_scale_p16(ctx, logits_p16, pm->logit_scale_p16);
+    }
     if ((pm->final_softcap_p16 != 0)) {
         logits_p16 = ptlf_graph_softcap(ctx, logits_p16, (&pm->final_softcap_p16));
     }
@@ -5072,6 +5083,9 @@ static inline struct ggml_tensor * ptlf_llama_build_native_graph(struct ggml_con
             ly->attn_post_norm_args.gamma = ly->attn_post_norm;
             attn_out = ptlf_graph_rmsnorm_p16(ctx, attn_out, (&ly->attn_post_norm_args));
         }
+        if (pm->residual_scale_p16 != 0) {
+            attn_out = ptlf_graph_scale_p16(ctx, attn_out, pm->residual_scale_p16);
+        }
         x = ptlf_graph_add(ctx, x, attn_out);
         if (laurel_out) {
             x = ptlf_graph_add_scale_inv_sqrt2(ctx, x, laurel_out);
@@ -5149,6 +5163,9 @@ static inline struct ggml_tensor * ptlf_llama_build_native_graph(struct ggml_con
             ly->ffn_post_norm_args.gamma = ly->ffn_post_norm;
             ff_out = ptlf_graph_rmsnorm_p16(ctx, ff_out, (&ly->ffn_post_norm_args));
         }
+        if (pm->residual_scale_p16 != 0) {
+            ff_out = ptlf_graph_scale_p16(ctx, ff_out, pm->residual_scale_p16);
+        }
         x = ptlf_graph_add(ctx, x, ff_out);
         if (has_altup) {
             struct ggml_tensor * corrected = ptlf_graph_altup_correct(ctx, pm, ly, preds, x);
@@ -5204,6 +5221,9 @@ static inline struct ggml_tensor * ptlf_llama_build_native_graph(struct ggml_con
     pm->out_norm_args.gamma = pm->output_norm;
     struct ggml_tensor * x_out_norm = ptlf_graph_rmsnorm_p16(ctx, x_out, (&pm->out_norm_args));
     struct ggml_tensor * logits_p16 = ptlf_graph_native_gemm(ctx, (&pm->output_w_raw), x_out_norm);
+    if ((pm->logit_scale_p16 != 0)) {
+        logits_p16 = ptlf_graph_scale_p16(ctx, logits_p16, pm->logit_scale_p16);
+    }
     if ((pm->final_softcap_p16 != 0)) {
         logits_p16 = ptlf_graph_softcap(ctx, logits_p16, (&pm->final_softcap_p16));
     }
