@@ -1827,6 +1827,117 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     ret a;
     finish start_off
 
+  | "ptlf_isa_b8_dot_i16" | "ptlf_ext_isa_vnni_dot_i16_b8" ->
+    (* b8_t(x=[rsp+8], w=[rsp+72]) -> ymm0: 8 int32 lanes of pair-summed i16*i16 *)
+    let start_off = cur_off a in
+    vmovdqu_load a 0 ~base:rsp ~disp:8;
+    vmovdqu_load a 1 ~base:rsp ~disp:40;
+    vmovdqu_load a 2 ~base:rsp ~disp:72;
+    vmovdqu_load a 3 ~base:rsp ~disp:104;
+    vpmaddwd a 0 0 2;
+    vpmaddwd a 1 1 3;
+    vpaddd a 0 0 1;
+    ret a;
+    finish start_off
+
+  | "ptlf_ext_isa_dot32_i16_b32" ->
+    (* int32_t(x=[rsp+8], w=[rsp+72]) -> eax: scalar sum of 32 i16*i16 products *)
+    let start_off = cur_off a in
+    vmovdqu_load a 0 ~base:rsp ~disp:8;
+    vmovdqu_load a 1 ~base:rsp ~disp:40;
+    vmovdqu_load a 2 ~base:rsp ~disp:72;
+    vmovdqu_load a 3 ~base:rsp ~disp:104;
+    vpmaddwd a 0 0 2;
+    vpmaddwd a 1 1 3;
+    vpaddd a 0 0 1;
+    vextracti128 a 1 0 1;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 78;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 177;
+    vpaddd_128 a 0 0 1;
+    vmovd_r32_xmm a rax 0;
+    ret a;
+    finish start_off
+
+  | "ptlf_acc_merge" ->
+    (* void ptlf_acc_merge(ptlf_acc_t * acc [rdi], int32_t c_sum [esi], int32_t c_q [edx]) *)
+    let start_off = cur_off a in
+    let l_ret = fresh_lbl a in
+    let l_init = fresh_lbl a in
+    let l_eq = fresh_lbl a in
+    let l_gt = fresh_lbl a in
+    let l_lt = fresh_lbl a in
+    let l_norm = fresh_lbl a in
+    let l_store = fresh_lbl a in
+    let l_gt14 = fresh_lbl a in
+    test_r32_r32 a rsi rsi;
+    jcc_lbl a 0x84 l_ret;  (* c_sum == 0 -> return *)
+    mov_r32_mem a rax ~base:rdi ~disp:0;  (* eax = asum *)
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x84 l_init; (* asum == 0 -> store (c_sum, c_q) *)
+    mov_r32_mem a r8 ~base:rdi ~disp:4;   (* r8d = aq *)
+    cmp_r32_r32 a rdx r8;
+    jcc_lbl a 0x84 l_eq;   (* c_q == aq *)
+    jcc_lbl a 0x8F l_gt;   (* c_q > aq (jg) *)
+    (* c_q < aq: d = aq - c_q *)
+    bind_lbl a l_lt;
+    mov_r32_r32 a rcx r8;
+    sub_r32_r32 a rcx rdx; (* ecx = d *)
+    cmp_r32_imm32 a rcx 14;
+    jcc_lbl a 0x8D l_norm; (* d >= 14 -> asum unchanged *)
+    lea_r64_sym a r9 ".L_ptlf_ext_tbl_p16_inv_q_vals";
+    mov_r32_indexed4 a r10 ~base:r9 ~idx:rcx;
+    imul_r32_r32 a rsi r10;
+    sar_r32_imm8 a rsi 11;
+    add_r32_r32 a rax rsi; (* eax = asum + sc *)
+    jmp_lbl a l_norm;
+    (* c_q > aq: d = c_q - aq *)
+    bind_lbl a l_gt;
+    mov_r32_r32 a rcx rdx;
+    sub_r32_r32 a rcx r8;  (* ecx = d *)
+    mov_r32_r32 a r8 rdx;  (* new aq = c_q *)
+    cmp_r32_imm32 a rcx 14;
+    jcc_lbl a 0x8C l_gt14;
+    mov_r32_r32 a rax rsi; (* sc = 0 -> new asum = c_sum *)
+    jmp_lbl a l_norm;
+    bind_lbl a l_gt14;
+    lea_r64_sym a r9 ".L_ptlf_ext_tbl_p16_inv_q_vals";
+    mov_r32_indexed4 a r10 ~base:r9 ~idx:rcx;
+    imul_r32_r32 a rax r10;
+    sar_r32_imm8 a rax 11;
+    add_r32_r32 a rax rsi; (* new asum = c_sum + ((asum * iq) >> 11) *)
+    jmp_lbl a l_norm;
+    (* c_q == aq *)
+    bind_lbl a l_eq;
+    add_r32_r32 a rax rsi;
+    jmp_lbl a l_norm;
+    (* asum == 0 *)
+    bind_lbl a l_init;
+    mov_r32_r32 a rax rsi;
+    mov_r32_r32 a r8 rdx;
+    (* Normalize while |eax| >= 1048576: eax = ((eax >> 1) * 1113) >> 10; r8d += 1 *)
+    bind_lbl a l_norm;
+    mov_r32_r32 a rcx rax;
+    mov_r32_r32 a r10 rax;
+    neg_r32 a r10;
+    test_r32_r32 a rcx rcx;
+    cmovcc_r32 a 0x48 rcx r10; (* ecx = abs(eax) *)
+    cmp_r32_imm32 a rcx 1048576;
+    jcc_lbl a 0x8C l_store;    (* jl 1048576 -> done *)
+    sar_r32_imm8 a rax 1;
+    mov_r32_imm32 a r10 1113;
+    imul_r32_r32 a rax r10;
+    sar_r32_imm8 a rax 10;
+    add_r32_imm32 a r8 1;
+    jmp_lbl a l_norm;
+    bind_lbl a l_store;
+    mov_mem_r32 a ~base:rdi ~disp:0 rax;
+    mov_mem_r32 a ~base:rdi ~disp:4 r8;
+    bind_lbl a l_ret;
+    ret a;
+    finish start_off
+
   | _ -> None
 
 let compile_program ~(isa : x86_isa) (prog : Mir.program) (out_obj : string) : int =
