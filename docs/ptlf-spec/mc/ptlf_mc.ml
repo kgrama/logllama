@@ -23,10 +23,10 @@ let () =
   let out_lem  = if Array.length Sys.argv >= 7 then Some Sys.argv.(6) else None in
 
   let base_prog = Frontend_ast.parse_program ~mli_path ~ml_path in
-  let prog = {
+  let prog = Opt_mir.optimize_program {
     base_prog with
     p_strings = base_prog.p_strings @ Mc_loader.loader_strings;
-    p_funcs   = base_prog.p_funcs @ Mc_block_isa.block_isa_funcs () @ Mc_lemmas.lemmas_funcs () @ Mc_loader.loader_funcs () @ Mc_simd.simd_funcs () @ Mc_simd_quant.simd_quant_funcs ();
+    p_funcs   = base_prog.p_funcs @ Mc_block_isa.block_isa_funcs () @ Mc_lemmas.lemmas_funcs () @ Mc_loader.loader_funcs () @ Mc_simd.simd_funcs () @ Mc_simd_quant.simd_quant_funcs () @ Mc_simd_gemm.simd_gemm_funcs () @ Mc_simd_tiles.simd_tiles_funcs () @ Mc_train.train_funcs () @ Mc_graph.graph_funcs ();
   } in
   let n_funcs =
     match target with

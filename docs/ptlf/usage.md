@@ -160,7 +160,7 @@ For the steps from preparing data to checking the result, read [how to train a P
 You need `rocq`, `ocamlopt` with `compiler-libs`, `gcc` and `g++`. If `clang` is installed, the script also checks the ARM build.
 
 ```sh
-sh docs/ptlf-spec/emit_ocaml_c.sh
+sh docs/ptlf-spec/emit_mc.sh
 ```
 
 The script does 4 things:

@@ -374,6 +374,12 @@ let call_sym a sym =
   emit_i32 a 0;
   a.relocs := { r_offset = off; r_sym = sym; r_kind = R_X86_64_PLT32; r_addend = -4 } :: !(a.relocs)
 
+let jmp_sym a sym =
+  emit_u8 a 0xE9;
+  let off = cur_off a in
+  emit_i32 a 0;
+  a.relocs := { r_offset = off; r_sym = sym; r_kind = R_X86_64_PLT32; r_addend = -4 } :: !(a.relocs)
+
 (* ---- VEX 3-byte AVX2 instruction encoder ---- *)
 (* mmmmm: 1=0F, 2=0F38, 3=0F3A; pp: 0=none, 1=66, 2=F3, 3=F2 *)
 let vex3 a ~r ~x ~b ~mmmmm ~w ~vvvv ~l ~pp =
@@ -908,7 +914,8 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        vpackusdw a 0 5 0;
        vpermq a 0 0 216;
        ret a
-     )
+     );
+     def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> xor_r32_r32 a rax rax; ret a)
    | AVX512_AMX ->
      def_fn "ptlf_mc_v16_lut_tbl" (fun () ->
        mov_r32_imm32 a rax 2825;
@@ -932,6 +939,7 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
      def_fn "ptlf_mc_vnni_dpwssd_zmm" (fun () -> z_vpdpwssd a 0 1 2; ret a);
      def_fn "ptlf_mc_amx_ldtilecfg" (fun () -> amx_ldtilecfg_rdi a; ret a);
      def_fn "ptlf_mc_amx_tilerelease" (fun () -> amx_tilerelease a; ret a);
+     def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> mov_r32_imm32 a rax 1; ret a);
      def_fn "ptlf_mc_amx_gemm_16x16" (fun () ->
        (* rdi=C_ptr, rsi=C_stride, rdx=A_ptr, rcx=A_stride, r8=B_ptr, r9=B_stride *)
        amx_tileloadd a 0 ~base:rdi ~stride:rsi;
@@ -2604,6 +2612,16 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     mov_mem_r32 a ~base:rdi ~disp:4 r8;
     bind_lbl a l_ret;
     ret a;
+    finish start_off
+
+  | "ptlf_q8_tile4x1_raw_i8_simd" ->
+    let start_off = cur_off a in
+    jmp_sym a "ptlf_mc_q8_tile4x1_raw_i8";
+    finish start_off
+
+  | "ptlf_q8_tile4x2_raw_i8_simd" ->
+    let start_off = cur_off a in
+    jmp_sym a "ptlf_mc_q8_tile4x2_raw_i8";
     finish start_off
 
   | _ -> None
