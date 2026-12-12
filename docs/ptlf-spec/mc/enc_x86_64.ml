@@ -744,6 +744,11 @@ let amx_tilerelease a =
   vex3 a ~r:0 ~x:0 ~b:0 ~mmmmm:2 ~w:0 ~vvvv:0 ~l:0 ~pp:0;
   emit_u8 a 0x49; emit_u8 a 0xC0
 
+let amx_tilezero a tmm =
+  vex3 a ~r:0 ~x:0 ~b:0 ~mmmmm:2 ~w:0 ~vvvv:0 ~l:0 ~pp:3;
+  emit_u8 a 0x49;
+  modrm a ~md:3 ~reg:tmm ~rm:0
+
 let amx_tileloadd a tmm ~base ~stride =
   vex3 a ~r:0 ~x:(stride lsr 3) ~b:(base lsr 3) ~mmmmm:2 ~w:0 ~vvvv:0 ~l:0 ~pp:3;
   emit_u8 a 0x4B;
@@ -1131,7 +1136,7 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        ret a);
      def_fn "ptlf_mc_amx_gemm_16x16" (fun () ->
        (* rdi=C_ptr, rsi=C_stride, rdx=A_ptr, rcx=A_stride, r8=B_ptr, r9=B_stride *)
-       amx_tileloadd a 0 ~base:rdi ~stride:rsi;
+       amx_tilezero a 0;
        amx_tileloadd a 1 ~base:rdx ~stride:rcx;
        amx_tileloadd a 2 ~base:r8  ~stride:r9;
        amx_tdpbusd a 0 1 2;
@@ -2216,6 +2221,11 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
         | "ptlf_ext_isa_amx_epilogue_b8", [vacc; vdot; vws; vsc] ->
           load_b256 0 vacc; load_b256 1 vdot; load_b256 2 vws; load_b256 3 vsc;
           vpsubd a 1 1 2; vpmulld a 1 1 3; vpsrad_imm a 1 1 3; vpaddd a 0 0 1;
+          store_b256 dst 0; true
+        | "ptlf_isa_b16_mulhrs_bcast", [vwrel; varm] ->
+          load_b256 0 vwrel;
+          load_i32 rax varm; vmovd_xmm_r32 a 1 rax; vpbroadcastw a 1 1;
+          vpmulhrsw a 0 0 1;
           store_b256 dst 0; true
         | _ -> false
       in

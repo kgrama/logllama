@@ -553,6 +553,7 @@ let ffn_funcs () : func list = [
                                  (bin b BAnd (bin64 b B64CmpNe t_q256_all (c64 b 0)) (bin64 b B64CmpNe t_rsm_all (c64 b 0))))) in
             if_else b alloc_ok
               (fun () ->
+                ignore (call b TVoid "ptlf_amx_cfg_16x16" []);
                 let hsum16 = alloca b 1024 in
                 let t_blk = vreg b TI64 in mov b t_blk (c64 b 0);
                 let ltb_h = lbl b and ltb_b = lbl b and ltb_e = lbl b in
@@ -583,7 +584,7 @@ let ffn_funcs () : func list = [
                     let t_nz = ptr_add b t_nz_all (bin64 b B64Shl mp (c64 b 5)) in
                     let t_q256 = ptr_add b t_q256_all (bin64 b B64Shl mp (c64 b 6)) in
                     let t_rsm = ptr_add b t_rsm_all (bin64 b B64Shl mp (c64 b 6)) in
-                    ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_fallback"
+                    ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_cfgd"
                       [hsum16; ptr_add b a_u8 (bin64 b B64Shl (bin64 b B64Mul mp nb) (c64 b 9));
                        ptr_add b a_rel16 (bin64 b B64Shl (bin64 b B64Mul mp nb) (c64 b 5)); wb; ws; wr; nb; sh_chunk]);
                     for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun m ->
@@ -610,7 +611,8 @@ let ffn_funcs () : func list = [
                         (fun () -> ignore (call b TPtr "memset" [dst_m; c32 b 0; c64 b 32])))));
                 mov b t_blk t_nxt;
                 term b (TJmp ltb_h);
-                bind b ltb_e)
+                bind b ltb_e;
+                ignore (call b TVoid "ptlf_mc_amx_tilerelease" []))
               (fun () -> mov b ok_amx (c32 b 0));
             ignore (call b TVoid "free" [t_rsm_all]);
             ignore (call b TVoid "free" [t_q256_all]);
@@ -982,6 +984,7 @@ let ffn_funcs () : func list = [
             let a_rel16 = call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 5)] in
             if_else b (bin b BAnd (bin64 b B64CmpNe a_u8 (c64 b 0)) (bin64 b B64CmpNe a_rel16 (c64 b 0)))
               (fun () ->
+                ignore (call b TVoid "ptlf_amx_cfg_16x16" []);
                 let t_nz = alloca b 32 and t_q256 = alloca b 64 and t_rsm = alloca b 64 in
                 let hg = alloca b 1024 and hu = alloca b 1024 in
                 let g16 = alloca b 32 and u16 = alloca b 32 in
@@ -989,11 +992,11 @@ let ffn_funcs () : func list = [
                   ignore (call b TVoid "ptlf_amx_pack_act16" [a_u8; a_rel16; t_nz; t_q256; t_rsm; x_buf; stride; s_rms; has_srms; nb; t]);
                   for_u64 b r r_amx_end (c64 b 16) (fun rr ->
                     let pnb = bin64 b B64Mul (bin64 b B64Shr rr (c64 b 4)) nb in
-                    ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_fallback"
+                    ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_cfgd"
                       [hg; a_u8; a_rel16; ptr_add b amx_g (bin64 b B64Shl pnb (c64 b 9));
                        ptr_add b (ld b WI64 wg off_amx_wsum128) (bin64 b B64Shl pnb (c64 b 6));
                        ptr_add b (ld b WI64 wg off_amx_wrel) (bin64 b B64Shl pnb (c64 b 5)); nb; sh_g]);
-                    ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_fallback"
+                    ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_cfgd"
                       [hu; a_u8; a_rel16; ptr_add b amx_u (bin64 b B64Shl pnb (c64 b 9));
                        ptr_add b (ld b WI64 wu off_amx_wsum128) (bin64 b B64Shl pnb (c64 b 6));
                        ptr_add b (ld b WI64 wu off_amx_wrel) (bin64 b B64Shl pnb (c64 b 5)); nb; sh_u]);
@@ -1030,7 +1033,8 @@ let ffn_funcs () : func list = [
                               callv b "ptlf_p16_swiglu_vec" [dst_m; g16; u16; c64 b 16]))
                         (fun () ->
                           let zv = emit_glu_act b use_geglu (c32 b 0) (c32 b 0) in
-                          for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun n -> st b WI16 (ptr_idx2 b dst_m n) 0 zv))))))
+                          for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun n -> st b WI16 (ptr_idx2 b dst_m n) 0 zv)))));
+                ignore (call b TVoid "ptlf_mc_amx_tilerelease" []))
               (fun () -> mov b ok_amx (c32 b 0));
             ignore (call b TVoid "free" [a_rel16]);
             ignore (call b TVoid "free" [a_u8]));

@@ -534,4 +534,12 @@ let block_isa_funcs () : func list = [
     [("sign", TI32); ("keep", TI32); ("a", TB256); ("bit_mask", TB256); ("shuf_mask", TB256)] TI32
     (fun b -> function [sign; keep; va; _; _] ->
       term b (TRet (call b TI32 "ptlf_isa_b32_oracle_dot_i8" [sign; keep; va])) | _ -> assert false);
+
+  def_fn "ptlf_isa_b16_mulhrs_bcast" [("wrel", TB256); ("arm", TI32)] TB256
+    (fun b -> function [vwrel; varm] ->
+      let pw = spill_b256 b vwrel and pr = alloca b 32 in
+      for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun i ->
+        let w = ld b WI16 (ptr_idx2 b pw i) 0 in
+        st b WI16 (ptr_idx2 b pr i) 0 (call b TI32 "ptlf_ext_m_mulhrs_s16" [w; varm]));
+      term b (TRet (b256_load b pr)) | _ -> assert false);
 ]

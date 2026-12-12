@@ -550,8 +550,22 @@ let simd_tiles_funcs () : func list = [
         done) grps;
       term b TRetVoid | _ -> assert false);
 
-  (* 17. ptlf_isa_amx_gemm_16x16_fallback (dispatches to hardware AMX tdpbusd when isa_active_id == 4) *)
-  def_fn "ptlf_isa_amx_gemm_16x16_fallback"
+  (* 17a. ptlf_amx_cfg_16x16 (loads palette-1 tilecfg once per GEMM/FFN) *)
+  def_fn "ptlf_amx_cfg_16x16" [] TVoid (fun b _ ->
+    let cfg = alloca b 64 in
+    zero_mem b cfg (c64 b 64);
+    st b WU8 cfg 0 (c32 b 1);
+    st b WI16 cfg 16 (c32 b 64);
+    st b WI16 cfg 18 (c32 b 32);
+    st b WI16 cfg 20 (c32 b 64);
+    st b WU8 cfg 48 (c32 b 16);
+    st b WU8 cfg 49 (c32 b 16);
+    st b WU8 cfg 50 (c32 b 8);
+    ignore (call b TVoid "ptlf_mc_amx_ldtilecfg" [cfg]);
+    term b TRetVoid);
+
+  (* 17b. ptlf_isa_amx_gemm_16x16_cfgd (assumes ldtilecfg already loaded when isa_active_id == 4) *)
+  def_fn "ptlf_isa_amx_gemm_16x16_cfgd"
     [("out_hsum", TPtr); ("a_u8_panel", TPtr); ("a_rel_panel", TPtr);
      ("b_amx_panel", TPtr); ("b_wsum128_panel", TPtr); ("b_rel_panel", TPtr);
      ("nb", TI64); ("sh_chunk", TI32)] TVoid
@@ -561,19 +575,7 @@ let simd_tiles_funcs () : func list = [
       let c_buf = alloca b 1024 in
       let dot_mat = alloca b 1024 in
       let dot16 = alloca b 64 in
-      let sc16 = alloca b 64 in
       let use_hw_amx = bin b BCmpEq (call b TI32 "ptlf_mc_isa_active_id" []) (c32 b 4) in
-      if_then b use_hw_amx (fun () ->
-        let cfg = alloca b 64 in
-        zero_mem b cfg (c64 b 64);
-        st b WU8 cfg 0 (c32 b 1);
-        st b WI16 cfg 16 (c32 b 64);
-        st b WI16 cfg 18 (c32 b 32);
-        st b WI16 cfg 20 (c32 b 64);
-        st b WU8 cfg 48 (c32 b 16);
-        st b WU8 cfg 49 (c32 b 16);
-        st b WU8 cfg 50 (c32 b 8);
-        ignore (call b TVoid "ptlf_mc_amx_ldtilecfg" [cfg]));
       for_u64 b (c64 b 0) nb (c64 b 16) (fun b0 ->
         let bend = min_u64 b (bin64 b B64Add b0 (c64 b 16)) nb in
         zero_mem b c_buf (c64 b 1024);
@@ -584,9 +586,9 @@ let simd_tiles_funcs () : func list = [
           let ws_lo = b256_load b wsp in
           let ws_hi = b256_load b (ptr_add b wsp (c64 b 32)) in
           let wrel = ptr_add b b_rel_panel (bin64 b B64Shl bi (c64 b 5)) in
+          let wrel_v = b256_load b wrel in
           let arel = ptr_add b a_rel_panel (bin64 b B64Shl bi (c64 b 5)) in
           if_then b use_hw_amx (fun () ->
-            zero_mem b dot_mat (c64 b 1024);
             ignore (call b TVoid "ptlf_mc_amx_gemm_16x16" [dot_mat; c64 b 64; ablk; c64 b 32; bblk; c64 b 64]));
           for_i32 b (c32 b 0) (c32 b 16) (c32 b 1) (fun m ->
             let dot_row = vreg b TPtr in
@@ -607,15 +609,15 @@ let simd_tiles_funcs () : func list = [
                   st b WI32 (ptr_idx4 b dot16 (i32_to_i64z b n)) 0 ud);
                 mov b dot_row dot16);
             let arm = ld b WI16 (ptr_idx2 b arel (i32_to_i64z b m)) 0 in
-            for_i32 b (c32 b 0) (c32 b 16) (c32 b 1) (fun n ->
-              let wrn = ld b WI16 (ptr_idx2 b wrel (i32_to_i64z b n)) 0 in
-              st b WI32 (ptr_idx4 b sc16 (i32_to_i64z b n)) 0 (call b TI32 "ptlf_ext_m_mulhrs_s16" [wrn; arm]));
+            let sc16_v = call b TB256 "ptlf_isa_b16_mulhrs_bcast" [wrel_v; arm] in
+            let sc_lo = call b TB256 "ptlf_isa_b8_lo_s16" [sc16_v] in
+            let sc_hi = call b TB256 "ptlf_isa_b8_hi_s16" [sc16_v] in
             let cm_p = ptr_add b c_buf (i32_to_i64z b (bin b BLsl m (c32 b 6))) in
             let cm_lo = call b TB256 "ptlf_ext_isa_amx_epilogue_b8"
-              [b256_load b cm_p; b256_load b dot_row; ws_lo; b256_load b sc16] in
+              [b256_load b cm_p; b256_load b dot_row; ws_lo; sc_lo] in
             let cm_hi = call b TB256 "ptlf_ext_isa_amx_epilogue_b8"
               [b256_load b (ptr_add b cm_p (c64 b 32)); b256_load b (ptr_add b dot_row (c64 b 32));
-               ws_hi; b256_load b (ptr_add b sc16 (c64 b 32))] in
+               ws_hi; sc_hi] in
             b256_store b cm_p cm_lo;
             b256_store b (ptr_add b cm_p (c64 b 32)) cm_hi));
         for_i32 b (c32 b 0) (c32 b 32) (c32 b 1) (fun s ->
@@ -626,6 +628,18 @@ let simd_tiles_funcs () : func list = [
       for_i32 b (c32 b 0) (c32 b 32) (c32 b 1) (fun s ->
         let off = i32_to_i64z b (bin b BLsl s (c32 b 5)) in
         b256_store b (ptr_add b out_hsum off) (b256_load b (ptr_add b tot off)));
+      term b TRetVoid | _ -> assert false);
+
+  (* 17. ptlf_isa_amx_gemm_16x16_fallback (standalone entry: configures & releases AMX tiles) *)
+  def_fn "ptlf_isa_amx_gemm_16x16_fallback"
+    [("out_hsum", TPtr); ("a_u8_panel", TPtr); ("a_rel_panel", TPtr);
+     ("b_amx_panel", TPtr); ("b_wsum128_panel", TPtr); ("b_rel_panel", TPtr);
+     ("nb", TI64); ("sh_chunk", TI32)] TVoid
+    (fun b -> function [out_hsum; a_u8_panel; a_rel_panel; b_amx_panel; b_wsum128_panel; b_rel_panel; nb; sh_chunk] ->
+      let use_hw_amx = bin b BCmpEq (call b TI32 "ptlf_mc_isa_active_id" []) (c32 b 4) in
+      if_then b use_hw_amx (fun () -> ignore (call b TVoid "ptlf_amx_cfg_16x16" []));
+      ignore (call b TVoid "ptlf_isa_amx_gemm_16x16_cfgd"
+        [out_hsum; a_u8_panel; a_rel_panel; b_amx_panel; b_wsum128_panel; b_rel_panel; nb; sh_chunk]);
       if_then b use_hw_amx (fun () -> ignore (call b TVoid "ptlf_mc_amx_tilerelease" []));
       term b TRetVoid | _ -> assert false);
 
