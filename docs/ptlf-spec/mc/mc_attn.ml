@@ -313,10 +313,9 @@ let attn_funcs () : func list = [
      ("ith", TI32); ("nth", TI32)] TVoid
     (fun b -> function [dst; q_rope; q_dim; n_tokens; n_head; n_head_kv; hd; sc_attn; non_causal; attn_sinks; kv_heads; ith; nth] ->
       let n_head64 = i32_to_i64z b n_head in
-      let kv_group = bin b BZDiv n_head n_head_kv in
       let hd64 = i32_to_i64z b hd in
       let total = bin64 b B64Mul n_tokens n_head64 in
-      let nb_hd = bin64 b B64Shr (bin64 b B64Add hd64 (c64 b 31)) (c64 b 5) in
+      let nb_hd = i32_to_i64z b (call b TI32 "ptlf_ext_loader_nb" [hd]) in
       let j_init = i32_to_i64z b (call b TI32 "ptlf_ext_ptlf_attn_sched_init" [ith]) in
       let j_step = i32_to_i64z b (call b TI32 "ptlf_ext_ptlf_attn_sched_step" [nth]) in
       let qi16_stk = alloca b 1024 and qsc_stk = alloca b 32 and qrel_stk = alloca b 32 in
@@ -343,7 +342,7 @@ let attn_funcs () : func list = [
       let t = bin64 b B64UDiv j n_head64 in
       let h64 = bin64 b B64URem j n_head64 in
       let h32 = i64_to_i32 b h64 in
-      let kh_idx = i32_to_i64z b (bin b BZDiv h32 kv_group) in
+      let kh_idx = i32_to_i64z b (call b TI32 "ptlf_ext_ptlf_fwd_gqa_kv_head" [h32; n_head; n_head_kv]) in
       let kh = ptr_add b kv_heads (bin64 b B64Mul kh_idx (c64 b 80)) in
       let bseq = i32_to_i64z b (ld b WI32 (ptr_idx4 b (ld b WI64 kh off_rmh_batch_seq) t) 0) in
       let sl = ptr_add b (ld b WI64 kh off_rmh_slots) (bin64 b B64Mul bseq (c64 b 24)) in
@@ -530,7 +529,7 @@ let attn_funcs () : func list = [
     [("dst", TPtr); ("x_buf", TPtr); ("stride", TI64); ("n_cols", TI64);
      ("eps", TI32); ("n_tokens", TI64); ("ith", TI32); ("nth", TI32)] TVoid
     (fun b -> function [dst; x_buf; stride; n_cols; eps; n_tokens; ith; nth] ->
-      let nb = bin64 b B64Shr (bin64 b B64Add n_cols (c64 b 31)) (c64 b 5) in
+      let nb = i32_to_i64z b (call b TI32 "ptlf_ext_loader_nb" [i64_to_i32 b n_cols]) in
       let nth64 = i32_to_i64z b nth and ith64 = i32_to_i64z b ith in
       let t0 = bin64 b B64UDiv (bin64 b B64Mul n_tokens ith64) nth64 in
       let t1 = bin64 b B64UDiv (bin64 b B64Mul n_tokens (bin64 b B64Add ith64 (c64 b 1))) nth64 in
@@ -539,5 +538,39 @@ let attn_funcs () : func list = [
         let sc = call b TI32 "ptlf_m9_rms_scale_q8_simd"
           [eps; base; m8_tok_rel b base nb; m8_tok_q b base nb; m8_tok_nz b base nb; nb; n_cols] in
         st b WI16 (ptr_idx2 b dst t) 0 sc);
+      term b TRetVoid | _ -> assert false);
+
+  (* 9. ptlf_embed_m7_core *)
+  def_fn "ptlf_embed_m7_core"
+    [("dst", TPtr); ("tok_embd", TPtr); ("toks", TPtr); ("n_tokens", TI64);
+     ("n_cols", TI64); ("stride", TI64); ("bpw_user", TI32); ("embd_scale_p16", TI32);
+     ("ith", TI32); ("nth", TI32)] TVoid
+    (fun b -> function [dst; tok_embd; toks; n_tokens; n_cols; stride; bpw_user; embd_scale_p16; ith; nth] ->
+      let nth64 = i32_to_i64z b nth and ith64 = i32_to_i64z b ith in
+      let t0 = bin64 b B64UDiv (bin64 b B64Mul n_tokens ith64) nth64 in
+      let t1 = bin64 b B64UDiv (bin64 b B64Mul n_tokens (bin64 b B64Add ith64 (c64 b 1))) nth64 in
+      let need_hmodes = call b TI32 "ptlf_ext_ptlf_fwd_embed_need_hmodes" [bpw_user] in
+      let scale16 = bin b BAnd embd_scale_p16 (c32 b 0xffff) in
+      let scaled_stk = alloca b 8192 in
+      let scaled_heap = vreg b TPtr in mov b scaled_heap (c64 b 0);
+      let scaled_buf = vreg b TPtr in mov b scaled_buf scaled_stk;
+      if_then b (bin b BAnd (bin b BCmpNe scale16 (c32 b 0)) (bin64 b B64CmpULt t0 t1)) (fun () ->
+        if_then b (bin64 b B64CmpUGt n_cols (c64 b 4096)) (fun () ->
+          mov b scaled_heap (call b TPtr "malloc" [bin64 b B64Shl n_cols (c64 b 1)]);
+          mov b scaled_buf scaled_heap));
+      for_u64 b t0 t1 (c64 b 1) (fun t ->
+        let base = ptr_add b dst (bin64 b B64Mul t stride) in
+        let tok_id = i32_to_i64z b (ld b WI32 (ptr_idx4 b toks t) 0) in
+        let raw_row = ptr_idx2 b tok_embd (bin64 b B64Mul tok_id n_cols) in
+        let src_row = vreg b TPtr in mov b src_row raw_row;
+        if_then b (bin b BCmpNe scale16 (c32 b 0)) (fun () ->
+          for_u64 b (c64 b 0) n_cols (c64 b 1) (fun c ->
+            let v = ld b WI16 (ptr_idx2 b raw_row c) 0 in
+            let sv = call b TI32 "ptlf_ext_ptlf_fwd_embed_scale_elem" [v; scale16] in
+            st b WI16 (ptr_idx2 b scaled_buf c) 0 sv);
+          mov b src_row scaled_buf);
+        ignore (call b TVoid "ptlf_m8_pack_tok_buf" [base; src_row; n_cols; c32 b 1; need_hmodes]));
+      if_then b (bin64 b B64CmpNe scaled_heap (c64 b 0)) (fun () ->
+        ignore (call b TVoid "free" [scaled_heap]));
       term b TRetVoid | _ -> assert false);
 ]

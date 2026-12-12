@@ -357,3 +357,83 @@ Proof.
   destruct (nb_pow2 <=? 32); [lia|].
   destruct (nb_pow2 <=? 512); lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* Verified load-time geometry, row_r_bias, and optimal runtime defaults *)
+(* --------------------------------------------------------------------- *)
+
+Definition loader_nb (n_cols : Z) : Z :=
+  if n_cols <=? 0 then 0 else Z.shiftr (n_cols + 31) 5.
+
+Theorem loader_nb_bounds : forall n_cols,
+  0 < n_cols ->
+  0 < loader_nb n_cols /\ n_cols <= loader_nb n_cols * 32 /\ loader_nb n_cols * 32 < n_cols + 32.
+Proof.
+  intros n_cols H. unfold loader_nb.
+  replace (n_cols <=? 0) with false by (symmetry; apply Z.leb_gt; lia).
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 5) with 32.
+  pose proof (Z.div_mod (n_cols + 31) 32 ltac:(lia)) as Hdm.
+  pose proof (Z.mod_pos_bound (n_cols + 31) 32 ltac:(lia)) as Hrm.
+  lia.
+Qed.
+
+Definition loader_n_rows4 (n_rows : Z) : Z :=
+  if n_rows <=? 0 then 0 else Z.shiftl (Z.shiftr (n_rows + 3) 2) 2.
+
+Theorem loader_n_rows4_bounds : forall n_rows,
+  0 <= n_rows ->
+  n_rows <= loader_n_rows4 n_rows /\ loader_n_rows4 n_rows < n_rows + 4 /\
+  Z.modulo (loader_n_rows4 n_rows) 4 = 0.
+Proof.
+  intros n_rows H. unfold loader_n_rows4.
+  destruct (Z.leb_spec n_rows 0) as [Hle|Hgt].
+  - assert (n_rows = 0) by lia. subst. repeat split; lia.
+  - rewrite Z.shiftl_mul_pow2, Z.shiftr_div_pow2 by lia. change (2 ^ 2) with 4.
+    pose proof (Z.div_mod (n_rows + 3) 4 ltac:(lia)) as Hdm.
+    pose proof (Z.mod_pos_bound (n_rows + 3) 4 ltac:(lia)) as Hrm.
+    repeat split; try lia.
+    apply Z.mod_mul; lia.
+Qed.
+
+Definition loader_n_panels16 (n_rows : Z) : Z :=
+  if n_rows <=? 0 then 0 else Z.shiftr n_rows 4.
+
+Theorem loader_n_panels16_bounds : forall n_rows,
+  0 <= n_rows ->
+  0 <= loader_n_panels16 n_rows * 16 <= n_rows.
+Proof.
+  intros n_rows H. unfold loader_n_panels16.
+  destruct (Z.leb_spec n_rows 0); [lia|].
+  rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 4) with 16.
+  pose proof (Z.div_mod n_rows 16 ltac:(lia)) as Hdm.
+  pose proof (Z.mod_pos_bound n_rows 16 ltac:(lia)) as Hrm.
+  lia.
+Qed.
+
+Definition loader_row_r_bias (rw_max sr_r had_r_off : Z) : Z :=
+  if orb (rw_max <=? 0) (sr_r <=? 0) then -1000000001
+  else (sr_r - 16384) + Z.shiftl (Z.shiftr rw_max 8 - 64) 8 + had_r_off.
+
+Theorem loader_row_r_bias_zero_sentinel : forall rw_max sr_r had_r_off,
+  (rw_max <= 0 \/ sr_r <= 0) ->
+  loader_row_r_bias rw_max sr_r had_r_off = -1000000001.
+Proof.
+  intros rw sr ho [H|H]; unfold loader_row_r_bias.
+  - replace (rw <=? 0) with true by (symmetry; apply Z.leb_le; lia). reflexivity.
+  - replace (sr <=? 0) with true by (symmetry; apply Z.leb_le; lia).
+    rewrite orb_true_r. reflexivity.
+Qed.
+
+Definition loader_opt_bpw : Z := 7.
+Definition loader_opt_kfrac_q8 : Z := 16.
+Definition loader_opt_diffusion_blk (non_causal : bool) : Z := if non_causal then 0 else 8.
+Definition loader_opt_oracle_refresh (non_causal : bool) : Z := if non_causal then 0 else 1.
+
+Theorem loader_opt_causal_defaults :
+  loader_opt_bpw = 7 /\
+  loader_opt_kfrac_q8 = 16 /\
+  loader_opt_diffusion_blk false = 8 /\
+  loader_opt_oracle_refresh false = 1 /\
+  loader_opt_diffusion_blk true = 0 /\
+  loader_opt_oracle_refresh true = 0.
+Proof. repeat split; reflexivity. Qed.

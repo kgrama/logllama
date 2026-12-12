@@ -219,6 +219,14 @@ extern int32_t ptlf_ext_loader_classify_role(int32_t n_dims, int32_t mask);
 extern int32_t ptlf_ext_loader_pack_mode(int32_t b, int32_t corr_k, int32_t has_amx_or_vnni, int32_t n_rows, int32_t nb);
 extern int32_t ptlf_ext_loader_swar2_guard(int32_t b);
 extern int32_t ptlf_ext_loader_corr_pre_sh(int32_t nb_pow2);
+extern int32_t ptlf_ext_loader_nb(int32_t n_cols);
+extern int32_t ptlf_ext_loader_n_rows4(int32_t n_rows);
+extern int32_t ptlf_ext_loader_n_panels16(int32_t n_rows);
+extern int32_t ptlf_ext_loader_row_r_bias(int32_t rw_max, int32_t sr_r, int32_t had_r_off);
+extern int32_t ptlf_ext_loader_opt_bpw(void);
+extern int32_t ptlf_ext_loader_opt_kfrac_q8(void);
+extern int32_t ptlf_ext_loader_opt_diffusion_blk(int32_t _pc);
+extern int32_t ptlf_ext_loader_opt_oracle_refresh(int32_t _pc);
 extern int32_t ptlf_ext_u16_MAX(void);
 extern int32_t ptlf_ext_p16_BIAS(void);
 extern int32_t ptlf_ext_p16_CMAX(void);
@@ -405,6 +413,19 @@ extern int32_t ptlf_ext_ptlf_fwd_verify_model(int32_t bpw, int32_t n_layer, int3
 extern int32_t ptlf_ext_ptlf_fwd_verify_layer(int32_t is_recr, int32_t n_expert, int32_t has_q_gate, int32_t has_laurel, int32_t has_out_scale, int32_t kv_src_layer);
 extern int32_t ptlf_ext_ptlf_fwd_levels(int32_t bpw);
 extern int32_t ptlf_ext_ptlf_fwd_dot_r_bias(int32_t row_r_bias, int32_t r_sT_off, int32_t r_srms_off, int32_t tok_q);
+extern int32_t ptlf_ext_ptlf_fwd_embed_need_hmodes(int32_t bpw_user);
+extern int32_t ptlf_ext_ptlf_fwd_embed_scale_elem(int32_t val0, int32_t embd_scale);
+extern int32_t ptlf_ext_ptlf_fwd_rms_scale_from_sq(int32_t sq, int32_t n_elems, int32_t eps);
+extern int32_t ptlf_ext_ptlf_fwd_gemm_sh_tot(int32_t bpw, int32_t nb);
+extern int32_t ptlf_ext_ptlf_fwd_gemm_tile_rows(int32_t rem);
+extern int32_t ptlf_ext_ptlf_fwd_glu_act(int32_t use_geglu, int32_t gate, int32_t up);
+extern int32_t ptlf_ext_ptlf_fwd_attn_ctx_start(int32_t non_causal, int32_t bpos, int32_t n_swa);
+extern int32_t ptlf_ext_ptlf_fwd_layer_n_rot(int32_t has_rope, int32_t n_rot, int32_t head_dim);
+extern int32_t ptlf_ext_ptlf_fwd_gqa_kv_head(int32_t h, int32_t n_head, int32_t n_head_kv);
+extern int32_t ptlf_ext_ptlf_fwd_p16_key(int32_t v);
+extern int32_t ptlf_ext_ptlf_fwd_softmax_shift(int32_t _eta0, int32_t _eta1);
+extern int32_t ptlf_ext_ptlf_fwd_softmax_prob(int32_t e, int32_t sum_e);
+extern int32_t ptlf_ext_ptlf_fwd_diffusion_n_draft(int32_t blk_size);
 
 #ifdef __cplusplus
 }

@@ -375,9 +375,8 @@ let simd_gemm_funcs () : func list = [
       if_else b ok
         (fun () ->
           let sq = call b TI32 "ptlf_m9_dot_q8_simd" [xi16; xrel; tq; tnz; xi16; xrel; tq; tnz; nb] in
-          let ms = call b TI32 "p16_div" [sq; call b TI32 "p16_of_pos_int" [i64_to_i32 b n_elems]] in
-          mov b ret (call b TI32 "p16_rsqrt" [call b TI32 "p16_add" [ms; eps16]]))
-        (fun () -> mov b ret (call b TI32 "p16_rsqrt" [eps16]));
+          mov b ret (call b TI32 "ptlf_ext_ptlf_fwd_rms_scale_from_sq" [sq; i64_to_i32 b n_elems; eps16]))
+        (fun () -> mov b ret (call b TI32 "ptlf_ext_ptlf_fwd_rms_scale_from_sq" [c32 b 0; c32 b 0; eps16]));
       term b (TRet ret) | _ -> assert false);
 
   (* 15. ptlf_m9_wsum_v_poly_chunk_simd *)

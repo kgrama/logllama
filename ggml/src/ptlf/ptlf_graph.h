@@ -642,31 +642,21 @@ static inline uint16_t * ptlf_m7_tok_hxscales(uint8_t * base, size_t nb, size_t 
 static inline const uint16_t * ptlf_m8_tok_hxscales_c(const uint8_t * base, size_t nb, size_t nb_pow2) {
     return (const uint16_t *)((const uint8_t *)ptlf_m8_tok_hxi16_c(base, nb) + nb_pow2 * 32u * sizeof(int16_t));
 }
-/* ptlf_m8_pack_tok_buf defined in ELF64 .o */
+/* ptlf_m8_pack_tok_buf and ptlf_embed_m7_core defined in ELF64 .o */
+#ifdef __cplusplus
+extern "C" {
+#endif
+void ptlf_embed_m7_core(uint8_t * dst, const uint16_t * tok_embd, const int32_t * toks, int64_t n_tokens, size_t n_cols, size_t stride, int bpw_user, uint16_t embd_scale_p16, int ith, int nth);
+#ifdef __cplusplus
+}
+#endif
 // Graph Op 1: Token embedding lookup directly into rotated m9/m7 + pre-aligned relative scales
 static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * t_tokens, int ith, int nth, void * userdata) {
     ((void)(shape));
     const ptlf_packed_model_t * pm = ((const ptlf_packed_model_t *)(userdata));
-    const int32_t * toks = ((const int32_t *)(t_tokens->data));
-    const int64_t n_tokens = t_tokens->ne[0];
     const size_t n_cols = ((size_t)(pm->n_embd));
-    const size_t stride = ptlf_m7_packed_stride(n_cols);
-    const int64_t t0 = ((n_tokens * ith) / nth);
-    const int64_t t1 = ((n_tokens * (ith + 1)) / nth);
-    const int need_hmodes = ((pm->bpw_user > 0) && (pm->bpw_user <= 5));
-    uint16_t * scaled = (((pm->embd_scale_p16 != 0) && (t0 < t1)) ? ((uint16_t *)(malloc((n_cols * sizeof(uint16_t))))) : NULL);
-    for (int64_t t = t0; (t < t1); (++t)) {
-        uint8_t * base = (((uint8_t *)(dst->data)) + (((size_t)(t)) * stride));
-        const uint16_t * src_row = (pm->tok_embd + (((size_t)(toks[t])) * n_cols));
-        if (scaled) {
-            for (size_t c = 0; (c < n_cols); (++c)) {
-                scaled[c] = p16_mul(src_row[c], pm->embd_scale_p16);
-            }
-            src_row = scaled;
-        }
-        ptlf_m8_pack_tok_buf(base, src_row, n_cols, 1, need_hmodes);
-    }
-    free(scaled);
+    ptlf_embed_m7_core((uint8_t *)dst->data, pm->tok_embd, (const int32_t *)t_tokens->data,
+        t_tokens->ne[0], n_cols, ptlf_m7_packed_stride(n_cols), pm->bpw_user, pm->embd_scale_p16, ith, nth);
 }
 static inline struct ggml_tensor * ptlf_graph_embed_m7(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens) {
     size_t stride = ptlf_m7_packed_stride(((size_t)(pm->n_embd)));

@@ -178,12 +178,33 @@ Extraction "ptlf_extracted.ml"
   loader_pack_mode
   loader_swar2_guard
   loader_corr_pre_sh
+  loader_nb
+  loader_n_rows4
+  loader_n_panels16
+  loader_row_r_bias
+  loader_opt_bpw
+  loader_opt_kfrac_q8
+  loader_opt_diffusion_blk
+  loader_opt_oracle_refresh
   (* Verified forward-pass admission guards & accuracy/cost primitives *)
   ptlf_fwd_bpw_verified
   ptlf_fwd_verify_model
   ptlf_fwd_verify_layer
   ptlf_fwd_levels
   ptlf_fwd_dot_r_bias
+  ptlf_fwd_embed_need_hmodes
+  ptlf_fwd_embed_scale_elem
+  ptlf_fwd_rms_scale_from_sq
+  ptlf_fwd_gemm_sh_tot
+  ptlf_fwd_gemm_tile_rows
+  ptlf_fwd_glu_act
+  ptlf_fwd_attn_ctx_start
+  ptlf_fwd_layer_n_rot
+  ptlf_fwd_gqa_kv_head
+  ptlf_fwd_p16_key
+  ptlf_fwd_softmax_shift
+  ptlf_fwd_softmax_prob
+  ptlf_fwd_diffusion_n_draft
   (* Pure-PTLF16 training & polynomial-m7 optimizer state primitives *)
   P16_PI
   P16_TWOPI

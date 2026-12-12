@@ -125,8 +125,8 @@ let loader_funcs () : func list = [
     [("B", TI32); ("enable_corr", TI32); ("data", TPtr); ("gamma", TPtr);
      ("n_rows", TI64); ("n_cols", TI64); ("out", TPtr)] TVoid
     (fun b -> function [bb; enable_corr; data; gamma; n_rows; n_cols; out] ->
-      let nb = bin64 b B64Shr (bin64 b B64Add n_cols (c64 b 31)) (c64 b 5) in
-      let n_rows4 = bin64 b B64Shl (bin64 b B64Shr (bin64 b B64Add n_rows (c64 b 3)) (c64 b 2)) (c64 b 2) in
+      let nb = i32_to_i64z b (call b TI32 "ptlf_ext_loader_nb" [i64_to_i32 b n_cols]) in
+      let n_rows4 = i32_to_i64z b (call b TI32 "ptlf_ext_loader_n_rows4" [i64_to_i32 b n_rows]) in
       let k_pow2_slot = alloca b 4 in
       st b WI32 k_pow2_slot 0 (c32 b 0);
       let nb_pow2 = call b TI64 "ptlf_nb_pow2" [nb; k_pow2_slot] in
@@ -277,8 +277,7 @@ let loader_funcs () : func list = [
               st b WI16 (ptr_idx2 b w_rel blk_idx) 0 (c32 b 0)))
           (fun () ->
             let qw_max_u = bin b BU32Shr rw_max (c32 b 8) in
-            let qw_max   = bin b BSub qw_max_u (c32 b 64) in
-            let rbias = bin b BAdd (bin b BAdd (bin b BSub sr_r (c32 b ptlf_bias16)) (bin b BLsl qw_max (c32 b 8))) had_r_off in
+            let rbias = call b TI32 "ptlf_ext_loader_row_r_bias" [rw_max; sr_r; had_r_off] in
             st b WI32 (ptr_idx4 b row_r_bias r) 0 rbias;
             for_u64 b (c64 b 0) nb (c64 b 1) (fun bi ->
               let blk_idx = i32_to_i64z b (call b TI32 "ptlf_ext_repack_blk_idx"
@@ -384,7 +383,7 @@ let loader_funcs () : func list = [
 
       (* Direct m7 -> AMX/VNNI 16x32 panel packing straight from raw_i8 (zero q_u32 round-trip) *)
       if_then b (bin b BAnd use_amx_m7 (bin b BAnd has_work (bin64 b B64CmpNe raw_i8 (c64 b 0)))) (fun () ->
-        let n_panels16 = bin64 b B64Shr n_rows (c64 b 4) in
+        let n_panels16 = i32_to_i64z b (call b TI32 "ptlf_ext_loader_n_panels16" [i64_to_i32 b n_rows]) in
         st64 b out off_n_rows16 (bin64 b B64Shl n_panels16 (c64 b 4));
         let ab = call b TPtr "malloc" [bin64 b B64Shl (bin64 b B64Mul n_panels16 nb) (c64 b 9)] in
         let aw = call b TPtr "malloc" [bin64 b B64Shl (bin64 b B64Mul n_panels16 nb) (c64 b 6)] in
@@ -620,16 +619,14 @@ let loader_funcs () : func list = [
   (* 7. ptlf_opt_settings_for_causal *)
   def_fn "ptlf_opt_settings_for_causal" [("non_causal", TI32); ("out_opt", TPtr)] TVoid
     (fun b -> function [non_causal; out_opt] ->
-      st b WI32 out_opt 0 (c32 b 7);
-      st b WI32 out_opt 12 (c32 b 16);
-      if_else b (bin b BCmpNe non_causal (c32 b 0))
+      let nc_b = bin b BCmpNe non_causal (c32 b 0) in
+      st b WI32 out_opt 0 (call b TI32 "ptlf_ext_loader_opt_bpw" []);
+      st b WI32 out_opt 4 (call b TI32 "ptlf_ext_loader_opt_diffusion_blk" [nc_b]);
+      st b WI32 out_opt 8 (call b TI32 "ptlf_ext_loader_opt_oracle_refresh" [nc_b]);
+      st b WI32 out_opt 12 (call b TI32 "ptlf_ext_loader_opt_kfrac_q8" []);
+      if_else b nc_b
+        (fun () -> st b WI32 out_opt 16 (c32 b 0))
         (fun () ->
-          st b WI32 out_opt 4 (c32 b 0);
-          st b WI32 out_opt 8 (c32 b 0);
-          st b WI32 out_opt 16 (c32 b 0))
-        (fun () ->
-          st b WI32 out_opt 4 (c32 b 8);
-          st b WI32 out_opt 8 (call b TI32 "ptlf_ext_oracle_default_refresh" []);
           let stg = call b TI32 "ptlf_ext_ptlf_tg_enable_m3_stage" [] in
           st b WI32 out_opt 16 (bin b BCmpNe stg (c32 b 0)));
       term b TRetVoid | _ -> assert false);

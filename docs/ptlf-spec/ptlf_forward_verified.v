@@ -146,3 +146,248 @@ Qed.
 (* Default m7 (7 bpw) is less than half the memory bandwidth of F16. *)
 Theorem ptlf_fwd_m7_under_half_f16 : 2 * 7 < 16.
 Proof. lia. Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 4. Stage 2: Embedding & RMSNorm verified primitives                   *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_fwd_embed_need_hmodes (bpw_user : Z) : bool :=
+  andb (0 <? bpw_user) (bpw_user <=? 5).
+
+Theorem ptlf_fwd_embed_need_hmodes_spec : forall bpw_user,
+  ptlf_fwd_embed_need_hmodes bpw_user = true <-> 1 <= bpw_user <= 5.
+Proof.
+  intros bpw_user. unfold ptlf_fwd_embed_need_hmodes.
+  rewrite andb_true_iff, Z.ltb_lt, Z.leb_le. lia.
+Qed.
+
+Definition ptlf_fwd_embed_scale_elem (val embd_scale : Z) : Z :=
+  if embd_scale =? 0 then val else p16_mul_z val embd_scale.
+
+Theorem ptlf_fwd_embed_scale_zero_id : forall val,
+  ptlf_fwd_embed_scale_elem val 0 = val.
+Proof. intros. reflexivity. Qed.
+
+(* Verified RMSNorm inverse-RMS scale from Parseval squared norm.
+   Safely falls back to p16_rsqrt eps when n_elems <= 0 or sq = 0. *)
+Definition ptlf_fwd_rms_scale_from_sq (sq n_elems eps : Z) : Z :=
+  let eps16 := Z.land eps 65535 in
+  if orb (n_elems <=? 0) (sq =? 0) then
+    p16_rsqrt eps16
+  else
+    p16_rsqrt (p16_add_z (p16_div_z sq (p16_of_pos_int_z n_elems)) eps16).
+
+Theorem ptlf_fwd_rms_scale_zero_safe : forall sq n_elems eps,
+  (n_elems <= 0 \/ sq = 0) ->
+  ptlf_fwd_rms_scale_from_sq sq n_elems eps = p16_rsqrt (Z.land eps 65535).
+Proof.
+  intros sq n_elems eps [Hn | Hsq]; unfold ptlf_fwd_rms_scale_from_sq.
+  - assert (H : (n_elems <=? 0) = true) by (apply Z.leb_le; lia).
+    rewrite H. reflexivity.
+  - subst sq. rewrite Z.eqb_refl, orb_true_r. reflexivity.
+Qed.
+
+(* Binary power-of-2 block-diagonal Hadamard Parseval norm scaling:
+   every sub-block of size k in {1, 2, 4, 8, 16, 32} has H_k^T H_k = k * I_k,
+   so scaling each sub-block by (32 / k) gives exact Parseval factor 32
+   with zero tail leakage across arbitrary row lengths. *)
+Theorem ptlf_fwd_rms_parseval_block_diag : forall k,
+  (k = 1 \/ k = 2 \/ k = 4 \/ k = 8 \/ k = 16 \/ k = 32) ->
+  k * (32 / k) = 32.
+Proof.
+  intros k H.
+  destruct H as [-> | [-> | [-> | [-> | [-> | ->]]]]]; reflexivity.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 5. Stage 3: QKV & FFN GEMM verified primitives                        *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_fwd_gemm_sh_tot (bpw nb : Z) : Z :=
+  m_q8_chunk_shift bpw nb + 3.
+
+Theorem ptlf_fwd_gemm_sh_tot_range : forall bpw nb,
+  3 <= ptlf_fwd_gemm_sh_tot bpw nb <= 11.
+Proof.
+  intros bpw nb. unfold ptlf_fwd_gemm_sh_tot, m_q8_chunk_shift.
+  destruct (_ <=? 1); [lia|].
+  destruct (_ <=? 4); [lia|].
+  destruct (_ <=? 16); [lia|].
+  destruct (_ <=? 64); lia.
+Qed.
+
+Definition ptlf_fwd_gemm_tile_rows (rem : Z) : Z :=
+  if 16 <=? rem then 16
+  else if 4 <=? rem then 4
+  else if 1 <=? rem then 1
+  else 0.
+
+Theorem ptlf_fwd_gemm_tile_rows_progress : forall rem,
+  rem > 0 ->
+  1 <= ptlf_fwd_gemm_tile_rows rem <= rem.
+Proof.
+  intros rem H. unfold ptlf_fwd_gemm_tile_rows.
+  destruct (16 <=? rem) eqn:H16.
+  - apply Z.leb_le in H16. lia.
+  - destruct (4 <=? rem) eqn:H4.
+    + apply Z.leb_le in H4. lia.
+    + destruct (1 <=? rem) eqn:H1.
+      * apply Z.leb_le in H1. lia.
+      * apply Z.leb_gt in H1. lia.
+Qed.
+
+Definition ptlf_fwd_glu_act (use_geglu gate up : Z) : Z :=
+  if use_geglu =? 0 then p16_swiglu_z gate up else p16_geglu_z gate up.
+
+Theorem ptlf_fwd_glu_act_zero_up : forall use_geglu gate,
+  ptlf_fwd_glu_act use_geglu gate 0 = 0.
+Proof.
+  intros ug g. unfold ptlf_fwd_glu_act, p16_swiglu_z, p16_geglu_z, p16_mul_z.
+  destruct (ug =? 0); simpl;
+  destruct (_ =? 0); reflexivity.
+Qed.
+
+Theorem ptlf_fwd_qkv_total_rows : forall n_q n_k n_v,
+  n_q > 0 -> n_k > 0 -> n_v > 0 ->
+  n_q + n_k + n_v > n_q /\ n_q + n_k + n_v > n_k /\ n_q + n_k + n_v > n_v.
+Proof. lia. Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 6. Stage 4: RoPE, Attention & Radix KV verified primitives            *)
+(* --------------------------------------------------------------------- *)
+
+Definition ptlf_fwd_attn_ctx_start (non_causal : bool) (bpos n_swa : Z) : Z :=
+  if non_causal then 0
+  else if andb (0 <? n_swa) (n_swa <=? bpos) then bpos - n_swa + 1
+  else 0.
+
+Theorem ptlf_fwd_attn_ctx_start_nonneg : forall nc bpos n_swa,
+  0 <= ptlf_fwd_attn_ctx_start nc bpos n_swa.
+Proof.
+  intros [|] bpos n_swa; unfold ptlf_fwd_attn_ctx_start; [lia|].
+  destruct (0 <? n_swa) eqn:H1; simpl; [|lia].
+  destruct (n_swa <=? bpos) eqn:H2; simpl; [|lia].
+  apply Z.ltb_lt in H1; apply Z.leb_le in H2; lia.
+Qed.
+
+Theorem ptlf_fwd_attn_ctx_start_le_bpos : forall nc bpos n_swa,
+  0 <= bpos ->
+  ptlf_fwd_attn_ctx_start nc bpos n_swa <= bpos.
+Proof.
+  intros [|] bpos n_swa Hb; unfold ptlf_fwd_attn_ctx_start; [lia|].
+  destruct (0 <? n_swa) eqn:H1; simpl; [|lia].
+  destruct (n_swa <=? bpos) eqn:H2; simpl; [|lia].
+  apply Z.ltb_lt in H1; apply Z.leb_le in H2; lia.
+Qed.
+
+Theorem ptlf_fwd_attn_ctx_window_bound : forall bpos n_swa,
+  0 < n_swa -> 0 <= bpos ->
+  bpos - ptlf_fwd_attn_ctx_start false bpos n_swa + 1 <= n_swa.
+Proof.
+  intros bpos n_swa Hw Hb. unfold ptlf_fwd_attn_ctx_start.
+  assert (H1 : (0 <? n_swa) = true) by (apply Z.ltb_lt; lia).
+  rewrite H1; simpl. destruct (n_swa <=? bpos) eqn:H2.
+  - apply Z.leb_le in H2. lia.
+  - apply Z.leb_gt in H2. lia.
+Qed.
+
+Definition ptlf_fwd_layer_n_rot (has_rope n_rot head_dim : Z) : Z :=
+  if has_rope =? 0 then 0
+  else if andb (0 <? n_rot) (n_rot <=? head_dim) then n_rot
+  else head_dim.
+
+Theorem ptlf_fwd_layer_n_rot_nope : forall n_rot head_dim,
+  ptlf_fwd_layer_n_rot 0 n_rot head_dim = 0.
+Proof. intros. reflexivity. Qed.
+
+Theorem ptlf_fwd_layer_n_rot_bounds : forall has_rope n_rot head_dim,
+  0 <= head_dim ->
+  0 <= ptlf_fwd_layer_n_rot has_rope n_rot head_dim <= head_dim.
+Proof.
+  intros hr nr hd Hhd. unfold ptlf_fwd_layer_n_rot.
+  destruct (hr =? 0); [lia|].
+  destruct (0 <? nr) eqn:H1; simpl; [|lia].
+  destruct (nr <=? hd) eqn:H2; simpl; [|lia].
+  apply Z.ltb_lt in H1; apply Z.leb_le in H2; lia.
+Qed.
+
+Definition ptlf_fwd_gqa_kv_head (h n_head n_head_kv : Z) : Z :=
+  if orb (n_head_kv <=? 0) (n_head <=? 0) then 0
+  else
+    let grp := n_head / n_head_kv in
+    if grp <=? 0 then 0 else h / grp.
+
+Theorem ptlf_fwd_gqa_kv_head_in_range : forall h n_head n_head_kv,
+  0 < n_head_kv ->
+  n_head_kv <= n_head ->
+  Z.modulo n_head n_head_kv = 0 ->
+  0 <= h < n_head ->
+  0 <= ptlf_fwd_gqa_kv_head h n_head n_head_kv < n_head_kv.
+Proof.
+  intros h nh nhk Hpos Hle Hmod Hh.
+  unfold ptlf_fwd_gqa_kv_head.
+  assert (H1 : (nhk <=? 0) = false) by (apply Z.leb_gt; lia).
+  assert (H2 : (nh <=? 0) = false) by (apply Z.leb_gt; lia).
+  rewrite H1, H2; simpl.
+  assert (Hdiv : nh = nhk * (nh / nhk)).
+  { pose proof (Z.div_mod nh nhk ltac:(lia)) as Hdm. lia. }
+  assert (Hgrp : nh / nhk > 0) by nia.
+  assert (H3 : (nh / nhk <=? 0) = false) by (apply Z.leb_gt; lia).
+  rewrite H3.
+  split.
+  - apply Z.div_pos; lia.
+  - apply Z.div_lt_upper_bound; nia.
+Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 7. Stage 5: Softmax, LM-head Oracle & Diffusion verified primitives   *)
+(* --------------------------------------------------------------------- *)
+
+(* Sign-magnitude monotonic integer key for PTLF16 max-reduction in softmax. *)
+Definition ptlf_fwd_p16_key (v : Z) : Z :=
+  let r := Z.land v 32767 in
+  if (Z.land v 32768 =? 0) then r else - r.
+
+Theorem ptlf_fwd_p16_key_zero : ptlf_fwd_p16_key 0 = 0.
+Proof. reflexivity. Qed.
+
+Theorem ptlf_fwd_p16_key_range : forall v,
+  -32767 <= ptlf_fwd_p16_key v <= 32767.
+Proof.
+  intros v. unfold ptlf_fwd_p16_key.
+  assert (Hr : 0 <= Z.land v 32767 <= 32767).
+  { split.
+    - apply Z.land_nonneg. right. lia.
+    - change 32767 with (Z.ones 15).
+      rewrite Z.land_ones by lia.
+      pose proof (Z.mod_pos_bound v (2 ^ 15) ltac:(lia)) as Hm.
+      change (2 ^ 15) with 32768 in *.
+      change (Z.ones 15) with 32767 in *.
+      lia. }
+  destruct (Z.land v 32768 =? 0); lia.
+Qed.
+
+(* Max-shifted softmax logit: score - max_score <= 0 prevents exp overflow. *)
+Definition ptlf_fwd_softmax_shift (score max_score : Z) : Z :=
+  p16_sub_z score max_score.
+
+Definition ptlf_fwd_softmax_prob (e sum_e : Z) : Z :=
+  if sum_e =? 0 then 0 else p16_div_z e sum_e.
+
+Theorem ptlf_fwd_softmax_prob_zero_safe : forall e,
+  ptlf_fwd_softmax_prob e 0 = 0.
+Proof. intros. reflexivity. Qed.
+
+(* Causal diffusion draft-token count for block size B >= 1. *)
+Definition ptlf_fwd_diffusion_n_draft (blk_size : Z) : Z :=
+  if blk_size <=? 1 then 0 else blk_size - 1.
+
+Theorem ptlf_fwd_diffusion_n_draft_bounds : forall blk_size,
+  0 <= ptlf_fwd_diffusion_n_draft blk_size /\
+  (blk_size >= 1 -> ptlf_fwd_diffusion_n_draft blk_size < blk_size).
+Proof.
+  intros b. unfold ptlf_fwd_diffusion_n_draft.
+  destruct (b <=? 1) eqn:Hb.
+  - apply Z.leb_le in Hb. lia.
+  - apply Z.leb_gt in Hb. lia.
+Qed.

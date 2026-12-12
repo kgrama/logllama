@@ -159,7 +159,7 @@ let ffn_funcs () : func list = [
               (fun () -> mov b hsum (call b TI32 "ptlf_q8_row1_poly_i16_simd" [bpw; qp; wrp; bstr; base; xrel; nb; sh_chunk]))
               (fun () -> mov b hsum (call b TI32 "ptlf_q8_row1_poly_i8_simd" [bpw; qp; wrp; bstr; m8_tok_i8 b base nb; xrel; nb; sh_chunk])));
         let wrb = ld b WI32 (ptr_idx4 b (ld b WI64 w off_row_r_bias) rr) 0 in
-        let r_bias = bin b BAdd (bin b BAdd wrb r_sT_off) (bin b BAdd r_srms_off (bin b BLsl tok_q (c32 b 8))) in
+        let r_bias = call b TI32 "ptlf_ext_ptlf_fwd_dot_r_bias" [wrb; r_sT_off; r_srms_off; tok_q] in
         let v = vreg b TI32 in
         mov b v (call b TI32 "ptlf_m_q8_encode_hsum" [hsum; r_bias; bin b BAdd sh_chunk (c32 b 3)]);
         if_then b (bin64 b B64CmpNe (ld b WI64 w off_corr_i8) (c64 b 0)) (fun () ->

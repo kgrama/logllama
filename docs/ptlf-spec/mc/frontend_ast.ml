@@ -253,7 +253,7 @@ let extract_params (e : expression) : string list * expression =
         | _ -> failwith "unsupported function parameter"
       ) params ([], body) in
       go (acc @ pnames) body'
-    | Pexp_function (params, None, Pfunction_cases ([ { pc_lhs = pat; pc_guard = None; pc_rhs = body } ], _, _)) ->
+    | Pexp_function (params, None, Pfunction_cases (cases, loc, _)) ->
       let (pnames, body') = List.fold_right (fun p (ns, b) ->
         match p.pparam_desc with
         | Pparam_val (Nolabel, None, { ppat_desc = Ppat_var { txt = n; _ }; _ }) ->
@@ -265,7 +265,27 @@ let extract_params (e : expression) : string list * expression =
           let vn = Printf.sprintf "_arg%d" !idx in
           (vn :: ns, wrap_pat_let vn p' b)
         | _ -> failwith "unsupported function parameter"
-      ) params ([], wrap_pat_let "_pc" pat body) in
+      ) params ([],
+        match cases with
+        | [ { pc_lhs = pat; pc_guard = None; pc_rhs = body } ] ->
+          wrap_pat_let "_pc" pat body
+        | [ { pc_lhs = { ppat_desc = Ppat_construct ({ txt = Longident.Lident "true"; _ }, None); _ }; pc_guard = None; pc_rhs = et };
+            { pc_lhs = { ppat_desc = Ppat_construct ({ txt = Longident.Lident "false"; _ }, None); _ }; pc_guard = None; pc_rhs = ef } ] ->
+          let scr = { pexp_desc = Pexp_ident { txt = Longident.Lident "_pc"; loc };
+                      pexp_loc = loc; pexp_loc_stack = []; pexp_attributes = [] } in
+          { pexp_desc = Pexp_ifthenelse (scr, et, Some ef);
+            pexp_loc = loc; pexp_loc_stack = []; pexp_attributes = [] }
+        | [ { pc_lhs = { ppat_desc = Ppat_construct ({ txt = Longident.Lident "false"; _ }, None); _ }; pc_guard = None; pc_rhs = ef };
+            { pc_lhs = { ppat_desc = Ppat_construct ({ txt = Longident.Lident "true"; _ }, None); _ }; pc_guard = None; pc_rhs = et } ] ->
+          let scr = { pexp_desc = Pexp_ident { txt = Longident.Lident "_pc"; loc };
+                      pexp_loc = loc; pexp_loc_stack = []; pexp_attributes = [] } in
+          { pexp_desc = Pexp_ifthenelse (scr, et, Some ef);
+            pexp_loc = loc; pexp_loc_stack = []; pexp_attributes = [] }
+        | _ ->
+          let scr = { pexp_desc = Pexp_ident { txt = Longident.Lident "_pc"; loc };
+                      pexp_loc = loc; pexp_loc_stack = []; pexp_attributes = [] } in
+          { pexp_desc = Pexp_match (scr, cases);
+            pexp_loc = loc; pexp_loc_stack = []; pexp_attributes = [] }) in
       (acc @ pnames @ ["_pc"], body')
     | _ -> (acc, cur)
   in
