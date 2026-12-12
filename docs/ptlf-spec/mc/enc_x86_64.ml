@@ -3557,13 +3557,12 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     cmp_r64_imm32 a r15 32;
     jcc_lbl a 0x85 l_len_lt32;
     (* Fast AVX2 mirror_sign32_p16 for len == 32: XOR 0x8000 where mask bit=1 and (c & 0x7FFF) != 0 *)
-    (* mask = 0x87777748: lo16 = 0x7748, hi16 = 0x8777 *)
+    (* mask = 2272753800 = 0x87777888: lo16 = 0x7888, hi16 = 0x8777 *)
     vmovdqu_load a 0 ~base:rcx ~disp:0;
     vmovdqu_load a 1 ~base:rcx ~disp:32;
     mov_r32_imm32 a rax 0x7fff7fff;
     vmovd_xmm_r32 a 4 rax; vpbroadcastd a 4 4; (* ymm4 = 0x7FFF *)
     vpxor a 5 5 5;
-    (* Build sign-flip mask for lo16 (0x7748): bits 3,6,8,9,10,12,13,14 -> build on stack [rsp+64..127] *)
     let mk_word_mask m16 disp =
       let w0 = ref 0L and w1 = ref 0L and w2 = ref 0L and w3 = ref 0L in
       for i = 0 to 15 do
@@ -3581,7 +3580,7 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
       mov_r64_imm64 a rax !w2; mov_mem_r64 a ~base:rsp ~disp:(disp + 16) rax;
       mov_r64_imm64 a rax !w3; mov_mem_r64 a ~base:rsp ~disp:(disp + 24) rax
     in
-    mk_word_mask 0x7748 64;
+    mk_word_mask 0x7888 64;
     mk_word_mask 0x8777 96;
     vmovdqu_load a 2 ~base:rsp ~disp:64;
     vmovdqu_load a 3 ~base:rsp ~disp:96;
