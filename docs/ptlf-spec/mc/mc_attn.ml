@@ -78,7 +78,31 @@ let attn_funcs () : func list = [
                 st b WI16 (ptr_idx2 b phd j) 0 r0;
                 st b WI16 (ptr_idx2 b phd jh) 0 r1)))
         (fun () ->
-          ignore (call b TVoid "vk_rope" [phd; angles; phx; n_rot64]));
+          if_else b (bin b BCmpLe half (c32 b 128))
+            (fun () ->
+              let xe = alloca b 256 and xo = alloca b 256 in
+              let xc = alloca b 256 and xs = alloca b 256 in
+              let yc = alloca b 256 and ys = alloca b 256 in
+              let re = alloca b 256 and ro = alloca b 256 in
+              for_u64 b (c64 b 0) half64 (c64 b 1) (fun j ->
+                let j2 = bin64 b B64Shl j (c64 b 1) in
+                st b WI16 (ptr_idx2 b xe j) 0 (ld b WU16 (ptr_idx2 b phx j2) 0);
+                st b WI16 (ptr_idx2 b xo j) 0 (ld b WU16 (ptr_idx2 b phx (bin64 b B64Add j2 (c64 b 1))) 0));
+              ignore (call b TVoid "ptlf_p16_mul_vec" [xc; xe; ang_c; half64]);
+              ignore (call b TVoid "ptlf_p16_mul_vec" [ys; xo; ang_s; half64]);
+              ignore (call b TVoid "ptlf_p16_mul_vec" [xs; xe; ang_s; half64]);
+              ignore (call b TVoid "ptlf_p16_mul_vec" [yc; xo; ang_c; half64]);
+              ignore (call b TVoid "ptlf_p16_sub_vec" [re; xc; ys; half64]);
+              ignore (call b TVoid "ptlf_p16_add_vec" [ro; xs; yc; half64]);
+              for_u64 b (c64 b 0) half64 (c64 b 1) (fun j ->
+                let j2 = bin64 b B64Shl j (c64 b 1) in
+                st b WI16 (ptr_idx2 b phd j2) 0 (ld b WU16 (ptr_idx2 b re j) 0);
+                st b WI16 (ptr_idx2 b phd (bin64 b B64Add j2 (c64 b 1))) 0 (ld b WU16 (ptr_idx2 b ro j) 0));
+              if_then b (bin b BCmpNe (bin b BAnd n_rot (c32 b 1)) (c32 b 0)) (fun () ->
+                let last = bin64 b B64Sub n_rot64 (c64 b 1) in
+                st b WI16 (ptr_idx2 b phd last) 0 (ld b WU16 (ptr_idx2 b phx last) 0)))
+            (fun () ->
+              ignore (call b TVoid "vk_rope" [phd; angles; phx; n_rot64])));
       if_then b (bin b BCmpLt n_rot hd) (fun () ->
         let tail = bin64 b B64Shl (bin64 b B64Sub hd64 n_rot64) (c64 b 1) in
         ignore (call b TPtr "memcpy" [ptr_idx2 b phd n_rot64; ptr_idx2 b phx n_rot64; tail]));
@@ -372,7 +396,7 @@ let attn_funcs () : func list = [
         st b WI16 (ptr_idx2 b scores c) 0 sc);
       if_else b (bin64 b B64CmpNe attn_sinks (c64 b 0))
         (fun () -> ignore (call b TVoid "ptlf_softmax_with_sink" [probs; scores; n_ctx; ld b WU16 (ptr_idx2 b attn_sinks h64) 0]))
-        (fun () -> ignore (call b TVoid "vk_softmax" [probs; scores; n_ctx]));
+        (fun () -> ignore (call b TVoid "ptlf_p16_softmax_vec" [probs; scores; n_ctx]));
       let sh_v = call b TI32 "ptlf_ext_ptlf_attn_sh_v" [i64_to_i32 b n_ctx] in
       let out_h = ptr_idx2 b dst q_off in
       let hd_aligned = bin64 b B64CmpEq (bin64 b B64And hd64 (c64 b 31)) (c64 b 0) in

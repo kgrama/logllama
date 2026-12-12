@@ -333,10 +333,20 @@ let simd_funcs () : func list = [
 
   def_fn "ptlf_p16_softmax_vec" [("dst", TPtr); ("x", TPtr); ("n", TI64)] TVoid (fun b -> function [dst; x; n] ->
     if_then b (bin64 b B64CmpNe n (c64 b 0)) (fun () ->
+      let p16_key v =
+        let r = bin b BAnd v (c32 b 0x7FFF) in
+        let k = vreg b TI32 in
+        if_else b (bin b BCmpNe (bin b BAnd v (c32 b 0x8000)) (c32 b 0))
+          (fun () -> mov b k (unop b UNeg r))
+          (fun () -> mov b k r);
+        k
+      in
       let mx = vreg b TI32 in mov b mx (ld b WU16 x 0);
+      let mx_k = vreg b TI32 in mov b mx_k (p16_key mx);
       for_u64 b (c64 b 1) n (c64 b 1) (fun i ->
         let xi = ld b WU16 (ptr_idx2 b x i) 0 in
-        if_then b (call b TI32 "p16_le_signed" [mx; xi]) (fun () -> mov b mx xi));
+        let xk = p16_key xi in
+        if_then b (bin b BCmpGe xk mx_k) (fun () -> mov b mx xi; mov b mx_k xk));
       let vmx = v16_set1 b mx in
       let lanes = v16_lanes b in
       let i = vreg b TI64 in mov b i (c64 b 0);
