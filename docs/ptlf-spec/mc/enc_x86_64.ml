@@ -2890,7 +2890,53 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     add_r32_imm32 a rdx 21; (* 30 + sh_tot - 9 *)
     mov_r32_imm32 a rcx 8388607;
     bind_lbl a l_call;
-    call_sym a "ptlf_ext_m_q8_encode_norm_r";
+    (* Inlined ptlf_ext_m_q8_encode_norm_r(neg=edi, r_bias=esi, bexp=edx, s_norm=ecx) -> eax *)
+    let l_lo = fresh_lbl a in
+    let l_pos = fresh_lbl a in
+    test_r32_r32 a rcx rcx;
+    jcc_lbl a 0x8E l_zero;
+    xor_r32_r32 a r8 r8;
+    cmp_r32_imm32 a rcx 7714527;
+    jcc_lbl a 0x8C l_lo;
+    mov_r32_imm32 a r8 256;
+    add_r32_imm32 a rcx 32;
+    sar_r32_imm8 a rcx 6;
+    mov_r32_imm32 a r9 2227;
+    imul_r32_r32 a rcx r9;
+    add_r32_imm32 a rcx 32;
+    sar_r32_imm8 a rcx 6;
+    bind_lbl a l_lo;
+    add_r32_imm32 a rcx 1024;
+    sar_r32_imm8 a rcx 11;
+    sub_r32_imm32 a rcx 2046;
+    sar_r32_imm8 a rcx 2;
+    xor_r32_r32 a r9 r9;
+    test_r32_r32 a rcx rcx;
+    cmovcc_r32 a 0x48 rcx r9;
+    mov_r32_imm32 a r9 429;
+    cmp_r32_imm32 a rcx 429;
+    cmovcc_r32 a 0x4F rcx r9;
+    lea_r64_sym a r10 ".L_ptlf_ext_tbl_p16_k_lut_vals";
+    mov_r32_indexed4 a rax ~base:r10 ~idx:rcx;
+    mov_r32_imm32 a r9 298180;
+    imul_r32_r32 a rdx r9;
+    add_r32_imm32 a rdx 512;
+    sar_r32_imm8 a rdx 10;
+    add_r32_r32 a rax rsi;
+    add_r32_r32 a rax r8;
+    add_r32_r32 a rax rdx;
+    add_r32_imm32 a rax 16384;
+    mov_r32_imm32 a r9 1;
+    cmp_r32_imm32 a rax 1;
+    cmovcc_r32 a 0x4C rax r9;
+    mov_r32_imm32 a r9 32767;
+    cmp_r32_imm32 a rax 32767;
+    cmovcc_r32 a 0x4F rax r9;
+    test_r32_r32 a rdi rdi;
+    jcc_lbl a 0x84 l_pos;
+    mov_r32_imm32 a r9 32768;
+    or_r32_r32 a rax r9;
+    bind_lbl a l_pos;
     ret a;
     bind_lbl a l_zero;
     xor_r32_r32 a rax rax;

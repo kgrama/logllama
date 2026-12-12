@@ -921,6 +921,7 @@ let ffn_funcs () : func list = [
               (fun () ->
                 let t_nz = alloca b 32 and t_q256 = alloca b 64 and t_rsm = alloca b 64 in
                 let hg = alloca b 1024 and hu = alloca b 1024 in
+                let g16 = alloca b 32 and u16 = alloca b 32 in
                 for_u64 b (c64 b 0) t_amx_end (c64 b 16) (fun t ->
                   ignore (call b TVoid "ptlf_amx_pack_act16" [a_u8; a_rel16; t_nz; t_q256; t_rsm; x_buf; stride; s_rms; has_srms; nb; t]);
                   for_u64 b r r_amx_end (c64 b 16) (fun rr ->
@@ -956,7 +957,14 @@ let ffn_funcs () : func list = [
                             if_then b (bin b BCmpNe r_sTu (c32 b 0)) (fun () ->
                               mov b uv (call b TI32 "ptlf_m_q8_encode_hsum" [ld b WI32 (ptr_idx4 b hur n) 0; bin b BAdd (ld b WI32 (ptr_idx4 b rrb_u r_row) 0) bu; sh_tot_u]);
                               if_then b has_cu (fun () -> mov b uv (call b TI32 "p16_add" [uv; call b TI32 "ptlf_corr_row_p16" [wu; r_row; off_sTu; rsm_off; hxi; hxs]])));
-                            st b WI16 (ptr_idx2 b dst_m n) 0 (emit_glu_act b use_geglu gv uv)))
+                            st b WI16 (ptr_idx2 b g16 n) 0 gv;
+                            st b WI16 (ptr_idx2 b u16 n) 0 uv);
+                          if_else b (bin b BCmpNe use_geglu (c32 b 0))
+                            (fun () ->
+                              for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun n ->
+                                st b WI16 (ptr_idx2 b dst_m n) 0 (call b TI32 "p16_geglu" [ld b WU16 (ptr_idx2 b g16 n) 0; ld b WU16 (ptr_idx2 b u16 n) 0])))
+                            (fun () ->
+                              callv b "ptlf_p16_swiglu_vec" [dst_m; g16; u16; c64 b 16]))
                         (fun () ->
                           let zv = emit_glu_act b use_geglu (c32 b 0) (c32 b 0) in
                           for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun n -> st b WI16 (ptr_idx2 b dst_m n) 0 zv))))))
@@ -970,6 +978,7 @@ let ffn_funcs () : func list = [
               (fun () ->
                 let nz_p = alloca b 4 and q256_p = alloca b 4 and rsm_p = alloca b 4 in
                 let hg = alloca b 64 and hu = alloca b 64 in
+                let g16 = alloca b 32 and u16 = alloca b 32 in
                 for_u64 b t_amx_end n_tokens (c64 b 1) (fun tt ->
                   ignore (call b TVoid "ptlf_amx_pack_act1" [a1_u8; a1_rel; nz_p; q256_p; rsm_p; x_buf; stride; s_rms; has_srms; nb; tt]);
                   if_else b (bin b BCmpNe (ld b WU16 nz_p 0) (c32 b 0))
@@ -1000,7 +1009,14 @@ let ffn_funcs () : func list = [
                           if_then b (bin b BCmpNe r_sTu (c32 b 0)) (fun () ->
                             mov b uv (call b TI32 "ptlf_m_q8_encode_hsum" [ld b WI32 (ptr_idx4 b hu n) 0; bin b BAdd (ld b WI32 (ptr_idx4 b rrb_u r_row) 0) bu; sh_tot_u]);
                             if_then b has_cu (fun () -> mov b uv (call b TI32 "p16_add" [uv; call b TI32 "ptlf_corr_row_p16" [wu; r_row; off_sTu; rsm_off; hxi; hxs]])));
-                          st b WI16 (ptr_idx2 b dst_m n) 0 (emit_glu_act b use_geglu gv uv))))
+                          st b WI16 (ptr_idx2 b g16 n) 0 gv;
+                          st b WI16 (ptr_idx2 b u16 n) 0 uv);
+                        if_else b (bin b BCmpNe use_geglu (c32 b 0))
+                          (fun () ->
+                            for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun n ->
+                              st b WI16 (ptr_idx2 b dst_m n) 0 (call b TI32 "p16_geglu" [ld b WU16 (ptr_idx2 b g16 n) 0; ld b WU16 (ptr_idx2 b u16 n) 0])))
+                          (fun () ->
+                            callv b "ptlf_p16_swiglu_vec" [dst_m; g16; u16; c64 b 16])))
                     (fun () ->
                       let zv = emit_glu_act b use_geglu (c32 b 0) (c32 b 0) in
                       let dst_m = ptr_idx2 b dst_p16 (bin64 b B64Add (bin64 b B64Mul tt n_rows) r) in

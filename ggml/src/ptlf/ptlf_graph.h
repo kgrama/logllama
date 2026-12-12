@@ -671,7 +671,7 @@ static inline void ptlf_graph_embed_m7_op(struct ggml_tensor * dst, const struct
 static inline struct ggml_tensor * ptlf_graph_embed_m7(struct ggml_context * ctx, ptlf_packed_model_t * pm, struct ggml_tensor * t_tokens, int64_t n_tokens) {
     size_t stride = ptlf_m7_packed_stride(((size_t)(pm->n_embd)));
     struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ((int64_t)(stride)), n_tokens);
-    return ggml_map_custom2(ctx, shape, t_tokens, ptlf_graph_embed_m7_op, GGML_N_TASKS_MAX, pm);
+    return ggml_map_custom2(ctx, shape, t_tokens, ptlf_graph_embed_m7_op, n_tokens <= 1 ? 1 : GGML_N_TASKS_MAX, pm);
 }
 // Graph Op 2: RMS scale directly on rotated m9 via single-pass q8-style Parseval dot
 #ifdef __cplusplus
@@ -688,7 +688,7 @@ static inline void ptlf_graph_rms_scale_m7_op(struct ggml_tensor * dst, const st
 }
 static inline struct ggml_tensor * ptlf_graph_rms_scale_m7(struct ggml_context * ctx, struct ggml_tensor * x_m7, ptlf_rmsnorm_args_t * args) {
     struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_PTLF16, 1, x_m7->ne[1]);
-    return ggml_map_custom2(ctx, shape, x_m7, ptlf_graph_rms_scale_m7_op, GGML_N_TASKS_MAX, args);
+    return ggml_map_custom2(ctx, shape, x_m7, ptlf_graph_rms_scale_m7_op, x_m7->ne[1] <= 1 ? 1 : GGML_N_TASKS_MAX, args);
 }
 // Graph Op 3: Pack 2D PTLF16 activations into rotated m8/m7 + pre-aligned relative scales
 static inline void ptlf_graph_pack_m7_op(struct ggml_tensor * dst, const struct ggml_tensor * shape, const struct ggml_tensor * x, int ith, int nth, void * userdata) {
@@ -711,7 +711,7 @@ static inline struct ggml_tensor * ptlf_graph_pack_m7_ex(struct ggml_context * c
     size_t stride = ptlf_m7_packed_stride(((size_t)(x->ne[0])));
     struct ggml_tensor * shape = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, ((int64_t)(stride)), x->ne[1]);
     const int flags = ((do_rot ? 1 : 0) | (need_hmodes ? 0 : 2));
-    return ggml_map_custom2(ctx, shape, x, ptlf_graph_pack_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(flags)))));
+    return ggml_map_custom2(ctx, shape, x, ptlf_graph_pack_m7_op, x->ne[1] <= 1 ? 1 : GGML_N_TASKS_MAX, ((void *)(((intptr_t)(flags)))));
 }
 static inline struct ggml_tensor * ptlf_graph_pack_m7(struct ggml_context * ctx, struct ggml_tensor * x) {
     return ptlf_graph_pack_m7_ex(ctx, x, 1, 1);
@@ -874,7 +874,7 @@ static inline void ptlf_graph_res_add_m7_op(struct ggml_tensor * dst, const stru
 }
 static inline struct ggml_tensor * ptlf_graph_res_add_m7_ex(struct ggml_context * ctx, struct ggml_tensor * x_m7, struct ggml_tensor * delta_p16, int do_rot, int need_hmodes) {
     const int flags = ((do_rot ? 1 : 0) | (need_hmodes ? 0 : 2));
-    return ggml_map_custom2(ctx, x_m7, delta_p16, ptlf_graph_res_add_m7_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(flags)))));
+    return ggml_map_custom2(ctx, x_m7, delta_p16, ptlf_graph_res_add_m7_op, delta_p16->ne[1] <= 1 ? 1 : GGML_N_TASKS_MAX, ((void *)(((intptr_t)(flags)))));
 }
 static inline struct ggml_tensor * ptlf_graph_res_add_m7(struct ggml_context * ctx, struct ggml_tensor * x_m7, struct ggml_tensor * delta_p16) {
     return ptlf_graph_res_add_m7_ex(ctx, x_m7, delta_p16, 1, 1);
@@ -1036,11 +1036,11 @@ static inline void ptlf_graph_rope_qk_pos_op(struct ggml_tensor * dst, const str
 static inline struct ggml_tensor * ptlf_graph_rope_qk_pos(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * qkv_flat, struct ggml_tensor * t_pos, int64_t n_tokens) {
     const int64_t n_qk = (int64_t)ly->wq.n_rows + (int64_t)ly->wk.n_rows;
     struct ggml_tensor * shape = ggml_new_tensor_1d(ctx, GGML_TYPE_PTLF16, n_qk * n_tokens);
-    return ggml_map_custom3(ctx, shape, qkv_flat, t_pos, ptlf_graph_rope_qk_pos_op, GGML_N_TASKS_MAX, ly);
+    return ggml_map_custom3(ctx, shape, qkv_flat, t_pos, ptlf_graph_rope_qk_pos_op, n_tokens <= 1 ? 1 : GGML_N_TASKS_MAX, ly);
 }
 static inline struct ggml_tensor * ptlf_graph_rope_pos(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * t_pos, const ptlf_rope_args_t * args) {
     ptlf_graph_check(x);
-    return ggml_map_custom2(ctx, x, t_pos, ptlf_graph_rope_pos_op, GGML_N_TASKS_MAX, ((void *)(((intptr_t)(args)))));
+    return ggml_map_custom2(ctx, x, t_pos, ptlf_graph_rope_pos_op, x->ne[1] <= 1 ? 1 : GGML_N_TASKS_MAX, ((void *)(((intptr_t)(args)))));
 }
 /* ptlf_p16_gt defined in ELF64 .o */
 /* ptlf_softmax_with_sink defined in ELF64 .o */
@@ -1079,7 +1079,7 @@ static inline void ptlf_graph_radix_attn_op(struct ggml_tensor * dst, const stru
         ly->n_head, ly->n_head_kv, ly->head_dim, ly->attn_scale, ly->non_causal, ly->attn_sinks, ly->kv_heads, ith, nth);
 }
 static inline struct ggml_tensor * ptlf_graph_radix_attn_with_sync(struct ggml_context * ctx, ptlf_packed_layer_t * ly, struct ggml_tensor * q_rope, struct ggml_tensor * k_rope, struct ggml_tensor * v, struct ggml_tensor * t_tokens, struct ggml_tensor * * out_kv_sync) {
-    struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_radix_kv_push_op, GGML_N_TASKS_MAX, ly);
+    struct ggml_tensor * kv_sync = ggml_map_custom3(ctx, k_rope, v, t_tokens, ptlf_graph_radix_kv_push_op, t_tokens->ne[0] <= 1 ? 1 : GGML_N_TASKS_MAX, ly);
     if (out_kv_sync) {
         (*out_kv_sync) = kv_sync;
     }

@@ -205,9 +205,13 @@ let emit_elf64
       | SecRodata -> shndx_rodata
       | SecBss    -> shndx_bss
     in
+    let st_other =
+      if s.s_bind = BindGlobal && s.s_sec = SecText && s.s_type = TypeFunc then 3 (* STV_PROTECTED *)
+      else 0 (* STV_DEFAULT *)
+    in
     put_u32 symtab_buf st_name;
     put_u8  symtab_buf st_info;
-    put_u8  symtab_buf 0; (* st_other = STV_DEFAULT *)
+    put_u8  symtab_buf st_other;
     put_u16 symtab_buf st_shndx;
     put_u64_int symtab_buf s.s_value;
     put_u64_int symtab_buf s.s_size
