@@ -8,7 +8,7 @@
 (* ===================================================================== *)
 
 From Stdlib Require Import ZArith List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
-From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_log_lut ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost ptlf_stateless_train ptlf_oracle.
+From PTLF Require Import ptlf_amx_epilogue ptlf16 ptlf_ops ptlf_mformats ptlf_kernels ptlf_loader ptlf_log_lut ptlf_pure_log ptlf_simd_isa ptlf_isa_amx ptlf_isa_neon_adv ptlf_lmhead_tg ptlf_train ptlf_radix_kv_altup ptlf_isa_m2_bitnet ptlf_swar_guard ptlf_infer_cost ptlf_train_cost ptlf_stateless_train ptlf_oracle ptlf_forward_verified.
 
 Extraction Language OCaml.
 
@@ -178,6 +178,12 @@ Extraction "ptlf_extracted.ml"
   loader_pack_mode
   loader_swar2_guard
   loader_corr_pre_sh
+  (* Verified forward-pass admission guards & accuracy/cost primitives *)
+  ptlf_fwd_bpw_verified
+  ptlf_fwd_verify_model
+  ptlf_fwd_verify_layer
+  ptlf_fwd_levels
+  ptlf_fwd_dot_r_bias
   (* Pure-PTLF16 training & polynomial-m7 optimizer state primitives *)
   P16_PI
   P16_TWOPI

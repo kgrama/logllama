@@ -161,30 +161,7 @@ let fold_binop64 op a b =
 
 (* --- Pass 1: Small pure leaf & multi-block function inlining --- *)
 
-let has_asm_fastpath = function
-  | "p16_mul" | "ptlf_ext_p16_mul_z"
-  | "p16_div" | "ptlf_ext_p16_div_z"
-  | "ptlf_ext_m_msb32"
-  | "ptlf_ext_m_q8_encode_norm_r"
-  | "ptlf_m_q8_encode_hsum" | "ptlf_ext_m_q8_encode_hsum"
-  | "ptlf_isa_b8_mac_i8" | "ptlf_ext_isa_mac_i8_b8"
-  | "ptlf_ext_isa_vnni_mac_i8_b8"
-  | "ptlf_isa_b8_swar2_mac_m7" | "ptlf_ext_isa_swar2_mac_m7_b8"
-  | "ptlf_isa_b8_mac2x2_i8" | "ptlf_ext_isa_mac2x2_i8_b8"
-  | "ptlf_ext_isa_vnni_mac2x2_i8_b8"
-  | "ptlf_isa_b8_hsum"
-  | "ptlf_isa_b8_mac_m9" | "ptlf_ext_isa_mac_m9_b8"
-  | "ptlf_isa_b8_swar2_mac_m9" | "ptlf_ext_isa_swar2_mac_m9_b8"
-  | "ptlf_ext_isa_chunk_acc_b8"
-  | "ptlf_ext_isa_hsum8_shr3_b8"
-  | "ptlf_isa_b8_dot_i16" | "ptlf_ext_isa_vnni_dot_i16_b8"
-  | "ptlf_ext_isa_dot32_i16_b32"
-  | "ptlf_acc_merge" -> true
-  | _ -> false
-
 let is_inlinable_leaf (fn : func) : bool =
-  if has_asm_fastpath fn.fn_name then false
-  else
   let n_blks = List.length fn.fn_blocks in
   if n_blks = 0 || n_blks > 12 then false
   else

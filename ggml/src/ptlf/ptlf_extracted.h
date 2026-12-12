@@ -400,6 +400,11 @@ extern int32_t ptlf_ext_oracle_row_scale_q12(int32_t max_rb, int32_t rb);
 extern int32_t ptlf_ext_oracle_phase_a_scale_score(int32_t raw_sc, int32_t rscale_q12);
 extern int32_t ptlf_ext_oracle_tile4_part_start(int32_t n_rows, int32_t ith, int32_t nth0);
 extern int32_t ptlf_ext_oracle_tile4_part_end(int32_t n_rows, int32_t ith, int32_t nth0);
+extern int32_t ptlf_ext_ptlf_fwd_bpw_verified(int32_t bpw);
+extern int32_t ptlf_ext_ptlf_fwd_verify_model(int32_t bpw, int32_t n_layer, int32_t n_embd, int32_t n_ff, int32_t n_head, int32_t n_head_kv, int32_t head_dim, int32_t n_rot, int32_t n_vocab, int32_t has_altup, int32_t has_ple, int32_t has_swa, int32_t has_per_layer_rope, int32_t has_nope);
+extern int32_t ptlf_ext_ptlf_fwd_verify_layer(int32_t is_recr, int32_t n_expert, int32_t has_q_gate, int32_t has_laurel, int32_t has_out_scale, int32_t kv_src_layer);
+extern int32_t ptlf_ext_ptlf_fwd_levels(int32_t bpw);
+extern int32_t ptlf_ext_ptlf_fwd_dot_r_bias(int32_t row_r_bias, int32_t r_sT_off, int32_t r_srms_off, int32_t tok_q);
 
 #ifdef __cplusplus
 }

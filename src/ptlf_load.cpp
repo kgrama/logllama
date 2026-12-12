@@ -537,20 +537,42 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                         dst_l.w_down_shexp_raw = ptlf_wrap_native_2d(src_l.ffn_down_shexp);
                     }
                 }
-                if (pm->bpw_user > 0) {
-                    if (!dst_l.is_recr) {
-                        if (dst_l.kv_src_layer >= 0) {
-                            dst_l.kv_heads = pm->layers[dst_l.kv_src_layer].kv_heads;
-                        } else if (dst_l.n_head_kv > 0) {
-                            dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_m7_head_t));
-                        }
-                    }
-                } else if (!dst_l.is_recr && dst_l.n_head_kv > 0) {
-                    if (dst_l.kv_src_layer >= 0) {
-                        dst_l.kv_heads_p16 = pm->layers[dst_l.kv_src_layer].kv_heads_p16;
-                    } else {
-                        dst_l.kv_heads_p16 = (ptlf_radix_p16_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_p16_head_t));
-                    }
+                if (!ptlf_ext_ptlf_fwd_verify_layer(
+                        dst_l.is_recr, dst_l.n_expert, dst_l.has_q_gate,
+                        dst_l.laurel_l_raw.data != nullptr ? 1 : 0,
+                        dst_l.out_scale != nullptr ? 1 : 0,
+                        dst_l.kv_src_layer)) {
+                    GGML_ABORT("[ptlf-verified] UNVERIFIED LAYER %d (arch=%s is_recr=%d n_expert=%d q_gate=%d laurel=%d out_scale=%d kv_src=%d): refusing unverified execution",
+                        l, llm_arch_name(model.arch), dst_l.is_recr, dst_l.n_expert, dst_l.has_q_gate,
+                        dst_l.laurel_l_raw.data != nullptr ? 1 : 0,
+                        dst_l.out_scale != nullptr ? 1 : 0, dst_l.kv_src_layer);
+                }
+                if (dst_l.n_head_kv > 0) {
+                    dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_m7_head_t));
+                }
+            }
+            {
+                int has_swa = 0;
+                int has_per_layer_rope = 0;
+                int has_nope = 0;
+                for (int l = 0; l < pm->n_layer; ++l) {
+                    if (model.hparams.is_swa(l)) has_swa = 1;
+                    if (!model.hparams.has_rope(l)) has_nope = 1;
+                    const int hd_l = model.hparams.n_embd_head_k(l) ? (int) model.hparams.n_embd_head_k(l) : pm->head_dim;
+                    const int nr_l = model.hparams.n_rot(l) ? (int) model.hparams.n_rot(l) : hd_l;
+                    if (hd_l != pm->head_dim || nr_l != pm->n_rot) has_per_layer_rope = 1;
+                }
+                if (!ptlf_ext_ptlf_fwd_verify_model(
+                        pm->bpw_user, pm->n_layer, pm->n_embd, pm->n_ff,
+                        pm->n_head, pm->n_head_kv, pm->head_dim, pm->n_rot, pm->n_vocab,
+                        pm->n_altup > 1 ? 1 : 0,
+                        pm->per_layer_tok_embd != nullptr ? 1 : 0,
+                        has_swa, has_per_layer_rope, has_nope)) {
+                    GGML_ABORT("[ptlf-verified] UNVERIFIED MODEL BOUNDARY (arch=%s bpw=%d n_layer=%d n_embd=%d n_ff=%d n_head=%d/%d hd=%d n_rot=%d altup=%d ple=%d swa=%d pl_rope=%d nope=%d): refusing unverified execution",
+                        llm_arch_name(model.arch), pm->bpw_user, pm->n_layer, pm->n_embd, pm->n_ff,
+                        pm->n_head, pm->n_head_kv, pm->head_dim, pm->n_rot,
+                        pm->n_altup > 1 ? 1 : 0, pm->per_layer_tok_embd != nullptr ? 1 : 0,
+                        has_swa, has_per_layer_rope, has_nope);
                 }
             }
             if (pm->bpw_user > 0 && pm->n_layer > 0) {
@@ -821,9 +843,10 @@ ggml_cgraph * ptlf_try_build_graph(const llama_model & model, const llm_graph_pa
     llm->res->add_input(std::make_unique<llm_graph_input_ptlf_seq>(pm, opt.diffusion_blk));
     ggml_tensor * t_pos = llm->build_inp_pos();
     ggml_tensor * t_out_ids = llm->build_inp_out_ids();
-    llm->res->t_logits = (pm->bpw_user > 0)
-        ? ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, t_out_ids, llm->n_tokens, llm->n_outputs)
-        : ptlf_llama_build_native_graph(llm->ctx0, pm, t_tokens, t_pos, t_out_ids, llm->n_tokens, llm->n_outputs);
+    if (!ptlf_ext_ptlf_fwd_bpw_verified(pm->bpw_user)) {
+        GGML_ABORT("[ptlf-verified] UNVERIFIED bpw=%d: native p16 graph deleted; refusing unverified execution", pm->bpw_user);
+    }
+    llm->res->t_logits = ptlf_llama_build_graph(llm->ctx0, pm, t_tokens, t_pos, t_out_ids, llm->n_tokens, llm->n_outputs);
     llm->build_logits();
     llm->res->set_outputs(params);
     return llm->res->get_gf();
