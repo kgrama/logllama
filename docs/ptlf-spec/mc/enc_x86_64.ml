@@ -1066,6 +1066,14 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        and_r32_r32 a rax rsi;
        cmp_r32_r32 a rax rsi;
        jcc_lbl a 0x85 l_no_amx;
+       (* Linux arch_prctl(ARCH_REQ_XCOMP_PERM=0x1023, XFEATURE_XTILEDATA=18):
+          request process AMX tile permission (syscall 158; clobbers rcx, r11) *)
+       mov_r32_imm32 a rax 158;
+       mov_r32_imm32 a rdi 0x1023;
+       mov_r32_imm32 a rsi 18;
+       emit_u8 a 0x0F; emit_u8 a 0x05; (* syscall *)
+       test_r32_r32 a rax rax;
+       jcc_lbl a 0x85 l_no_amx;
        mov_r32_imm32 a rsi 2;
        or_r32_r32 a r12 rsi;
        bind_lbl a l_no_amx;
@@ -1858,6 +1866,66 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
        | TV16 | TV32 -> vec_load 0 ~base:rbp ~disp:(slot src + foff); store_v dst 0
        | _ -> copy_mem ~dst_base:rbp ~dst_disp:(slot dst) ~src_base:rbp ~src_disp:(slot src + foff) (ty_size structs ft))
     | ICall (dst, callee, args) ->
+      let inline_b8_handled =
+        match callee, args with
+        | "ptlf_isa_b8_set1", [vx] ->
+          load_i32 rax vx; vmovd_xmm_r32 a 0 rax; vpbroadcastd a 0 0; store_b256 dst 0; true
+        | ("ptlf_isa_b8_add" | "ptlf_isa_b8_uadd"), [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpaddd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_sub", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpsubd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_mullo", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpmulld a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_and", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpand a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_or", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpor a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_xor", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpxor a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_min", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpminsd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_max", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpmaxsd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_abs", [va] ->
+          load_b256 0 va; vpabsd a 0 0; store_b256 dst 0; true
+        | "ptlf_isa_b8_cmpgt", [va; vb] ->
+          load_b256 0 va; load_b256 1 vb; vpcmpgtd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_select", [vm; va; vb] ->
+          load_b256 0 vm; load_b256 1 va; load_b256 2 vb;
+          vpxor a 3 3 3;
+          vpcmpeqd a 0 0 3;
+          vpand a 2 2 0;
+          vpandn a 1 0 1;
+          vpor a 0 1 2;
+          store_b256 dst 0; true
+        | "ptlf_isa_b8_sra_var", [va; vn] ->
+          load_b256 0 va;
+          load_i32 rax vn;
+          xor_r32_r32 a rdx rdx;
+          test_r32_r32 a rax rax;
+          cmovcc_r32 a 0x48 rax rdx; (* cmovs: clamp < 0 to 0 *)
+          vmovd_xmm_r32 a 1 rax;
+          vpsrad_xmm a 0 0 1;
+          store_b256 dst 0; true
+        | "ptlf_isa_b8_lo_s16", [vv] ->
+          load_b256 0 vv; vpmovsxwd a 0 0; store_b256 dst 0; true
+        | "ptlf_isa_b8_hi_s16", [vv] ->
+          load_b256 0 vv; vextracti128 a 0 0 1; vpmovsxwd a 0 0; store_b256 dst 0; true
+        | "ptlf_isa_b8_hmax", [va] ->
+          load_b256 0 va;
+          vextracti128 a 1 0 1; vpmaxsd_128 a 0 0 1;
+          vpshufd_128 a 1 0 78; vpmaxsd_128 a 0 0 1;
+          vpshufd_128 a 1 0 177; vpmaxsd_128 a 0 0 1;
+          vmovd_r32_xmm a rax 0; store_i32 dst rax; true
+        | "ptlf_isa_b8_hsum", [va] ->
+          load_b256 0 va;
+          vextracti128 a 1 0 1; vpaddd_128 a 0 0 1;
+          vpshufd_128 a 1 0 78; vpaddd_128 a 0 0 1;
+          vpshufd_128 a 1 0 177; vpaddd_128 a 0 0 1;
+          vmovd_r32_xmm a rax 0; store_i32 dst rax; true
+        | _ -> false
+      in
+      if not inline_b8_handled then begin
       let dst_t = vty dst in
       let dst_sz = ty_size structs dst_t in
       let call_sret = match dst_t with TStruct _ when dst_sz > 16 -> true | _ -> false in
@@ -1909,6 +1977,7 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
            mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax;
            mov_mem_r64 a ~base:rbp ~disp:(slot dst + 8) rdx
          end)
+      end
     | ICallVoid (callee, args) ->
       let g = ref 0 and x = ref 0 and st = ref 0 in
       List.iter (fun av ->
@@ -3132,9 +3201,9 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     mov_mem_r64 a ~base:rsp ~disp:2152 r9;
     call_sym a "ptlf_mc_x86_caps";
     and_r32_imm32 a rax 2;
-    mov_r32_r32 a r14 rax; (* r14d != 0 iff hardware AMX-INT8 enabled AND nb >= 64 *)
+    mov_r32_r32 a r14 rax; (* r14d != 0 iff hardware AMX-INT8 enabled AND nb >= 8 *)
     mov_r64_mem a r10 ~base:rbp ~disp:16; (* r10 = nb *)
-    cmp_r64_imm32 a r10 64;
+    cmp_r64_imm32 a r10 8;
     let l_amx_nb_ok = fresh_lbl a in
     jcc_lbl a 0x83 l_amx_nb_ok; (* jae *)
     xor_r32_r32 a r14 r14;
