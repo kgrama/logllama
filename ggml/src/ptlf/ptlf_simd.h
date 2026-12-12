@@ -102,10 +102,10 @@ extern void ptlf_q8_tile4x2_poly_i8_simd(int32_t out_hsum[2][4], int B, const ui
 extern void ptlf_q8_tile4x1_poly_i8_simd(int32_t out_hsum[4], int B, const uint32_t * wu32_tile, const int16_t * wrel_tile, const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk);
 extern void ptlf_isa_amx_u8_bias128_b32(uint8_t * dst32, const int8_t * src32);
 extern void ptlf_isa_amx_pack_b16_k32(int8_t * dst512, int32_t wsum128[16], const int8_t * r0_3, const int8_t * r4_7, const int8_t * r8_11, const int8_t * r12_15);
-extern void ptlf_isa_amx_gemm_16x16(int32_t out_hsum[16][16], const uint8_t * a_u8_panel, const int16_t * a_rel_panel, const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel, size_t nb, int sh_chunk);
-extern void ptlf_isa_amx_gemv_16x1(int32_t out_hsum[16], const uint8_t * a_u8, const int16_t * a_rel, const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel, size_t nb, int sh_chunk);
+extern void ptlf_isa_amx_gemm_16x16_fallback(int32_t out_hsum[16][16], const uint8_t * a_u8_panel, const int16_t * a_rel_panel, const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel, size_t nb, int sh_chunk);
+extern void ptlf_isa_amx_gemv_16x1_fallback(int32_t out_hsum[16], const uint8_t * a_u8, const int16_t * a_rel, const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel, size_t nb, int sh_chunk);
 extern void ptlf_isa_m2_bitnet_pack_tile4(uint32_t * bp_tile, const int8_t * w_tile4, size_t nb);
-extern void ptlf_isa_m2_bitnet_gemv_4x1(int32_t out_hsum[4], const uint32_t * bp_tile, const int16_t * wrel_tile, const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk);
+extern void ptlf_isa_m2_bitnet_gemv_4x1_fallback(int32_t out_hsum[4], const uint32_t * bp_tile, const int16_t * wrel_tile, const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk);
 extern void ptlf_isa_swar2_pack_tile4_i16(int16_t * dst_tile, const int8_t * w_tile4, size_t nb, int g);
 extern void ptlf_isa_swar2_pack_tile4_i32(int32_t * dst_tile, const int8_t * w_tile4, size_t nb);
 extern void ptlf_q8_tile4x1_swar2_i16_simd(int32_t out_hsum[4], int B, const int16_t * swar2_tile, const int16_t * wrel_tile, const int8_t * xi8, const int16_t * xrel, size_t nb, int sh_chunk);
@@ -115,5 +115,38 @@ extern void ptlf_q8_tile4x2_swar2_m5_simd(int32_t out_hsum[2][4], const int32_t 
 #ifdef __cplusplus
 }
 #endif
+
+static inline void ptlf_isa_amx_gemm_16x16(
+        int32_t out_hsum[16][16],
+        const uint8_t * a_u8_panel, const int16_t * a_rel_panel,
+        const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+        size_t nb, int sh_chunk) {
+    if (ptlf_isa_amx_gemm_16x16_fast(out_hsum, a_u8_panel, a_rel_panel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk)) {
+        return;
+    }
+    ptlf_isa_amx_gemm_16x16_fallback(out_hsum, a_u8_panel, a_rel_panel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk);
+}
+
+static inline void ptlf_isa_amx_gemv_16x1(
+        int32_t out_hsum[16],
+        const uint8_t * a_u8, const int16_t * a_rel,
+        const int8_t * b_amx_panel, const int32_t * b_wsum128_panel, const int16_t * b_rel_panel,
+        size_t nb, int sh_chunk) {
+    if (ptlf_isa_amx_gemv_16x1_fast(out_hsum, a_u8, a_rel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk)) {
+        return;
+    }
+    ptlf_isa_amx_gemv_16x1_fallback(out_hsum, a_u8, a_rel, b_amx_panel, b_wsum128_panel, b_rel_panel, nb, sh_chunk);
+}
+
+static inline void ptlf_isa_m2_bitnet_gemv_4x1(
+        int32_t out_hsum[4],
+        const uint32_t * bp_tile, const int16_t * wrel_tile,
+        const int8_t * xi8, const int16_t * xrel,
+        size_t nb, int sh_chunk) {
+    if (ptlf_isa_m2_bitnet_gemv_4x1_fast(out_hsum, bp_tile, wrel_tile, xi8, xrel, nb, sh_chunk)) {
+        return;
+    }
+    ptlf_isa_m2_bitnet_gemv_4x1_fallback(out_hsum, bp_tile, wrel_tile, xi8, xrel, nb, sh_chunk);
+}
 
 #endif /* PTLF_SIMD_H */

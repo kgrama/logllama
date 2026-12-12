@@ -478,8 +478,8 @@ let simd_tiles_funcs () : func list = [
         done) grps;
       term b TRetVoid | _ -> assert false);
 
-  (* 17. ptlf_isa_amx_gemm_16x16 *)
-  def_fn "ptlf_isa_amx_gemm_16x16"
+  (* 17. ptlf_isa_amx_gemm_16x16_fallback *)
+  def_fn "ptlf_isa_amx_gemm_16x16_fallback"
     [("out_hsum", TPtr); ("a_u8_panel", TPtr); ("a_rel_panel", TPtr);
      ("b_amx_panel", TPtr); ("b_wsum128_panel", TPtr); ("b_rel_panel", TPtr);
      ("nb", TI64); ("sh_chunk", TI32)] TVoid
@@ -535,8 +535,8 @@ let simd_tiles_funcs () : func list = [
         b256_store b (ptr_add b out_hsum off) (b256_load b (ptr_add b tot off)));
       term b TRetVoid | _ -> assert false);
 
-  (* 18. ptlf_isa_amx_gemv_16x1 *)
-  def_fn "ptlf_isa_amx_gemv_16x1"
+  (* 18. ptlf_isa_amx_gemv_16x1_fallback *)
+  def_fn "ptlf_isa_amx_gemv_16x1_fallback"
     [("out_hsum", TPtr); ("a_u8", TPtr); ("a_rel", TPtr);
      ("b_amx_panel", TPtr); ("b_wsum128_panel", TPtr); ("b_rel_panel", TPtr);
      ("nb", TI64); ("sh_chunk", TI32)] TVoid
@@ -607,8 +607,8 @@ let simd_tiles_funcs () : func list = [
         done);
       term b TRetVoid | _ -> assert false);
 
-  (* 20. ptlf_isa_m2_bitnet_gemv_4x1 *)
-  def_fn "ptlf_isa_m2_bitnet_gemv_4x1"
+  (* 20. ptlf_isa_m2_bitnet_gemv_4x1_fallback *)
+  def_fn "ptlf_isa_m2_bitnet_gemv_4x1_fallback"
     [("out_hsum", TPtr); ("bp_tile", TPtr); ("wrel_tile", TPtr);
      ("xi8", TPtr); ("xrel", TPtr); ("nb", TI64); ("sh_chunk", TI32)] TVoid
     (fun b -> function [out_hsum; bp_tile; wrel_tile; xi8; xrel; nb; sh_chunk] ->

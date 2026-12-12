@@ -2139,6 +2139,98 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     ret a;
     finish start_off
 
+  | "p16_div" | "ptlf_ext_p16_div_z" ->
+    (* uint16_t/int32_t (c1 [edi], c2 [esi]) -> eax *)
+    let start_off = cur_off a in
+    let l_zero = fresh_lbl a in
+    mov_r32_r32 a rax rdi;
+    and_r32_imm32 a rax 32767;
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x84 l_zero;
+    mov_r32_r32 a rcx rsi;
+    and_r32_imm32 a rcx 32767;
+    test_r32_r32 a rcx rcx;
+    jcc_lbl a 0x84 l_zero;
+    add_r32_imm32 a rax 16384;
+    sub_r32_r32 a rax rcx;
+    mov_r32_imm32 a rdx 1;
+    cmp_r32_imm32 a rax 1;
+    cmovcc_r32 a 0x4C rax rdx;
+    mov_r32_imm32 a rdx 32767;
+    cmp_r32_imm32 a rax 32767;
+    cmovcc_r32 a 0x4F rax rdx;
+    mov_r32_r32 a rcx rdi;
+    xor_r32_r32 a rcx rsi;
+    and_r32_imm32 a rcx 32768;
+    or_r32_r32 a rax rcx;
+    ret a;
+    bind_lbl a l_zero;
+    xor_r32_r32 a rax rax;
+    ret a;
+    finish start_off
+
+  | "ptlf_p16_div_scalar_vec" ->
+    (* void ptlf_p16_div_scalar_vec(uint16_t * dst [rdi], const uint16_t * a [rsi], uint16_t s [edx], size_t n [rcx]) *)
+    let start_off = cur_off a in
+    let l_vloop = fresh_lbl a in
+    let l_vdone = fresh_lbl a in
+    let l_sloop = fresh_lbl a in
+    let l_sdone = fresh_lbl a in
+    vmovd_xmm_r32 a 1 rdx;
+    (match isa with
+     | AVX2 -> vpbroadcastw a 1 1
+     | AVX512_AMX -> z_vpbroadcastw a 1 1);
+    vbcast16 10 32767;
+    vbcast16 11 32768;
+    vbcast16 12 16384;
+    vbcast16 13 1;
+    vxor 14 14 14;
+    vand 3 1 10;     (* rb = s & 0x7fff *)
+    vcmpeq16 7 3 14; (* rb == 0 *)
+    bind_lbl a l_vloop;
+    cmp_r64_imm32 a rcx lanes;
+    jcc_lbl a 0x82 l_vdone;
+    vload 0 rsi;
+    vand 2 0 10;     (* ra *)
+    vadds 4 2 12;    (* ra + 16384 *)
+    vsubs 4 4 3;     (* subs_u16(ra + 16384, rb) *)
+    vmaxu 4 4 13;
+    vminu 4 4 10;
+    vxor 5 0 1;
+    vand 5 5 11;
+    vor  4 4 5;
+    vcmpeq16 6 2 14;
+    vor  6 6 7;
+    vandn 0 6 4;
+    vstore rdi 0;
+    add_r64_imm32 a rdi vbytes;
+    add_r64_imm32 a rsi vbytes;
+    sub_r64_imm32 a rcx lanes;
+    jmp_lbl a l_vloop;
+    bind_lbl a l_vdone;
+    cmp_r64_imm32 a rcx 0;
+    jcc_lbl a 0x84 l_sdone;
+    push_r64 a rbx; push_r64 a r12; push_r64 a r13; push_r64 a r14; push_r64 a r15;
+    mov_r64_r64 a r12 rdi;
+    mov_r64_r64 a r13 rsi;
+    mov_r32_r32 a r14 rdx;
+    and_r32_imm32 a r14 0xffff;
+    mov_r64_r64 a r15 rcx;
+    bind_lbl a l_sloop;
+    movzx_r32_m16 a rdi ~base:r13 ~disp:0;
+    mov_r32_r32 a rsi r14;
+    call_sym a "p16_div";
+    mov_m16_r16 a ~base:r12 ~disp:0 rax;
+    add_r64_imm32 a r12 2;
+    add_r64_imm32 a r13 2;
+    sub_r64_imm32 a r15 1;
+    cmp_r64_imm32 a r15 0;
+    jcc_lbl a 0x85 l_sloop;
+    pop_r64 a r15; pop_r64 a r14; pop_r64 a r13; pop_r64 a r12; pop_r64 a rbx;
+    bind_lbl a l_sdone;
+    ret a;
+    finish start_off
+
   | "p16_sum_n" ->
     let start_off = cur_off a in
     sub_r64_imm32 a rsp 8;
@@ -2622,6 +2714,38 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
   | "ptlf_q8_tile4x2_raw_i8_simd" ->
     let start_off = cur_off a in
     jmp_sym a "ptlf_mc_q8_tile4x2_raw_i8";
+    finish start_off
+
+  | "ptlf_q8_tile4x1_raw_i16_simd" ->
+    let start_off = cur_off a in
+    mov_r64_r64 a rsi rdx;
+    mov_r64_r64 a rdx rcx;
+    mov_r64_r64 a rcx r8;
+    mov_r64_r64 a r8  r9;
+    mov_r64_mem a r9  ~base:rsp ~disp:8;
+    mov_r64_mem a rax ~base:rsp ~disp:16;
+    push_r64 a rax;
+    call_sym a "ptlf_mc_q8_tile4x1_raw_i16";
+    add_r64_imm32 a rsp 8;
+    ret a;
+    finish start_off
+
+  | "ptlf_q8_tile4x2_raw_i16_simd" ->
+    let start_off = cur_off a in
+    mov_r64_r64 a rsi rdx;
+    mov_r64_r64 a rdx rcx;
+    mov_r64_r64 a rcx r8;
+    mov_r64_r64 a r8  r9;
+    mov_r64_mem a r9  ~base:rsp ~disp:8;
+    mov_r64_mem a rax ~base:rsp ~disp:32;
+    push_r64 a rax;
+    mov_r64_mem a rax ~base:rsp ~disp:32;
+    push_r64 a rax;
+    mov_r64_mem a rax ~base:rsp ~disp:32;
+    push_r64 a rax;
+    call_sym a "ptlf_mc_q8_tile4x2_raw_i16";
+    add_r64_imm32 a rsp 24;
+    ret a;
     finish start_off
 
   | _ -> None
