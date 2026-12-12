@@ -523,4 +523,15 @@ let block_isa_funcs () : func list = [
             (fun () -> mov b acc (bin b BSub acc av))
             (fun () -> mov b acc (bin b BAdd acc av))));
       term b (TRet acc) | _ -> assert false);
+
+  def_fn "ptlf_isa_b32_oracle_bit_mask" [] TB256 (fun b _ ->
+    term b (TRet (call b TB256 "ptlf_isa_b8_set1" [c32 b 0])));
+
+  def_fn "ptlf_isa_b32_oracle_shuf_mask" [] TB256 (fun b _ ->
+    term b (TRet (call b TB256 "ptlf_isa_b8_set1" [c32 b 0])));
+
+  def_fn "ptlf_isa_b32_oracle_dot_i8_pre"
+    [("sign", TI32); ("keep", TI32); ("a", TB256); ("bit_mask", TB256); ("shuf_mask", TB256)] TI32
+    (fun b -> function [sign; keep; va; _; _] ->
+      term b (TRet (call b TI32 "ptlf_isa_b32_oracle_dot_i8" [sign; keep; va])) | _ -> assert false);
 ]

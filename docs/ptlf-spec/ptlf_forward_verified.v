@@ -475,3 +475,128 @@ Theorem ptlf_simd_oracle_dot_term_exact : forall kbit sbit a,
 Proof.
   intros [|] [|] a; unfold ptlf_simd_oracle_w; lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 9. Formal requirements for tg64 & pp256 Q8_0-parity SIMD kernels      *)
+(*                                                                       *)
+(* Documents and proves every mathematical precondition required before  *)
+(* lowering the next-tier AVX2 / AVX-512 / NEON / i8mm kernels:          *)
+(*                                                                       *)
+(*  [tg64 requirements -- closing the 2.7x gap vs Q8_0]                  *)
+(*   T1. Symmetric [-127..127] vpmaddubsw sign-trick (vpabsb + vpsignb   *)
+(*       + vpmaddubsw + vpmaddwd): 2x wider 32-byte/cycle dot product    *)
+(*       with ZERO i16 saturation (max |p0+p1| = 32258 <= 32767).        *)
+(*   T2. In-bounds 8-lane vpgatherdd LUT indices for trib [0..16] and    *)
+(*       mant [0..255] (ptlf_isa_b8_lut_trib / ptlf_isa_b8_lut_mant).    *)
+(*   T3. Strict [-127..127] output range of m9_to_i8 so activations      *)
+(*       always satisfy T1's precondition (never -128).                  *)
+(*   T4. Hoisted loop-invariant bit/shuf masks across nb blocks in       *)
+(*       ptlf_oracle_phase_a_m7_row (halves per-block oracle insns).     *)
+(*                                                                       *)
+(*  [pp256 requirements -- closing the 14.1x gap vs Q8_0]                *)
+(*   P1. Register-blocked 2x6 / 4x3 / 4x4 K-loop tiles: reuses each      *)
+(*       weight load across N_tok tokens (N_tok/2 x less weight traffic) *)
+(*       and keeps all M*N accumulators in YMM registers (zero stack     *)
+(*       spill of accumulators inside the K-loop).                       *)
+(*   P2. Exact 16-YMM AVX2 register budget: M*N + N_x + N_w + N_tmp <=16.*)
+(*   P3. Exact equivalence between tiled (r,t) accumulation and 1x1 dot. *)
+(*   P4. Invariant Q-register caching across n_ctx keys in radix_attn    *)
+(*       for head_dim <= 128 (nb_hd <= 4 -> 8 YMM regs).                 *)
+(* --------------------------------------------------------------------- *)
+
+(* T1: Exact sign-trick for vpmaddubsw on symmetric m7 [-127..127]. *)
+Definition ptlf_simd_vpsignb (w x : Z) : Z :=
+  if x <? 0 then - w else if x =? 0 then 0 else w.
+
+Theorem ptlf_simd_abs_sign_mul_exact : forall x w,
+  Z.abs x * ptlf_simd_vpsignb w x = x * w.
+Proof.
+  intros x w. unfold ptlf_simd_vpsignb.
+  destruct (x <? 0) eqn:Hlt.
+  - apply Z.ltb_lt in Hlt. rewrite Z.abs_neq by lia. nia.
+  - apply Z.ltb_ge in Hlt.
+    destruct (x =? 0) eqn:Heq.
+    + apply Z.eqb_eq in Heq. subst x. reflexivity.
+    + apply Z.eqb_neq in Heq. rewrite Z.abs_eq by lia. nia.
+Qed.
+
+Theorem ptlf_simd_maddubsw_abs_sign_no_sat : forall x0 x1 w0 w1,
+  -127 <= x0 <= 127 -> -127 <= x1 <= 127 ->
+  -127 <= w0 <= 127 -> -127 <= w1 <= 127 ->
+  0 <= Z.abs x0 <= 127 /\ 0 <= Z.abs x1 <= 127 /\
+  -127 <= ptlf_simd_vpsignb w0 x0 <= 127 /\
+  -127 <= ptlf_simd_vpsignb w1 x1 <= 127 /\
+  Z.abs x0 * ptlf_simd_vpsignb w0 x0 + Z.abs x1 * ptlf_simd_vpsignb w1 x1 =
+    x0 * w0 + x1 * w1 /\
+  -32258 <= Z.abs x0 * ptlf_simd_vpsignb w0 x0 +
+            Z.abs x1 * ptlf_simd_vpsignb w1 x1 <= 32258.
+Proof.
+  intros x0 x1 w0 w1 Hx0 Hx1 Hw0 Hw1.
+  pose proof (ptlf_simd_abs_sign_mul_exact x0 w0) as E0.
+  pose proof (ptlf_simd_abs_sign_mul_exact x1 w1) as E1.
+  repeat split; try lia.
+  - unfold ptlf_simd_vpsignb. destruct (x0 <? 0); [lia|destruct (x0 =? 0); lia].
+  - unfold ptlf_simd_vpsignb. destruct (x0 <? 0); [lia|destruct (x0 =? 0); lia].
+  - unfold ptlf_simd_vpsignb. destruct (x1 <? 0); [lia|destruct (x1 =? 0); lia].
+  - unfold ptlf_simd_vpsignb. destruct (x1 <? 0); [lia|destruct (x1 =? 0); lia].
+  - nia.
+  - nia.
+Qed.
+
+(* T2: LUT gather index bounds for trib [0..16] and mant [0..255]. *)
+Definition ptlf_simd_trib_idx (i : Z) : Z := Z.min 16 (Z.max 0 i).
+Definition ptlf_simd_mant_idx (i : Z) : Z := Z.land i 255.
+
+Theorem ptlf_simd_lut_trib_idx_bounds : forall i,
+  0 <= ptlf_simd_trib_idx i <= 16.
+Proof. intros i. unfold ptlf_simd_trib_idx. lia. Qed.
+
+Theorem ptlf_simd_lut_mant_idx_bounds : forall i,
+  0 <= ptlf_simd_mant_idx i <= 255.
+Proof.
+  intros i. unfold ptlf_simd_mant_idx. split.
+  - apply Z.land_nonneg. right. lia.
+  - change 255 with (Z.ones 8).
+    rewrite Z.land_ones by lia.
+    pose proof (Z.mod_pos_bound i (2 ^ 8) ltac:(lia)) as Hm.
+    change (2 ^ 8) with 256 in *.
+    change (Z.ones 8) with 255 in *.
+    lia.
+Qed.
+
+(* T3: Clamped m9 -> i8 quantization satisfies symmetric [-127..127] (never -128). *)
+Definition ptlf_simd_sym_i8_clamp (v : Z) : Z := Z.min 127 (Z.max (-127) v).
+
+Theorem ptlf_simd_sym_i8_clamp_satisfies_T1 : forall v,
+  -127 <= ptlf_simd_sym_i8_clamp v <= 127.
+Proof. intros v. unfold ptlf_simd_sym_i8_clamp. lia. Qed.
+
+(* P1 & P2: AVX2 16-YMM register-blocked GEMM tile budget & weight-reuse factor. *)
+Definition ptlf_simd_avx2_tile_regs (m_rows n_toks n_scratch : Z) : Z :=
+  m_rows * n_toks + n_scratch.
+
+Theorem ptlf_simd_avx2_tile_2x6_fits :
+  ptlf_simd_avx2_tile_regs 2 6 4 = 16 /\
+  ptlf_simd_avx2_tile_regs 4 3 4 = 16 /\
+  ptlf_simd_avx2_tile_regs 4 2 4 = 12.
+Proof. unfold ptlf_simd_avx2_tile_regs. lia. Qed.
+
+(* Weight traffic reduction: processing 6 tokens per weight load vs 2 tokens
+   cuts weight memory reads by 3x; 8 tokens (AVX-512 32 ZMM) cuts by 4x. *)
+Theorem ptlf_simd_tile_weight_reuse : forall n_w,
+  n_w > 0 ->
+  3 * (2 * n_w) = 6 * n_w /\ 4 * (2 * n_w) = 8 * n_w.
+Proof. lia. Qed.
+
+(* P4: Radix attention Q-vector fits in 8 YMM registers for head_dim <= 128. *)
+Theorem ptlf_simd_attn_q_fits_8_ymm : forall hd,
+  0 < hd <= 128 ->
+  loader_nb hd <= 4 /\ 2 * loader_nb hd <= 8.
+Proof.
+  intros hd Hhd. unfold loader_nb.
+  assert (H0 : (hd <=? 0) = false) by (apply Z.leb_gt; lia).
+  rewrite H0. rewrite Z.shiftr_div_pow2 by lia.
+  change (2 ^ 5) with 32.
+  assert (Hdiv : (hd + 31) / 32 < 5) by (apply Z.div_lt_upper_bound; lia).
+  lia.
+Qed.

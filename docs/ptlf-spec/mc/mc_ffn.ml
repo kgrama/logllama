@@ -450,7 +450,9 @@ let ffn_funcs () : func list = [
       let m2_bp = ld b WI64 w off_m2_bp in
       let use_m2 = bin b BAnd (bin b BCmpEq bpw (c32 b 2))
                      (bin b BAnd (bin64 b B64CmpNe m2_bp (c64 b 0)) (bin64 b B64CmpULt n_tokens (c64 b 16))) in
-      let use_amx_bounds = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0)) (bin64 b B64CmpNe amx_b (c64 b 0)) in
+      let has_amx_hw0 = call b TI32 "ptlf_mc_has_amx_or_vnni" [] in
+      let use_amx_bounds = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0))
+                             (bin b BAnd (bin b BCmpNe has_amx_hw0 (c32 b 0)) (bin64 b B64CmpNe amx_b (c64 b 0))) in
       let r = vreg b TI64 in mov b r r0_in;
       let nr4 = ld b WI64 w off_n_rows4 in
       let nr16 = ld b WI64 w off_n_rows16 in
@@ -794,8 +796,58 @@ let ffn_funcs () : func list = [
               let t_nxt = bin64 b B64Add t_blk blk_m in
               let t_end = vreg b TI64 in
               if_else b (bin64 b B64CmpULt t_nxt n_tokens) (fun () -> mov b t_end t_nxt) (fun () -> mov b t_end n_tokens);
+              let ri8_base = ld b WI64 w off_raw_i8 in
+              let sw16_base = ld b WI64 w off_swar2_i16 in
+              let sw32_base = ld b WI64 w off_swar2_i32 in
+              let use_tile4x6 = bin b BAnd (bin b BCmpNe r_sT (c32 b 0))
+                                  (bin b BAnd (bin64 b B64CmpNe ri8_base (c64 b 0))
+                                    (bin b BAnd (bin64 b B64CmpEq sw16_base (c64 b 0))
+                                      (bin64 b B64CmpEq sw32_base (c64 b 0)))) in
+              let hsum24 = alloca b 96 in
+              let w_rel_base = ld b WI64 w off_w_rel in
+              let rrb = ld b WI64 w off_row_r_bias in
+              let has_corr = bin64 b B64CmpNe (ld b WI64 w off_corr_i8) (c64 b 0) in
+              let sh_tot = bin b BAdd sh_chunk (c32 b 3) in
               for_u64 b r r_blk_end (c64 b 4) (fun rr ->
                 let t = vreg b TI64 in mov b t t_blk;
+                if_then b use_tile4x6 (fun () ->
+                  let rdiv4 = bin64 b B64Shr rr (c64 b 2) in
+                  let wp = ptr_add b ri8_base (bin64 b B64Shl (bin64 b B64Mul rdiv4 nb) (c64 b 7)) in
+                  let wrp = ptr_idx2 b w_rel_base (bin64 b B64Mul rr nb) in
+                  let lt6h = lbl b and lt6b = lbl b and lt6e = lbl b in
+                  term b (TJmp lt6h);
+                  bind b lt6h;
+                  term b (TBr (bin64 b B64CmpULe (bin64 b B64Add t (c64 b 6)) t_end, lt6b, lt6e));
+                  bind b lt6b;
+                  ignore (call b TVoid "ptlf_q8_tile4x6_raw_i8_simd"
+                    [hsum24; wp; wrp; x_buf; stride; t; nb; sh_chunk]);
+                  for_u64 b (c64 b 0) (c64 b 6) (c64 b 1) (fun ti ->
+                    let tm = bin64 b B64Add t ti in
+                    let base_m = ptr_add b x_buf (bin64 b B64Mul tm stride) in
+                    let rs_m = load_rs tm in
+                    let dst_m = ptr_idx2 b dst_p16 (bin64 b B64Add (bin64 b B64Mul tm n_rows) rr) in
+                    let srms_ok = bin b BOr (bin b BCmpEq has_srms (c32 b 0)) (bin b BCmpNe rs_m (c32 b 0)) in
+                    let nz_m = m8_tok_nz b base_m nb in
+                    if_else b (bin b BAnd srms_ok (bin b BCmpNe nz_m (c32 b 0)))
+                      (fun () ->
+                        let rsm_off = bin b BSub rs_m (c32 b ptlf_bias16) in
+                        let off_m = bin b BAdd (bin b BAdd r_sT_off rsm_off) (bin b BLsl (m8_tok_q b base_m nb) (c32 b 8)) in
+                        let hxi = m8_tok_hxi16 b base_m nb in
+                        let hxs = m8_tok_hxscales b base_m nb nb_pow2 in
+                        let hrow = ptr_add b hsum24 (bin64 b B64Shl ti (c64 b 4)) in
+                        for_u64 b (c64 b 0) (c64 b 4) (c64 b 1) (fun ri ->
+                          let r_row = bin64 b B64Add rr ri in
+                          let wrb = ld b WI32 (ptr_idx4 b rrb r_row) 0 in
+                          let v = vreg b TI32 in
+                          mov b v (call b TI32 "ptlf_m_q8_encode_hsum"
+                            [ld b WI32 (ptr_idx4 b hrow ri) 0; bin b BAdd wrb off_m; sh_tot]);
+                          if_then b has_corr (fun () ->
+                            mov b v (call b TI32 "p16_add" [v; call b TI32 "ptlf_corr_row_p16" [w; r_row; r_sT_off; rsm_off; hxi; hxs]]));
+                          st b WI16 (ptr_idx2 b dst_m ri) 0 v))
+                      (fun () -> st b WI64 dst_m 0 (c64 b 0)));
+                  mov b t (bin64 b B64Add t (c64 b 6));
+                  term b (TJmp lt6h);
+                  bind b lt6e);
                 let lt2h = lbl b and lt2b = lbl b and lt2e = lbl b in
                 term b (TJmp lt2h);
                 bind b lt2h;
@@ -848,7 +900,9 @@ let ffn_funcs () : func list = [
       let m2_bp = ld b WI64 w off_m2_bp in
       let use_m2 = bin b BAnd (bin b BCmpEq bpw (c32 b 2))
                      (bin b BAnd (bin64 b B64CmpNe m2_bp (c64 b 0)) (bin64 b B64CmpULt n_tokens (c64 b 16))) in
-      let use_amx = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0)) (bin64 b B64CmpNe amx_b (c64 b 0)) in
+      let has_amx_hw = call b TI32 "ptlf_mc_has_amx_or_vnni" [] in
+      let use_amx = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0))
+                      (bin b BAnd (bin b BCmpNe has_amx_hw (c32 b 0)) (bin64 b B64CmpNe amx_b (c64 b 0))) in
       let r0_p = alloca b 8 and r1_p = alloca b 8 in
       st b WI64 r0_p 0 (c64 b 0); st b WI64 r1_p 0 (c64 b 0);
       if_else b use_amx
@@ -887,8 +941,10 @@ let ffn_funcs () : func list = [
                      (bin b BAnd (bin b BCmpEq bpw_u (c32 b 2))
                        (bin b BAnd (bin64 b B64CmpNe m2_g (c64 b 0))
                          (bin b BAnd (bin64 b B64CmpNe m2_u (c64 b 0)) (bin64 b B64CmpULt n_tokens (c64 b 16))))) in
+      let has_amx_hw = call b TI32 "ptlf_mc_has_amx_or_vnni" [] in
       let both_amx = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0))
-                       (bin b BAnd (bin64 b B64CmpNe amx_g (c64 b 0)) (bin64 b B64CmpNe amx_u (c64 b 0))) in
+                       (bin b BAnd (bin b BCmpNe has_amx_hw (c32 b 0))
+                         (bin b BAnd (bin64 b B64CmpNe amx_g (c64 b 0)) (bin64 b B64CmpNe amx_u (c64 b 0)))) in
       if_else b both_amx
         (fun () -> ignore (call b TVoid "ptlf_thread_row_bounds_16" [n_rows; ith; nth; r0_p; r1_p]))
         (fun () -> ignore (call b TVoid "ptlf_thread_row_bounds_4" [n_rows; ith; nth; r0_p; r1_p]));

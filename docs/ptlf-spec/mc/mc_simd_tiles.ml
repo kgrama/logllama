@@ -285,6 +285,78 @@ let simd_tiles_funcs () : func list = [
       done;
       term b TRetVoid | _ -> assert false);
 
+  (* 3b. ptlf_q8_tile4x6_raw_i8_simd (P1/P2: 3x weight reuse across 6 tokens per 4-row weight load) *)
+  def_fn "ptlf_q8_tile4x6_raw_i8_simd"
+    [("out_hsum", TPtr); ("wi8_tile", TPtr); ("wrel_tile", TPtr);
+     ("x_buf", TPtr); ("stride", TI64); ("t0", TI64);
+     ("nb", TI64); ("sh_chunk", TI32)] TVoid
+    (fun b -> function [out_hsum; wi8_tile; wrel_tile; x_buf; stride; t0; nb; sh_chunk] ->
+      let tot = alloca b 768 in
+      zero_mem b tot (c64 b 768);
+      let off_i8 = bin64 b B64Shl nb (c64 b 6) in
+      let off_rel = bin64 b B64Add off_i8 (bin64 b B64Shl nb (c64 b 5)) in
+      let b0_p = ptr_add b x_buf (bin64 b B64Mul t0 stride) in
+      let b1_p = ptr_add b b0_p stride in
+      let b2_p = ptr_add b b1_p stride in
+      let b3_p = ptr_add b b2_p stride in
+      let b4_p = ptr_add b b3_p stride in
+      let b5_p = ptr_add b b4_p stride in
+      let xi = [| ptr_add b b0_p off_i8; ptr_add b b1_p off_i8; ptr_add b b2_p off_i8;
+                  ptr_add b b3_p off_i8; ptr_add b b4_p off_i8; ptr_add b b5_p off_i8 |] in
+      let xr = [| ptr_add b b0_p off_rel; ptr_add b b1_p off_rel; ptr_add b b2_p off_rel;
+                  ptr_add b b3_p off_rel; ptr_add b b4_p off_rel; ptr_add b b5_p off_rel |] in
+      for_u64 b (c64 b 0) nb (c64 b 16) (fun b0 ->
+        let bend = min_u64 b (bin64 b B64Add b0 (c64 b 16)) nb in
+        let c01_0 = vreg b (TStruct "b32_i32_t") in mov b c01_0 (b32_i32_zero b);
+        let c23_0 = vreg b (TStruct "b32_i32_t") in mov b c23_0 (b32_i32_zero b);
+        let c01_1 = vreg b (TStruct "b32_i32_t") in mov b c01_1 (b32_i32_zero b);
+        let c23_1 = vreg b (TStruct "b32_i32_t") in mov b c23_1 (b32_i32_zero b);
+        let c01_2 = vreg b (TStruct "b32_i32_t") in mov b c01_2 (b32_i32_zero b);
+        let c23_2 = vreg b (TStruct "b32_i32_t") in mov b c23_2 (b32_i32_zero b);
+        for_u64 b b0 bend (c64 b 1) (fun bi ->
+          let wrp = ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)) in
+          let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
+          let w0 = b256_load b wp in
+          let w1 = b256_load b (ptr_add b wp (c64 b 32)) in
+          let w2 = b256_load b (ptr_add b wp (c64 b 64)) in
+          let w3 = b256_load b (ptr_add b wp (c64 b 96)) in
+          let bi32 = bin64 b B64Shl bi (c64 b 5) in
+          let step_pair p c01 c23 =
+            let r0 = ld b WI16 (ptr_idx2 b xr.(p * 2) bi) 0 in
+            let r1 = ld b WI16 (ptr_idx2 b xr.(p * 2 + 1) bi) 0 in
+            let s00, s01, s02, s03 = mulhrs4 b wrp r0 in
+            let s10, s11, s12, s13 = mulhrs4 b wrp r1 in
+            let vx0 = b256_load b (ptr_add b xi.(p * 2) bi32) in
+            let vx1 = b256_load b (ptr_add b xi.(p * 2 + 1) bi32) in
+            mov b c01 (call b (TStruct "b32_i32_t") "ptlf_ext_isa_mac2x2_i8_b8"
+              [c01; vx0; vx1; w0; w1; s00; s01; s10; s11]);
+            mov b c23 (call b (TStruct "b32_i32_t") "ptlf_ext_isa_mac2x2_i8_b8"
+              [c23; vx0; vx1; w2; w3; s02; s03; s12; s13])
+          in
+          step_pair 0 c01_0 c23_0;
+          step_pair 1 c01_1 c23_1;
+          step_pair 2 c01_2 c23_2);
+        let acc_pair p c01 c23 =
+          let acc_slot slot_idx src field_idx =
+            let ptr = ptr_add b tot (c64 b (slot_idx * 32)) in
+            let f = vreg b TB256 in
+            ins b (IStructGet (f, src, "b32_i32_t", field_idx));
+            b256_store b ptr (call b TB256 "ptlf_ext_isa_chunk_acc_b8" [b256_load b ptr; f; sh_chunk])
+          in
+          let base = p * 8 in
+          acc_slot (base + 0) c01 0; acc_slot (base + 1) c01 1;
+          acc_slot (base + 2) c23 0; acc_slot (base + 3) c23 1;
+          acc_slot (base + 4) c01 2; acc_slot (base + 5) c01 3;
+          acc_slot (base + 6) c23 2; acc_slot (base + 7) c23 3
+        in
+        acc_pair 0 c01_0 c23_0;
+        acc_pair 1 c01_1 c23_1;
+        acc_pair 2 c01_2 c23_2);
+      for i = 0 to 23 do
+        st b WI32 out_hsum (i * 4) (call b TI32 "ptlf_ext_isa_hsum8_shr3_b8" [b256_load b (ptr_add b tot (c64 b (i * 32)))])
+      done;
+      term b TRetVoid | _ -> assert false);
+
   (* 4. ptlf_q8_tile4x1_raw_i8_simd (intercepted by hand-coded AVX2/VNNI on x86-64) *)
   def_fn "ptlf_q8_tile4x1_raw_i8_simd"
     [("out_hsum", TPtr); ("wi8_tile", TPtr); ("wrel_tile", TPtr);

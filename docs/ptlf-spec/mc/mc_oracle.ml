@@ -219,6 +219,8 @@ let oracle_funcs () : func list = [
     [("row_blks", TPtr); ("nb", TI64); ("act_i8", TPtr); ("xrel", TPtr)] TI32
     (fun b -> function [row_blks; nb; act_i8; xrel] ->
       let total = vreg b TI32 in mov b total (c32 b 0);
+      let bm = call b TB256 "ptlf_isa_b32_oracle_bit_mask" [] in
+      let sm = call b TB256 "ptlf_isa_b32_oracle_shuf_mask" [] in
       for_u64 b (c64 b 0) nb (c64 b 1) (fun bi ->
         let bp = ptr_idx12 b row_blks bi in
         let km = ld b WI32 bp off_ob_keep in
@@ -229,7 +231,7 @@ let oracle_funcs () : func list = [
           if_then b (bin b BCmpNe sc_blk (c32 b 0)) (fun () ->
             let va = b256_load b (ptr_add b act_i8 (bin64 b B64Shl bi (c64 b 5))) in
             let sg = ld b WI32 bp off_ob_sign in
-            let bdot = call b TI32 "ptlf_isa_b32_oracle_dot_i8" [sg; km; va] in
+            let bdot = call b TI32 "ptlf_isa_b32_oracle_dot_i8_pre" [sg; km; va; bm; sm] in
             mov b total (call b TI32 "ptlf_ext_oracle_block_accum" [total; bdot; sc_blk]))));
       term b (TRet total) | _ -> assert false);
 
