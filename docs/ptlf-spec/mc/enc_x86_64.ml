@@ -918,7 +918,8 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        vpermq a 0 0 216;
        ret a
      );
-     def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> xor_r32_r32 a rax rax; ret a)
+     def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> xor_r32_r32 a rax rax; ret a);
+     def_fn "ptlf_mc_isa_active_id" (fun () -> mov_r32_imm32 a rax 1; ret a)
    | AVX512_AMX ->
      def_fn "ptlf_mc_v16_lut_tbl" (fun () ->
        mov_r32_imm32 a rax 2825;
@@ -974,6 +975,21 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        call_sym a "ptlf_mc_x86_caps";
        mov_r32_imm32 a rsi 1;
        and_r32_r32 a rax rsi;
+       ret a);
+     def_fn "ptlf_mc_isa_active_id" (fun () ->
+       call_sym a "ptlf_mc_x86_caps";
+       mov_r32_r32 a rdx rax;
+       mov_r32_imm32 a rax 4;
+       mov_r32_imm32 a rsi 2;
+       test_r32_r32 a rdx rsi;
+       let l_done = fresh_lbl a in
+       jcc_lbl a 0x85 l_done;
+       mov_r32_imm32 a rax 3;
+       mov_r32_imm32 a rsi 1;
+       test_r32_r32 a rdx rsi;
+       jcc_lbl a 0x85 l_done;
+       mov_r32_imm32 a rax 2;
+       bind_lbl a l_done;
        ret a);
      def_fn "ptlf_mc_amx_gemm_16x16" (fun () ->
        (* rdi=C_ptr, rsi=C_stride, rdx=A_ptr, rcx=A_stride, r8=B_ptr, r9=B_stride *)

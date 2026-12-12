@@ -160,14 +160,11 @@ static inline bool ptlf_arch_is_non_causal(llm_arch arch) {
     }
 }
 
+extern "C" void ptlf_opt_settings_for_causal(int32_t non_causal, ptlf_opt_settings_t * out_opt);
+
 static inline ptlf_opt_settings_t ptlf_model_opt_settings(const llama_model & model) {
-    const bool non_causal = ptlf_arch_is_non_causal(model.arch);
     ptlf_opt_settings_t opt = {};
-    opt.bpw             = 7;
-    opt.diffusion_blk   = non_causal ? 0 : PTLF_DIFF_DEFAULT_BLK;
-    opt.oracle_refresh  = non_causal ? 0 : ptlf_ext_oracle_default_refresh();
-    opt.oracle_kfrac_q8 = PTLF_ORACLE_DEFAULT_KFRAC_Q8;
-    opt.tg_staged       = non_causal ? 0 : (ptlf_ext_ptlf_tg_enable_m3_stage() != 0 ? 1 : 0);
+    ptlf_opt_settings_for_causal(ptlf_arch_is_non_causal(model.arch) ? 1 : 0, &opt);
     return opt;
 }
 

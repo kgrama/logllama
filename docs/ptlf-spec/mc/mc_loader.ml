@@ -573,4 +573,21 @@ let loader_funcs () : func list = [
               st b WI32 out off_left_rot (c32 b 1);
               callv b "free" [rot_w]));
       term b TRetVoid | _ -> assert false);
+
+  (* 7. ptlf_opt_settings_for_causal *)
+  def_fn "ptlf_opt_settings_for_causal" [("non_causal", TI32); ("out_opt", TPtr)] TVoid
+    (fun b -> function [non_causal; out_opt] ->
+      st b WI32 out_opt 0 (c32 b 7);
+      st b WI32 out_opt 12 (c32 b 16);
+      if_else b (bin b BCmpNe non_causal (c32 b 0))
+        (fun () ->
+          st b WI32 out_opt 4 (c32 b 0);
+          st b WI32 out_opt 8 (c32 b 0);
+          st b WI32 out_opt 16 (c32 b 0))
+        (fun () ->
+          st b WI32 out_opt 4 (c32 b 8);
+          st b WI32 out_opt 8 (call b TI32 "ptlf_ext_oracle_default_refresh" []);
+          let stg = call b TI32 "ptlf_ext_ptlf_tg_enable_m3_stage" [] in
+          st b WI32 out_opt 16 (bin b BCmpNe stg (c32 b 0)));
+      term b TRetVoid | _ -> assert false);
 ]
