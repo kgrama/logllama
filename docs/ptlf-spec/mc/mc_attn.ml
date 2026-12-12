@@ -106,9 +106,15 @@ let attn_funcs () : func list = [
       let th1 = bin64 b B64UDiv (bin64 b B64Mul total_th (bin64 b B64Add ith64 (c64 b 1))) nth64 in
       let n_rot64 = i32_to_i64z b n_rot in
       let half64 = i32_to_i64z b half in
-      let angles = call b TPtr "malloc" [bin64 b B64Shl n_rot64 (c64 b 1)] in
-      let ang_c = call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)] in
-      let ang_s = call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)] in
+      let ang_stk = alloca b 512 and ac_stk = alloca b 256 and as_stk = alloca b 256 in
+      let angles = vreg b TPtr and ang_c = vreg b TPtr and ang_s = vreg b TPtr in
+      let use_heap = bin64 b B64CmpUGt n_rot64 (c64 b 256) in
+      if_else b use_heap
+        (fun () ->
+          mov b angles (call b TPtr "malloc" [bin64 b B64Shl n_rot64 (c64 b 1)]);
+          mov b ang_c  (call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)]);
+          mov b ang_s  (call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)]))
+        (fun () -> mov b angles ang_stk; mov b ang_c ac_stk; mov b ang_s as_stk);
       let rope_step = ld b WI64 args off_ra_rope_step in
       let sin_qtr = ld b WI64 args off_ra_sin_qtr in
       let cv_p = alloca b 4 and sv_p = alloca b 4 in
@@ -132,9 +138,10 @@ let attn_funcs () : func list = [
         let off = bin64 b B64Add (bin64 b B64Mul t ne0) (bin64 b B64Mul h hd64) in
         ignore (call b TVoid "ptlf_rope_apply_head_simd"
           [ptr_idx2 b dst off; ptr_idx2 b x off; angles; ang_c; ang_s; hd; n_rot; half; is_split]));
-      ignore (call b TVoid "free" [angles]);
-      ignore (call b TVoid "free" [ang_c]);
-      ignore (call b TVoid "free" [ang_s]);
+      if_then b use_heap (fun () ->
+        ignore (call b TVoid "free" [angles]);
+        ignore (call b TVoid "free" [ang_c]);
+        ignore (call b TVoid "free" [ang_s]));
       term b TRetVoid | _ -> assert false);
 
   (* 3. ptlf_rope_qk_pos_core *)
@@ -161,9 +168,15 @@ let attn_funcs () : func list = [
       let th0 = bin64 b B64UDiv (bin64 b B64Mul total_th ith64) nth64 in
       let th1 = bin64 b B64UDiv (bin64 b B64Mul total_th (bin64 b B64Add ith64 (c64 b 1))) nth64 in
       let n_rot64 = i32_to_i64z b n_rot and half64 = i32_to_i64z b half in
-      let angles = call b TPtr "malloc" [bin64 b B64Shl n_rot64 (c64 b 1)] in
-      let ang_c = call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)] in
-      let ang_s = call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)] in
+      let ang_stk = alloca b 512 and ac_stk = alloca b 256 and as_stk = alloca b 256 in
+      let angles = vreg b TPtr and ang_c = vreg b TPtr and ang_s = vreg b TPtr in
+      let use_heap = bin64 b B64CmpUGt n_rot64 (c64 b 256) in
+      if_else b use_heap
+        (fun () ->
+          mov b angles (call b TPtr "malloc" [bin64 b B64Shl n_rot64 (c64 b 1)]);
+          mov b ang_c  (call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)]);
+          mov b ang_s  (call b TPtr "malloc" [bin64 b B64Shl half64 (c64 b 1)]))
+        (fun () -> mov b angles ang_stk; mov b ang_c ac_stk; mov b ang_s as_stk);
       let rope_step = ld b WI64 args off_ra_rope_step in
       let sin_qtr = ld b WI64 args off_ra_sin_qtr in
       let q_elems = bin64 b B64Mul nq n_tokens in
@@ -197,9 +210,10 @@ let attn_funcs () : func list = [
             let off = bin64 b B64Add (bin64 b B64Mul t nk) (bin64 b B64Mul hk hd64) in
             ignore (call b TVoid "ptlf_rope_apply_head_simd"
               [ptr_idx2 b dst_k off; ptr_idx2 b src_k off; angles; ang_c; ang_s; hd; n_rot; half; is_split])));
-      ignore (call b TVoid "free" [angles]);
-      ignore (call b TVoid "free" [ang_c]);
-      ignore (call b TVoid "free" [ang_s]);
+      if_then b use_heap (fun () ->
+        ignore (call b TVoid "free" [angles]);
+        ignore (call b TVoid "free" [ang_c]);
+        ignore (call b TVoid "free" [ang_s]));
       term b TRetVoid | _ -> assert false);
 
   (* 4. ptlf_radix_kv_push_core *)
@@ -281,9 +295,17 @@ let attn_funcs () : func list = [
       let nb_hd = bin64 b B64Shr (bin64 b B64Add hd64 (c64 b 31)) (c64 b 5) in
       let j_init = i32_to_i64z b (call b TI32 "ptlf_ext_ptlf_attn_sched_init" [ith]) in
       let j_step = i32_to_i64z b (call b TI32 "ptlf_ext_ptlf_attn_sched_step" [nth]) in
-      let qi16 = call b TPtr "malloc" [bin64 b B64Shl nb_hd (c64 b 6)] in
-      let qsc = call b TPtr "malloc" [bin64 b B64Shl nb_hd (c64 b 1)] in
-      let qrel = call b TPtr "malloc" [bin64 b B64Shl nb_hd (c64 b 1)] in
+      let qi16_stk = alloca b 1024 and qsc_stk = alloca b 32 and qrel_stk = alloca b 32 in
+      let qi16 = vreg b TPtr and qsc = vreg b TPtr and qrel = vreg b TPtr in
+      let use_q_heap = bin64 b B64CmpUGt nb_hd (c64 b 16) in
+      if_else b use_q_heap
+        (fun () ->
+          mov b qi16 (call b TPtr "malloc" [bin64 b B64Shl nb_hd (c64 b 6)]);
+          mov b qsc  (call b TPtr "malloc" [bin64 b B64Shl nb_hd (c64 b 1)]);
+          mov b qrel (call b TPtr "malloc" [bin64 b B64Shl nb_hd (c64 b 1)]))
+        (fun () -> mov b qi16 qi16_stk; mov b qsc qsc_stk; mov b qrel qrel_stk);
+      let scores_stk = alloca b 1024 and probs_stk = alloca b 1024 and pv_sc_stk = alloca b 1024 in
+      let v_sc_stk = alloca b 1024 and pv_rel_stk = alloca b 1024 and v_ptrs_stk = alloca b 4096 in
       let q_q_p = alloca b 4 and q_nz_p = alloca b 4 in
       let q_pv_p = alloca b 4 and nz_pv_p = alloca b 4 in
       let rot_blk = alloca b 64 and va_tot = alloca b 128 in
@@ -321,12 +343,20 @@ let attn_funcs () : func list = [
       st b WI16 q_q_p 0 (c32 b 0); st b WI16 q_nz_p 0 (c32 b 0);
       ignore (call b TVoid "ptlf_m9_compute_rel_scales_simd" [qrel; q_q_p; q_nz_p; qsc; nb_hd]);
       let q_q = ld b WI16 q_q_p 0 and q_nz = ld b WU16 q_nz_p 0 in
-      let scores = call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)] in
-      let probs  = call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)] in
-      let pv_sc  = call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)] in
-      let v_sc   = call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)] in
-      let pv_rel = call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)] in
-      let v_ptrs = call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 3)] in
+      let scores = vreg b TPtr and probs = vreg b TPtr and pv_sc = vreg b TPtr in
+      let v_sc = vreg b TPtr and pv_rel = vreg b TPtr and v_ptrs = vreg b TPtr in
+      let use_ctx_heap = bin64 b B64CmpUGt n_ctx (c64 b 512) in
+      if_else b use_ctx_heap
+        (fun () ->
+          mov b scores (call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)]);
+          mov b probs  (call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)]);
+          mov b pv_sc  (call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)]);
+          mov b v_sc   (call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)]);
+          mov b pv_rel (call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 1)]);
+          mov b v_ptrs (call b TPtr "malloc" [bin64 b B64Shl n_ctx (c64 b 3)]))
+        (fun () ->
+          mov b scores scores_stk; mov b probs probs_stk; mov b pv_sc pv_sc_stk;
+          mov b v_sc v_sc_stk; mov b pv_rel pv_rel_stk; mov b v_ptrs v_ptrs_stk);
       let seq_arr = ld b WI64 sl off_rms_seq in
       for_u64 b (c64 b 0) n_ctx (c64 b 1) (fun c ->
         let node = ld b WI64 (ptr_add b seq_arr (bin64 b B64Shl (bin64 b B64Add c_start c) (c64 b 3))) 0 in
@@ -375,18 +405,20 @@ let attn_funcs () : func list = [
             st b WI16 vsc_tmp 0 (c32 b 0);
             ignore (call b TVoid "ptlf_already_rot32_to_m9_simd" [vq_tmp; vsc_tmp; rot_blk]);
             ignore (call b TVoid "ptlf_m9_dequant_block_p16" [ptr_idx2 b out_h off; vq_tmp; ld b WU16 vsc_tmp 0; blen])));
-      ignore (call b TVoid "free" [scores]);
-      ignore (call b TVoid "free" [probs]);
-      ignore (call b TVoid "free" [pv_sc]);
-      ignore (call b TVoid "free" [v_sc]);
-      ignore (call b TVoid "free" [pv_rel]);
-      ignore (call b TVoid "free" [v_ptrs]);
+      if_then b use_ctx_heap (fun () ->
+        ignore (call b TVoid "free" [scores]);
+        ignore (call b TVoid "free" [probs]);
+        ignore (call b TVoid "free" [pv_sc]);
+        ignore (call b TVoid "free" [v_sc]);
+        ignore (call b TVoid "free" [pv_rel]);
+        ignore (call b TVoid "free" [v_ptrs]));
       mov b j (bin64 b B64Add j j_step);
       term b (TJmp ljh);
       bind b lje;
-      ignore (call b TVoid "free" [qi16]);
-      ignore (call b TVoid "free" [qsc]);
-      ignore (call b TVoid "free" [qrel]);
+      if_then b use_q_heap (fun () ->
+        ignore (call b TVoid "free" [qi16]);
+        ignore (call b TVoid "free" [qsc]);
+        ignore (call b TVoid "free" [qrel]));
       term b TRetVoid | _ -> assert false);
 
   (* 6. ptlf_qkv_fused_core *)

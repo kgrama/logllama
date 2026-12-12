@@ -616,8 +616,14 @@ let ffn_funcs () : func list = [
             ignore (call b TVoid "free" [a_rel16]);
             ignore (call b TVoid "free" [a_u8]));
           if_then b (bin b BAnd (bin b BCmpNe ok_amx (c32 b 0)) (bin64 b B64CmpULt t_amx_end n_tokens)) (fun () ->
-            let a1_u8 = call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 5)] in
-            let a1_rel = call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 1)] in
+            let a1_u8_stk = alloca b 8192 and a1_rel_stk = alloca b 512 in
+            let a1_u8 = vreg b TPtr and a1_rel = vreg b TPtr in
+            let use_a1_heap = bin64 b B64CmpUGt nb (c64 b 256) in
+            if_else b use_a1_heap
+              (fun () ->
+                mov b a1_u8  (call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 5)]);
+                mov b a1_rel (call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 1)]))
+              (fun () -> mov b a1_u8 a1_u8_stk; mov b a1_rel a1_rel_stk);
             if_else b (bin b BAnd (bin64 b B64CmpNe a1_u8 (c64 b 0)) (bin64 b B64CmpNe a1_rel (c64 b 0)))
               (fun () ->
                 let nz_p = alloca b 4 in
@@ -658,8 +664,9 @@ let ffn_funcs () : func list = [
                         [ptr_idx2 b dst_p16 (bin64 b B64Add (bin64 b B64Mul tt n_rows) r); c32 b 0;
                          bin64 b B64Shl (bin64 b B64Sub r_amx_end r) (c64 b 1)]))))
               (fun () -> mov b ok_amx (c32 b 0));
-            ignore (call b TVoid "free" [a1_rel]);
-            ignore (call b TVoid "free" [a1_u8]));
+            if_then b use_a1_heap (fun () ->
+              ignore (call b TVoid "free" [a1_rel]);
+              ignore (call b TVoid "free" [a1_u8])));
           if_then b (bin b BCmpNe ok_amx (c32 b 0)) (fun () -> mov b r r_amx_end)));
       (* Path C: 4-row blocked tile4x2 / tile4x1 *)
       let out_pair = alloca b 16 in
@@ -972,8 +979,14 @@ let ffn_funcs () : func list = [
             ignore (call b TVoid "free" [a_rel16]);
             ignore (call b TVoid "free" [a_u8]));
           if_then b (bin b BAnd (bin b BCmpNe ok_amx (c32 b 0)) (bin64 b B64CmpULt t_amx_end n_tokens)) (fun () ->
-            let a1_u8 = call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 5)] in
-            let a1_rel = call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 1)] in
+            let a1_u8_stk = alloca b 8192 and a1_rel_stk = alloca b 512 in
+            let a1_u8 = vreg b TPtr and a1_rel = vreg b TPtr in
+            let use_a1_heap = bin64 b B64CmpUGt nb (c64 b 256) in
+            if_else b use_a1_heap
+              (fun () ->
+                mov b a1_u8  (call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 5)]);
+                mov b a1_rel (call b TPtr "malloc" [bin64 b B64Shl nb (c64 b 1)]))
+              (fun () -> mov b a1_u8 a1_u8_stk; mov b a1_rel a1_rel_stk);
             if_else b (bin b BAnd (bin64 b B64CmpNe a1_u8 (c64 b 0)) (bin64 b B64CmpNe a1_rel (c64 b 0)))
               (fun () ->
                 let nz_p = alloca b 4 and q256_p = alloca b 4 and rsm_p = alloca b 4 in
@@ -1022,8 +1035,9 @@ let ffn_funcs () : func list = [
                       let dst_m = ptr_idx2 b dst_p16 (bin64 b B64Add (bin64 b B64Mul tt n_rows) r) in
                       for_u64 b (c64 b 0) (bin64 b B64Sub r_amx_end r) (c64 b 1) (fun k -> st b WI16 (ptr_idx2 b dst_m k) 0 zv))))
               (fun () -> mov b ok_amx (c32 b 0));
-            ignore (call b TVoid "free" [a1_rel]);
-            ignore (call b TVoid "free" [a1_u8]));
+            if_then b use_a1_heap (fun () ->
+              ignore (call b TVoid "free" [a1_rel]);
+              ignore (call b TVoid "free" [a1_u8])));
           if_then b (bin b BCmpNe ok_amx (c32 b 0)) (fun () -> mov b r r_amx_end)));
       (* 4-row tile4x2 / tile4x1 path *)
       let gp = alloca b 16 and up = alloca b 16 in
