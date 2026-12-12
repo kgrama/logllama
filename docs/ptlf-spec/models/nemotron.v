@@ -18,10 +18,10 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition m_nemotron_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
+Definition m_nemotron_cfg : model_cfg := mk_model_cfg ARCH_NEMOTRON false false.
 
 Theorem m_nemotron_flags :
-  model_flags_of m_nemotron_cfg = mk_model_flags false false false false false false false.
+  model_flags_of m_nemotron_cfg = mk_model_flags false false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_nemotron_opt : model_opt_settings := opt_settings_of true.

@@ -170,6 +170,7 @@ Extraction "ptlf_extracted.ml"
   loader_attn_scale_is_one
   loader_embd_scale_enabled
   loader_inv_logit_scale
+  loader_use_swiglu_clamped
   loader_kv_src_layer
   loader_can_left_rot
   loader_router_gamma_sel

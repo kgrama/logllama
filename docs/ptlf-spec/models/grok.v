@@ -20,7 +20,7 @@ Open Scope Z_scope.
 Definition m_grok_cfg : model_cfg := mk_model_cfg ARCH_GROK false false.
 
 Theorem m_grok_flags :
-  model_flags_of m_grok_cfg = mk_model_flags true false false false true false false.
+  model_flags_of m_grok_cfg = mk_model_flags true false false false true false false false.
 Proof. reflexivity. Qed.
 
 Definition m_grok_opt : model_opt_settings := opt_settings_of true.

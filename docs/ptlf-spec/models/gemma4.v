@@ -20,7 +20,7 @@ Open Scope Z_scope.
 Definition m_gemma4_cfg : model_cfg := mk_model_cfg ARCH_GEMMA4 false true.
 
 Theorem m_gemma4_flags :
-  model_flags_of m_gemma4_cfg = mk_model_flags true false true false true true false.
+  model_flags_of m_gemma4_cfg = mk_model_flags true false true false true true false false.
 Proof. reflexivity. Qed.
 
 Definition m_gemma4_opt : model_opt_settings := opt_settings_of true.

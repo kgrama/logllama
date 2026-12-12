@@ -18,10 +18,10 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition m_plamo3_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
+Definition m_plamo3_cfg : model_cfg := mk_model_cfg ARCH_SSM_RWKV false false.
 
 Theorem m_plamo3_flags :
-  model_flags_of m_plamo3_cfg = mk_model_flags false false false false false false false.
+  model_flags_of m_plamo3_cfg = mk_model_flags false false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_plamo3_opt : model_opt_settings := opt_settings_of true.

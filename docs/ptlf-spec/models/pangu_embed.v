@@ -17,10 +17,10 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition m_pangu_embed_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
+Definition m_pangu_embed_cfg : model_cfg := mk_model_cfg ARCH_BERT false false.
 
 Theorem m_pangu_embed_flags :
-  model_flags_of m_pangu_embed_cfg = mk_model_flags false false false false false false false.
+  model_flags_of m_pangu_embed_cfg = mk_model_flags false false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_pangu_embed_opt : model_opt_settings := opt_settings_of false.

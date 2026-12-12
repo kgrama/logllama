@@ -134,6 +134,130 @@ static inline int32_t ptlf_arch_id(llm_arch arch) {
         case LLM_ARCH_GRANITE_HYBRID:
         case LLM_ARCH_GRANITE_SWA:
         case LLM_ARCH_GRANITE_SWITCH:   return 11;
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_LLAMA4:
+        case LLM_ARCH_LLAMA_EMBED:
+        case LLM_ARCH_SMOLLM3:
+        case LLM_ARCH_DECI:
+        case LLM_ARCH_ARCEE:
+        case LLM_ARCH_OPENELM:
+        case LLM_ARCH_PLM:
+        case LLM_ARCH_NANBEIGE:
+        case LLM_ARCH_MELLUM:
+        case LLM_ARCH_CHAMELEON:
+        case LLM_ARCH_REFACT:
+        case LLM_ARCH_XVERSE:
+        case LLM_ARCH_ORION:
+        case LLM_ARCH_INTERNLM2:
+        case LLM_ARCH_BAICHUAN:
+        case LLM_ARCH_SEED_OSS:
+        case LLM_ARCH_APERTUS:
+        case LLM_ARCH_MAINCODER:
+        case LLM_ARCH_MAION_CODER:      return 12;
+        case LLM_ARCH_QWEN:
+        case LLM_ARCH_QWEN2:
+        case LLM_ARCH_QWEN2MOE:
+        case LLM_ARCH_QWEN2VL:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_QWEN3VL:
+        case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN3TTS:
+        case LLM_ARCH_FLINT:
+        case LLM_ARCH_CLEF:
+        case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLOVER_MOE:       return 13;
+        case LLM_ARCH_DEEPSEEK:
+        case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_DEEPSEEK2OCR:
+        case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_XING4_0:          return 14;
+        case LLM_ARCH_MISTRAL3:
+        case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_MISTRAL_LARGE4:   return 15;
+        case LLM_ARCH_COMMAND_R:
+        case LLM_ARCH_COHERE2:
+        case LLM_ARCH_COHERE2MOE:
+        case LLM_ARCH_COHERE_ASR_V2:    return 16;
+        case LLM_ARCH_PHI2:
+        case LLM_ARCH_PHI3:
+        case LLM_ARCH_PHIMOE:           return 17;
+        case LLM_ARCH_CHATGLM:
+        case LLM_ARCH_GLM4:
+        case LLM_ARCH_GLM4_MOE:
+        case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM5_NEXT:        return 18;
+        case LLM_ARCH_NEMOTRON:
+        case LLM_ARCH_NEMOTRON_H:
+        case LLM_ARCH_NEMOTRON_H_MOE:   return 19;
+        case LLM_ARCH_MINICPM:
+        case LLM_ARCH_MINICPM3:
+        case LLM_ARCH_MINICPM5_MOE:     return 20;
+        case LLM_ARCH_MINIMAX_01:
+        case LLM_ARCH_MINIMAX_M2:       return 21;
+        case LLM_ARCH_OPENAI_MOE:
+        case LLM_ARCH_MINIMAX_M3:       return 22;
+        case LLM_ARCH_FALCON:
+        case LLM_ARCH_FALCON_H1:        return 23;
+        case LLM_ARCH_HUNYUAN_DENSE:
+        case LLM_ARCH_HUNYUAN_MOE:
+        case LLM_ARCH_HUNYUAN_VL:
+        case LLM_ARCH_HY_V3:
+        case LLM_ARCH_HY_V4:            return 24;
+        case LLM_ARCH_EXAONE:
+        case LLM_ARCH_EXAONE4:
+        case LLM_ARCH_EXAONE_MOE:       return 25;
+        case LLM_ARCH_OLMO:
+        case LLM_ARCH_OLMO2:
+        case LLM_ARCH_OLMOE:            return 26;
+        case LLM_ARCH_LFM2:
+        case LLM_ARCH_LFM2MOE:
+        case LLM_ARCH_LFM3:             return 27;
+        case LLM_ARCH_BERT:
+        case LLM_ARCH_MODERN_BERT:
+        case LLM_ARCH_NOMIC_BERT:
+        case LLM_ARCH_NOMIC_BERT_MOE:
+        case LLM_ARCH_NEO_BERT:
+        case LLM_ARCH_JINA_BERT_V2:
+        case LLM_ARCH_JINA_BERT_V3:
+        case LLM_ARCH_EUROBERT:
+        case LLM_ARCH_PANGU_EMBED:      return 28;
+        case LLM_ARCH_T5:
+        case LLM_ARCH_T5ENCODER:        return 29;
+        case LLM_ARCH_GPT2:
+        case LLM_ARCH_GPTJ:
+        case LLM_ARCH_GPTNEOX:
+        case LLM_ARCH_MPT:
+        case LLM_ARCH_BLOOM:
+        case LLM_ARCH_STARCODER:
+        case LLM_ARCH_STARCODER2:
+        case LLM_ARCH_CODESHELL:
+        case LLM_ARCH_STABLELM:
+        case LLM_ARCH_JAIS:
+        case LLM_ARCH_JAIS2:
+        case LLM_ARCH_DBRX:
+        case LLM_ARCH_ARCTIC:           return 30;
+        case LLM_ARCH_MAMBA:
+        case LLM_ARCH_MAMBA2:
+        case LLM_ARCH_JAMBA:
+        case LLM_ARCH_RWKV6:
+        case LLM_ARCH_RWKV6QWEN2:
+        case LLM_ARCH_RWKV7:
+        case LLM_ARCH_ARWKV7:
+        case LLM_ARCH_PLAMO:
+        case LLM_ARCH_PLAMO2:
+        case LLM_ARCH_PLAMO3:
+        case LLM_ARCH_BAILINGMOE:
+        case LLM_ARCH_BAILINGMOE2:
+        case LLM_ARCH_BAILINGMOE3:
+        case LLM_ARCH_ERNIE4_5:
+        case LLM_ARCH_ERNIE4_5_MOE:
+        case LLM_ARCH_KIMI_LINEAR:
+        case LLM_ARCH_KIMI_K3:
+        case LLM_ARCH_KIMI_K31:         return 31;
         default:                    return 0;
     }
 }
@@ -327,6 +451,10 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                 dst_l.use_reglu      = ptlf_ext_loader_use_reglu(arch_id);
                 dst_l.use_v_norm     = ptlf_ext_loader_use_v_norm(arch_id);
                 dst_l.moe_pre_attn_router = ptlf_ext_loader_moe_pre_attn_router(arch_id);
+                if (ptlf_ext_loader_use_swiglu_clamped(arch_id)) {
+                    dst_l.swiglu_alpha = ptlf_encode_f64(1.702);
+                    dst_l.swiglu_limit = ptlf_encode_f64(7.0);
+                }
                 dst_l.moe_use_sigmoid = (model.hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) ? 1 : 0;
                 dst_l.laurel_l_raw           = ptlf_wrap_native_2d(src_l.laurel_l);
                 dst_l.laurel_r_raw           = ptlf_wrap_native_2d(src_l.laurel_r);

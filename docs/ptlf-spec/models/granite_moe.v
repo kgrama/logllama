@@ -21,7 +21,7 @@ Open Scope Z_scope.
 Definition m_granite_moe_cfg : model_cfg := mk_model_cfg ARCH_GRANITE false false.
 
 Theorem m_granite_moe_flags :
-  model_flags_of m_granite_moe_cfg = mk_model_flags false false false false false false true.
+  model_flags_of m_granite_moe_cfg = mk_model_flags false false false false false false true false.
 Proof. reflexivity. Qed.
 
 Definition m_granite_moe_opt : model_opt_settings := opt_settings_of true.

@@ -169,7 +169,14 @@ Qed.
 (*   5=GEMMA and GEMMA_EMBEDDING, 6=GEMMA3N and GEMMA_EMBEDDING2,        *)
 (*   7=GEMMA4_ASSISTANT, 8=SPARK2_5, 9=GROK,                             *)
 (*   10=DEEPSEEK41, HY_V4_FLASH and QWEN4EXP (PLE with SiLU),            *)
-(*   11=GRANITE, GRANITE_MOE, GRANITE_HYBRID, GRANITE_SWA, GRANITE_SWITCH*)
+(*   11=GRANITE family (inv_logit_scale),                                *)
+(*   12=LLAMA family, 13=QWEN family, 14=DEEPSEEK family,                *)
+(*   15=MISTRAL family, 16=COHERE family, 17=PHI family,                 *)
+(*   18=GLM family, 19=NEMOTRON family, 20=MINICPM family,               *)
+(*   21=MINIMAX family, 22=SWIGLU_CLAMPED (OPENAI_MOE, MINIMAX_M3),      *)
+(*   23=FALCON family, 24=HUNYUAN family, 25=EXAONE family,              *)
+(*   26=OLMO family, 27=LFM family, 28=BERT family, 29=T5 family,        *)
+(*   30=GPT/legacy family, 31=SSM/RWKV/MoE-hybrid family                 *)
 (* ===================================================================== *)
 
 (* GELU feed-forward: ids 1, 2 and 5 to 9.  A PLE or AltUp tensor also
@@ -209,6 +216,10 @@ Definition loader_embd_scale_enabled (arch_id : Z) (has_ple_or_altup : bool) : b
 (* Logit scale divides logits by f_logit_scale instead of multiplying: id 11 (Granite family). *)
 Definition loader_inv_logit_scale (arch_id : Z) : bool :=
   arch_id =? 11.
+
+(* Clamped SwiGLU (alpha=1.702, limit=7.0): id 22 (OpenAI-MoE, MiniMax-M3). *)
+Definition loader_use_swiglu_clamped (arch_id : Z) : bool :=
+  arch_id =? 22.
 
 (* The embedding scale is on only where the GELU feed-forward is on. *)
 Theorem loader_embd_scale_implies_geglu : forall a pa,

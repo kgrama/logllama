@@ -18,10 +18,10 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition m_jina_bert_v3_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
+Definition m_jina_bert_v3_cfg : model_cfg := mk_model_cfg ARCH_BERT false false.
 
 Theorem m_jina_bert_v3_flags :
-  model_flags_of m_jina_bert_v3_cfg = mk_model_flags false false false false false false false.
+  model_flags_of m_jina_bert_v3_cfg = mk_model_flags false false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_jina_bert_v3_opt : model_opt_settings := opt_settings_of false.

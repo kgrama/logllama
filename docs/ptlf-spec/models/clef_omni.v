@@ -17,10 +17,10 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition m_clef_omni_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
+Definition m_clef_omni_cfg : model_cfg := mk_model_cfg ARCH_QWEN false false.
 
 Theorem m_clef_omni_flags :
-  model_flags_of m_clef_omni_cfg = mk_model_flags false false false false false false false.
+  model_flags_of m_clef_omni_cfg = mk_model_flags false false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_clef_omni_opt : model_opt_settings := opt_settings_of true.
@@ -82,6 +82,6 @@ Proof. exact moe_layer_selection. Qed.
 
 (* Loader weight normalization with no expert_weights_norm key. *)
 Theorem m_clef_omni_moe_norm_weights : forall router_scale,
-  loader_moe_norm_weights ARCH_OTHER false false router_scale
+  loader_moe_norm_weights ARCH_QWEN false false router_scale
   = orb false router_scale.
 Proof. intros []; reflexivity. Qed.

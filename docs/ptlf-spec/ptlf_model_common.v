@@ -38,8 +38,28 @@ Definition ARCH_GEMMA3N      : Z := 6.
 Definition ARCH_GEMMA4_ASST  : Z := 7.
 Definition ARCH_SPARK2_5     : Z := 8.
 Definition ARCH_GROK         : Z := 9.
-Definition ARCH_PLE_SWIGLU   : Z := 10.
-Definition ARCH_GRANITE      : Z := 11.
+Definition ARCH_PLE_SWIGLU     : Z := 10.
+Definition ARCH_GRANITE        : Z := 11.
+Definition ARCH_LLAMA          : Z := 12.
+Definition ARCH_QWEN           : Z := 13.
+Definition ARCH_DEEPSEEK       : Z := 14.
+Definition ARCH_MISTRAL        : Z := 15.
+Definition ARCH_COHERE         : Z := 16.
+Definition ARCH_PHI            : Z := 17.
+Definition ARCH_GLM            : Z := 18.
+Definition ARCH_NEMOTRON       : Z := 19.
+Definition ARCH_MINICPM        : Z := 20.
+Definition ARCH_MINIMAX        : Z := 21.
+Definition ARCH_SWIGLU_CLAMPED : Z := 22.
+Definition ARCH_FALCON         : Z := 23.
+Definition ARCH_HUNYUAN        : Z := 24.
+Definition ARCH_EXAONE         : Z := 25.
+Definition ARCH_OLMO           : Z := 26.
+Definition ARCH_LFM            : Z := 27.
+Definition ARCH_BERT           : Z := 28.
+Definition ARCH_T5             : Z := 29.
+Definition ARCH_GPT            : Z := 30.
+Definition ARCH_SSM_RWKV       : Z := 31.
 
 Record model_cfg : Type := mk_model_cfg {
   mc_arch      : Z;
@@ -54,7 +74,8 @@ Record model_flags : Type := mk_model_flags {
   mf_moe_pre_attn    : bool;
   mf_attn_scale_one  : bool;
   mf_embd_scale      : bool;
-  mf_inv_logit_scale : bool
+  mf_inv_logit_scale : bool;
+  mf_swiglu_clamped  : bool
 }.
 
 Record model_opt_settings : Type := mk_model_opt_settings {
@@ -85,11 +106,16 @@ Definition model_flags_of (c : model_cfg) : model_flags :=
     (loader_moe_pre_attn_router (mc_arch c))
     (loader_attn_scale_is_one (mc_arch c) (mc_has_altup c))
     (loader_embd_scale_enabled (mc_arch c) pa)
-    (loader_inv_logit_scale (mc_arch c)).
+    (loader_inv_logit_scale (mc_arch c))
+    (loader_use_swiglu_clamped (mc_arch c)).
 
 Theorem loader_inv_logit_scale_iff : forall a,
   loader_inv_logit_scale a = true <-> a = ARCH_GRANITE.
 Proof. intro a. unfold loader_inv_logit_scale, ARCH_GRANITE. apply Z.eqb_eq. Qed.
+
+Theorem loader_swiglu_clamped_iff : forall a,
+  loader_use_swiglu_clamped a = true <-> a = ARCH_SWIGLU_CLAMPED.
+Proof. intro a. unfold loader_use_swiglu_clamped, ARCH_SWIGLU_CLAMPED. apply Z.eqb_eq. Qed.
 
 Theorem loader_reglu_iff : forall a,
   loader_use_reglu a = true <-> a = ARCH_SMALLTHINKER.

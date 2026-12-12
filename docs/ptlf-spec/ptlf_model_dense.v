@@ -94,7 +94,7 @@ Qed.
 Definition other_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
 
 Theorem other_flags :
-  model_flags_of other_cfg = mk_model_flags false false false false false false false.
+  model_flags_of other_cfg = mk_model_flags false false false false false false false false.
 Proof. reflexivity. Qed.
 
 Theorem other_dense_glu : dense_glu_kind (model_flags_of other_cfg) = GluSwi.

@@ -17,10 +17,10 @@ Import ListNotations.
 
 Open Scope Z_scope.
 
-Definition m_openai_moe_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
+Definition m_openai_moe_cfg : model_cfg := mk_model_cfg ARCH_SWIGLU_CLAMPED false false.
 
 Theorem m_openai_moe_flags :
-  model_flags_of m_openai_moe_cfg = mk_model_flags false false false false false false false.
+  model_flags_of m_openai_moe_cfg = mk_model_flags false false false false false false false true.
 Proof. reflexivity. Qed.
 
 Definition m_openai_moe_opt : model_opt_settings := opt_settings_of true.
@@ -83,7 +83,7 @@ Proof. exact moe_layer_selection. Qed.
 
 (* Loader weight normalization with no expert_weights_norm key. *)
 Theorem m_openai_moe_moe_norm_weights : forall router_scale,
-  loader_moe_norm_weights ARCH_OTHER false true router_scale
+  loader_moe_norm_weights ARCH_SWIGLU_CLAMPED false true router_scale
   = orb true router_scale.
 Proof. intros []; reflexivity. Qed.
 
