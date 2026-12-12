@@ -468,11 +468,27 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
   List.iter (fun blk ->
     List.iter (function
       | ICall (_, _, args) | ICallVoid (_, args) ->
-        let need = List.length args * 16 in
+        let need = List.fold_left (fun acc av ->
+          let sz = match Hashtbl.find_opt fn.fn_vregs av with
+            | Some t -> max 32 ((ty_size structs t + 15) land (lnot 15))
+            | None -> 32
+          in
+          acc + sz
+        ) 0 args in
         if need > !max_out_stack then max_out_stack := need
       | _ -> ()
     ) blk.b_instrs
   ) fn.fn_blocks;
+
+  (* Run graph-coloring register allocator (14 GPRs + 16 NEON Q regs, coalescing + call-site splitting) *)
+  let tregs : Regalloc.target_regs = {
+    gpr_callee = [19; 20; 21; 22; 23; 24; 25; 26; 27; 28]; (* x19..x28 *)
+    gpr_caller = [12; 13; 14; 15];                         (* x12..x15 *)
+    vec_caller = [16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 30; 31]; (* v16..v31 *)
+    allow_b256 = false;
+  } in
+  let ra = Regalloc.allocate tregs fn in
+  let callee_slots = List.map (fun r -> (r, alloc_slot 8 8)) ra.used_gpr_callee in
 
   let frame_size = (!cur_sp + !max_out_stack + 15) land (lnot 15) in
 
@@ -480,16 +496,41 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
   stp_x29_x30_pre a;
   mov_sp_x a x29 sp;
   sub_sp_any a frame_size;
+  List.iter (fun (r, disp) -> lea_base_disp a x11 x29 disp; str_x_0 a r x11) callee_slots;
 
   let slot v = Hashtbl.find slots v in
   let vty v = Hashtbl.find fn.fn_vregs v in
 
-  let load_w rt v = lea_base_disp a x11 x29 (slot v); ldr_w_0 a rt x11 in
-  let store_w v rt = lea_base_disp a x11 x29 (slot v); str_w_0 a rt x11 in
-  let load_x rt v = lea_base_disp a x11 x29 (slot v); ldr_x_0 a rt x11 in
-  let store_x v rt = lea_base_disp a x11 x29 (slot v); str_x_0 a rt x11 in
-  let load_q vt v = lea_base_disp a x11 x29 (slot v); ldr_q_0 a vt x11 in
-  let store_q v vt = lea_base_disp a x11 x29 (slot v); str_q_0 a vt x11 in
+  let load_w rt v =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if rt <> r then mov_w a rt r
+    | None -> lea_base_disp a x11 x29 (slot v); ldr_w_0 a rt x11
+  in
+  let store_w v rt =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if r <> rt then mov_w a r rt
+    | None -> lea_base_disp a x11 x29 (slot v); str_w_0 a rt x11
+  in
+  let load_x rt v =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if rt <> r then mov_x a rt r
+    | None -> lea_base_disp a x11 x29 (slot v); ldr_x_0 a rt x11
+  in
+  let store_x v rt =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if r <> rt then mov_x a r rt
+    | None -> lea_base_disp a x11 x29 (slot v); str_x_0 a rt x11
+  in
+  let load_q vt v =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> if vt <> r then orr_16b a vt r r
+    | None -> lea_base_disp a x11 x29 (slot v); ldr_q_0 a vt x11
+  in
+  let store_q v vt =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> if r <> vt then orr_16b a r vt vt
+    | None -> lea_base_disp a x11 x29 (slot v); str_q_0 a vt x11
+  in
 
   let copy_mem ~dst_base ~dst_disp ~src_base ~src_disp sz =
     let off = ref 0 in
@@ -517,18 +558,18 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
     match pt with
     | TI32 ->
       if !gpr_idx < 8 then begin
-        lea_base_disp a x11 x29 disp; str_w_0 a !gpr_idx x11; incr gpr_idx
+        store_w i !gpr_idx; incr gpr_idx
       end else begin
         lea_base_disp a x11 x29 !stack_arg_off; ldr_w_0 a x9 x11;
-        lea_base_disp a x11 x29 disp; str_w_0 a x9 x11;
+        store_w i x9;
         stack_arg_off := !stack_arg_off + 8
       end
     | TI64 | TPtr ->
       if !gpr_idx < 8 then begin
-        lea_base_disp a x11 x29 disp; str_x_0 a !gpr_idx x11; incr gpr_idx
+        store_x i !gpr_idx; incr gpr_idx
       end else begin
         lea_base_disp a x11 x29 !stack_arg_off; ldr_x_0 a x9 x11;
-        lea_base_disp a x11 x29 disp; str_x_0 a x9 x11;
+        store_x i x9;
         stack_arg_off := !stack_arg_off + 8
       end
     | TVoid -> ()
@@ -543,10 +584,10 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
       end
     | TV16 | TV32 ->
       if !vec_idx < 8 then begin
-        lea_base_disp a x11 x29 disp; str_q_0 a !vec_idx x11; incr vec_idx
+        store_q i !vec_idx; incr vec_idx
       end else begin
         lea_base_disp a x11 x29 !stack_arg_off; ldr_q_0 a 0 x11;
-        lea_base_disp a x11 x29 disp; str_q_0 a 0 x11;
+        store_q i 0;
         stack_arg_off := !stack_arg_off + 16
       end
     | TStruct _ ->
@@ -582,9 +623,24 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
       let t = vty dst in
       (match t with
        | TVoid -> ()
-       | TI32 -> load_w x0 src; store_w dst x0
-       | TI64 | TPtr -> load_x x0 src; store_x dst x0
-       | TV16 | TV32 -> load_q 0 src; store_q dst 0
+       | TI32 ->
+         (match Hashtbl.find_opt ra.gpr_reg dst, Hashtbl.find_opt ra.gpr_reg src with
+          | Some rd, Some rs -> if rd <> rs then mov_w a rd rs
+          | Some rd, None -> load_w rd src
+          | None, Some rs -> store_w dst rs
+          | None, None -> load_w x0 src; store_w dst x0)
+       | TI64 | TPtr ->
+         (match Hashtbl.find_opt ra.gpr_reg dst, Hashtbl.find_opt ra.gpr_reg src with
+          | Some rd, Some rs -> if rd <> rs then mov_x a rd rs
+          | Some rd, None -> load_x rd src
+          | None, Some rs -> store_x dst rs
+          | None, None -> load_x x0 src; store_x dst x0)
+       | TV16 | TV32 ->
+         (match Hashtbl.find_opt ra.vec_reg dst, Hashtbl.find_opt ra.vec_reg src with
+          | Some rd, Some rs -> if rd <> rs then orr_16b a rd rs rs
+          | Some rd, None -> load_q rd src
+          | None, Some rs -> store_q dst rs
+          | None, None -> load_q 0 src; store_q dst 0)
        | TB256 -> copy_mem ~dst_base:x29 ~dst_disp:(slot dst) ~src_base:x29 ~src_disp:(slot src) 32
        | TStruct _ -> copy_mem ~dst_base:x29 ~dst_disp:(slot dst) ~src_base:x29 ~src_disp:(slot src) (ty_size structs t))
     | II32ToI64S (dst, src) -> load_w x0 src; sxtw a x0 x0; store_x dst x0
@@ -670,13 +726,21 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
       List.iteri (fun i fv ->
         let (_, ft) = List.nth sd.sd_fields i in
         let foff = field_offset structs sname i in
-        copy_mem ~dst_base:x29 ~dst_disp:(dst_disp + foff) ~src_base:x29 ~src_disp:(slot fv) (ty_size structs ft)
+        match ft with
+        | TI32 -> load_w x0 fv; lea_base_disp a x11 x29 (dst_disp + foff); str_w_0 a x0 x11
+        | TI64 | TPtr -> load_x x0 fv; lea_base_disp a x11 x29 (dst_disp + foff); str_x_0 a x0 x11
+        | TV16 | TV32 -> load_q 0 fv; lea_base_disp a x11 x29 (dst_disp + foff); str_q_0 a 0 x11
+        | _ -> copy_mem ~dst_base:x29 ~dst_disp:(dst_disp + foff) ~src_base:x29 ~src_disp:(slot fv) (ty_size structs ft)
       ) fvals
     | IStructGet (dst, src, sname, fidx) ->
       let sd = Hashtbl.find structs sname in
       let (_, ft) = List.nth sd.sd_fields fidx in
       let foff = field_offset structs sname fidx in
-      copy_mem ~dst_base:x29 ~dst_disp:(slot dst) ~src_base:x29 ~src_disp:(slot src + foff) (ty_size structs ft)
+      (match ft with
+       | TI32 -> lea_base_disp a x11 x29 (slot src + foff); ldr_w_0 a x0 x11; store_w dst x0
+       | TI64 | TPtr -> lea_base_disp a x11 x29 (slot src + foff); ldr_x_0 a x0 x11; store_x dst x0
+       | TV16 | TV32 -> lea_base_disp a x11 x29 (slot src + foff); ldr_q_0 a 0 x11; store_q dst 0
+       | _ -> copy_mem ~dst_base:x29 ~dst_disp:(slot dst) ~src_base:x29 ~src_disp:(slot src + foff) (ty_size structs ft))
     | ICall (dst, callee, args) ->
       let dst_t = vty dst in
       let dst_sz = ty_size structs dst_t in
@@ -874,9 +938,24 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
       load_x x9 ptr; str_q_0 a 0 x9; lea_base_disp a x9 x9 16; str_q_0 a 1 x9
   in
 
-  List.iter (fun blk ->
+  let emit_epilogue () =
+    List.iter (fun (r, disp) -> lea_base_disp a x11 x29 disp; ldr_x_0 a r x11) callee_slots;
+    mov_sp_x a sp x29;
+    ldp_x29_x30_post a;
+    ret a
+  in
+
+  List.iteri (fun bi blk ->
     bind_lbl a (Hashtbl.find blk_lbls blk.b_label);
-    List.iter emit_instr blk.b_instrs;
+    List.iteri (fun ii ins ->
+      let g_saves = match Hashtbl.find_opt ra.call_save_gpr (bi, ii) with Some l -> l | None -> [] in
+      let v_saves = match Hashtbl.find_opt ra.call_save_vec (bi, ii) with Some l -> l | None -> [] in
+      List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); str_x_0 a r x11) g_saves;
+      List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); str_q_0 a r x11) v_saves;
+      emit_instr ins;
+      List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); ldr_x_0 a r x11) g_saves;
+      List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); ldr_q_0 a r x11) v_saves
+    ) blk.b_instrs;
     match blk.b_term with
     | TJmp l -> b_lbl a (Hashtbl.find blk_lbls l)
     | TBr (cond, lt, lf) ->
@@ -885,9 +964,7 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
       bcond_lbl a 1 (Hashtbl.find blk_lbls lt); (* b.ne -> then *)
       b_lbl a (Hashtbl.find blk_lbls lf)
     | TRetVoid ->
-      mov_sp_x a sp x29;
-      ldp_x29_x30_post a;
-      ret a
+      emit_epilogue ()
     | TRet rv ->
       (match fn.fn_ret with
        | TVoid -> ()
@@ -907,9 +984,7 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
            lea_base_disp a x11 x29 (slot rv); ldr_x_0 a x0 x11;
            lea_base_disp a x11 x29 (slot rv + 8); ldr_x_0 a x1 x11
          end);
-      mov_sp_x a sp x29;
-      ldp_x29_x30_post a;
-      ret a
+      emit_epilogue ()
   ) fn.fn_blocks;
 
   let end_off = cur_off a in

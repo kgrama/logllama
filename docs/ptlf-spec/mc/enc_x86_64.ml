@@ -610,6 +610,9 @@ let z_vpmovzxbw_mem a dst ~base =
   emit_mem_disp32 a ~reg:dst ~base ~disp:0
 
 let z_vpmovzxwd a dst src_ymm = evex512_rrr a ~mm:2 ~pp:1 ~w:0 ~op:0x33 ~dst ~src1:0 ~src2:src_ymm ()
+let z_vpmovsxwd a dst src_ymm = evex512_rrr a ~mm:2 ~pp:1 ~w:0 ~op:0x23 ~dst ~src1:0 ~src2:src_ymm ()
+let z_vpsrad_xmm a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xE2 ~dst:d ~src1:s1 ~src2:s2 ()
+let cpuid a = emit_u8 a 0x0F; emit_u8 a 0xA2
 let z_vpmovdw a dst_ymm src_zmm = evex512_rrr a ~mm:2 ~pp:2 ~w:0 ~op:0x33 ~dst:src_zmm ~src1:0 ~src2:dst_ymm ()
 
 let z_vextracti64x4 a dst_ymm src_zmm imm =
@@ -939,7 +942,39 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
      def_fn "ptlf_mc_vnni_dpwssd_zmm" (fun () -> z_vpdpwssd a 0 1 2; ret a);
      def_fn "ptlf_mc_amx_ldtilecfg" (fun () -> amx_ldtilecfg_rdi a; ret a);
      def_fn "ptlf_mc_amx_tilerelease" (fun () -> amx_tilerelease a; ret a);
-     def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> mov_r32_imm32 a rax 1; ret a);
+     (* Runtime CPUID feature check: bit 0 = AVX512_VNNI (leaf 7.0 ECX[11]),
+        bit 1 = AMX-TILE & AMX-INT8 (leaf 7.0 EDX[24] & EDX[25]). *)
+     def_fn "ptlf_mc_x86_caps" (fun () ->
+       push_r64 a rbx;
+       mov_r32_imm32 a rax 7;
+       xor_r32_r32 a rcx rcx;
+       cpuid a;
+       xor_r32_r32 a rax rax;
+       (* ECX bit 11 = AVX512_VNNI *)
+       mov_r32_imm32 a rsi (1 lsl 11);
+       and_r32_r32 a rsi rcx;
+       let l_no_vnni = fresh_lbl a in
+       test_r32_r32 a rsi rsi;
+       jcc_lbl a 0x84 l_no_vnni;
+       mov_r32_imm32 a rax 1;
+       bind_lbl a l_no_vnni;
+       (* EDX bits 24 & 25 = AMX-TILE & AMX-INT8 *)
+       mov_r32_imm32 a rsi ((1 lsl 24) lor (1 lsl 25));
+       mov_r32_r32 a rdi rdx;
+       and_r32_r32 a rdi rsi;
+       let l_no_amx = fresh_lbl a in
+       cmp_r32_r32 a rdi rsi;
+       jcc_lbl a 0x85 l_no_amx;
+       mov_r32_imm32 a rsi 2;
+       or_r32_r32 a rax rsi;
+       bind_lbl a l_no_amx;
+       pop_r64 a rbx;
+       ret a);
+     def_fn "ptlf_mc_has_amx_or_vnni" (fun () ->
+       call_sym a "ptlf_mc_x86_caps";
+       mov_r32_imm32 a rsi 1;
+       and_r32_r32 a rax rsi;
+       ret a);
      def_fn "ptlf_mc_amx_gemm_16x16" (fun () ->
        (* rdi=C_ptr, rsi=C_stride, rdx=A_ptr, rcx=A_stride, r8=B_ptr, r9=B_stride *)
        amx_tileloadd a 0 ~base:rdi ~stride:rsi;
@@ -1373,11 +1408,27 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   List.iter (fun blk ->
     List.iter (function
       | ICall (_, _, args) | ICallVoid (_, args) ->
-        let need = List.length args * vec_bytes in
+        let need = List.fold_left (fun acc av ->
+          let sz = match Hashtbl.find_opt fn.fn_vregs av with
+            | Some t -> max vec_bytes ((ty_size structs t + 7) land (lnot 7))
+            | None -> vec_bytes
+          in
+          acc + sz
+        ) 0 args in
         if need > !max_out_stack then max_out_stack := need
       | _ -> ()
     ) blk.b_instrs
   ) fn.fn_blocks;
+
+  (* Run graph-coloring register allocator (GPR + vector, coalescing + call-site splitting) *)
+  let tregs : Regalloc.target_regs = {
+    gpr_callee = [3; 12; 13; 14; 15]; (* rbx, r12..r15 *)
+    gpr_caller = [10; 11];            (* r10, r11 *)
+    vec_caller = [9; 10; 11; 12; 13; 14; 15]; (* ymm9..ymm15 *)
+    allow_b256 = true;
+  } in
+  let ra = Regalloc.allocate tregs fn in
+  let callee_slots = List.map (fun r -> (r, alloc_slot 8 8)) ra.used_gpr_callee in
 
   let frame_size = ((!cur_sp + !max_out_stack + 15) land (lnot 15)) in
 
@@ -1385,8 +1436,58 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   push_r64 a rbp;
   mov_r64_r64 a rbp rsp;
   if frame_size > 0 then sub_r64_imm32 a rsp frame_size;
+  List.iter (fun (r, disp) -> mov_mem_r64 a ~base:rbp ~disp r) callee_slots;
 
-  (* Save incoming ABI parameters into their vreg stack slots *)
+  let slot v = Hashtbl.find slots v in
+  let vty v = Hashtbl.find fn.fn_vregs v in
+  let vec_mov d s =
+    if d <> s then
+      match isa with
+      | AVX2 -> vpor a d s s
+      | AVX512_AMX -> z_vpord a d s s
+  in
+  let load_i32 reg v =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if reg <> r then mov_r32_r32 a reg r
+    | None -> mov_r32_mem a reg ~base:rbp ~disp:(slot v)
+  in
+  let store_i32 v reg =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if r <> reg then mov_r32_r32 a r reg
+    | None -> mov_mem_r32 a ~base:rbp ~disp:(slot v) reg
+  in
+  let load_i64 reg v =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if reg <> r then mov_r64_r64 a reg r
+    | None -> mov_r64_mem a reg ~base:rbp ~disp:(slot v)
+  in
+  let store_i64 v reg =
+    match Hashtbl.find_opt ra.gpr_reg v with
+    | Some r -> if r <> reg then mov_r64_r64 a r reg
+    | None -> mov_mem_r64 a ~base:rbp ~disp:(slot v) reg
+  in
+  let load_v reg v =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> vec_mov reg r
+    | None -> vec_load reg ~base:rbp ~disp:(slot v)
+  in
+  let store_v v reg =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> vec_mov r reg
+    | None -> vec_store ~base:rbp ~disp:(slot v) reg
+  in
+  let load_b256 reg v =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> if reg <> r then vpor a reg r r
+    | None -> vmovdqu_load a reg ~base:rbp ~disp:(slot v)
+  in
+  let store_b256 v reg =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> if r <> reg then vpor a r reg reg
+    | None -> vmovdqu_store a ~base:rbp ~disp:(slot v) reg
+  in
+
+  (* Save incoming ABI parameters into their assigned regs or stack slots *)
   let gpr_idx = ref 0 in
   let xmm_idx = ref 0 in
   let stack_arg_off = ref 16 in (* [rbp + 16] is first stack arg *)
@@ -1399,39 +1500,39 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
     match pt with
     | TI32 ->
       if !gpr_idx < 6 then begin
-        mov_mem_r32 a ~base:rbp ~disp arg_gprs.(!gpr_idx);
+        store_i32 i arg_gprs.(!gpr_idx);
         incr gpr_idx
       end else begin
         mov_r32_mem a rax ~base:rbp ~disp:!stack_arg_off;
-        mov_mem_r32 a ~base:rbp ~disp rax;
+        store_i32 i rax;
         stack_arg_off := !stack_arg_off + 8
       end
     | TI64 | TPtr ->
       if !gpr_idx < 6 then begin
-        mov_mem_r64 a ~base:rbp ~disp arg_gprs.(!gpr_idx);
+        store_i64 i arg_gprs.(!gpr_idx);
         incr gpr_idx
       end else begin
         mov_r64_mem a rax ~base:rbp ~disp:!stack_arg_off;
-        mov_mem_r64 a ~base:rbp ~disp rax;
+        store_i64 i rax;
         stack_arg_off := !stack_arg_off + 8
       end
     | TVoid -> ()
     | TB256 ->
       if !xmm_idx < 8 then begin
-        vmovdqu_store a ~base:rbp ~disp !xmm_idx;
+        store_b256 i !xmm_idx;
         incr xmm_idx
       end else begin
         vmovdqu_load a 0 ~base:rbp ~disp:!stack_arg_off;
-        vmovdqu_store a ~base:rbp ~disp 0;
+        store_b256 i 0;
         stack_arg_off := !stack_arg_off + 32
       end
     | TV16 | TV32 ->
       if !xmm_idx < 8 then begin
-        vec_store ~base:rbp ~disp !xmm_idx;
+        store_v i !xmm_idx;
         incr xmm_idx
       end else begin
         vec_load 0 ~base:rbp ~disp:!stack_arg_off;
-        vec_store ~base:rbp ~disp 0;
+        store_v i 0;
         stack_arg_off := !stack_arg_off + vec_bytes
       end
     | TStruct _ ->
@@ -1453,14 +1554,6 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
         stack_arg_off := !stack_arg_off + ((sz + 7) land (lnot 7))
       end
   ) fn.fn_params;
-
-  let slot v = Hashtbl.find slots v in
-  let vty v = Hashtbl.find fn.fn_vregs v in
-
-  let load_i32 reg v = mov_r32_mem a reg ~base:rbp ~disp:(slot v) in
-  let store_i32 v reg = mov_mem_r32 a ~base:rbp ~disp:(slot v) reg in
-  let load_v reg v = vec_load reg ~base:rbp ~disp:(slot v) in
-  let store_v v reg = vec_store ~base:rbp ~disp:(slot v) reg in
 
   let copy_mem ~dst_base ~dst_disp ~src_base ~src_disp sz =
     let off = ref 0 in
@@ -1486,46 +1579,66 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
       store_i32 dst rax
     | IConstI64 (dst, imm) ->
       mov_r64_imm64 a rax imm;
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | ILeaSym (dst, sym) ->
       lea_r64_sym a rax (".L_" ^ sym);
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | IAlloca (dst, _) ->
       lea_r64_mem a rax ~base:rbp ~disp:(Hashtbl.find alloca_slots dst);
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | IMov (dst, src) ->
       let t = vty dst in
       (match t with
        | TVoid -> ()
-       | TI32 -> load_i32 rax src; store_i32 dst rax
-       | TI64 | TPtr -> mov_r64_mem a rax ~base:rbp ~disp:(slot src); mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | TV16 | TV32 -> load_v 0 src; store_v dst 0
-       | TB256 -> vmovdqu_load a 0 ~base:rbp ~disp:(slot src); vmovdqu_store a ~base:rbp ~disp:(slot dst) 0
+       | TI32 ->
+         (match Hashtbl.find_opt ra.gpr_reg dst, Hashtbl.find_opt ra.gpr_reg src with
+          | Some rd, Some rs -> if rd <> rs then mov_r32_r32 a rd rs
+          | Some rd, None -> load_i32 rd src
+          | None, Some rs -> store_i32 dst rs
+          | None, None -> load_i32 rax src; store_i32 dst rax)
+       | TI64 | TPtr ->
+         (match Hashtbl.find_opt ra.gpr_reg dst, Hashtbl.find_opt ra.gpr_reg src with
+          | Some rd, Some rs -> if rd <> rs then mov_r64_r64 a rd rs
+          | Some rd, None -> load_i64 rd src
+          | None, Some rs -> store_i64 dst rs
+          | None, None -> load_i64 rax src; store_i64 dst rax)
+       | TV16 | TV32 ->
+         (match Hashtbl.find_opt ra.vec_reg dst, Hashtbl.find_opt ra.vec_reg src with
+          | Some rd, Some rs -> vec_mov rd rs
+          | Some rd, None -> load_v rd src
+          | None, Some rs -> store_v dst rs
+          | None, None -> load_v 0 src; store_v dst 0)
+       | TB256 ->
+         (match Hashtbl.find_opt ra.vec_reg dst, Hashtbl.find_opt ra.vec_reg src with
+          | Some rd, Some rs -> if rd <> rs then vpor a rd rs rs
+          | Some rd, None -> load_b256 rd src
+          | None, Some rs -> store_b256 dst rs
+          | None, None -> load_b256 0 src; store_b256 dst 0)
        | TStruct _ ->
          copy_mem ~dst_base:rbp ~dst_disp:(slot dst) ~src_base:rbp ~src_disp:(slot src) (ty_size structs t))
     | II32ToI64S (dst, src) ->
       load_i32 rax src; movsxd_r64_r32 a rax rax;
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | II32ToI64Z (dst, src) ->
-      load_i32 rax src; (* 32-bit mov zero-extends into 64-bit rax *)
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      load_i32 rax src;
+      store_i64 dst rax
     | II64ToI32 (dst, src) ->
-      mov_r32_mem a rax ~base:rbp ~disp:(slot src);
+      load_i32 rax src;
       store_i32 dst rax
     | IBinop64 (dst, op, va, vb) ->
-      mov_r64_mem a rdi ~base:rbp ~disp:(slot va);
-      mov_r64_mem a rsi ~base:rbp ~disp:(slot vb);
+      load_i64 rdi va;
+      load_i64 rsi vb;
       (match op with
-       | B64Add -> mov_r64_r64 a rax rdi; add_r64_r64 a rax rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64Sub -> mov_r64_r64 a rax rdi; sub_r64_r64 a rax rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64Mul -> mov_r64_r64 a rax rdi; imul_r64_r64 a rax rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64And -> mov_r64_r64 a rax rdi; and_r64_r64 a rax rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64Or  -> mov_r64_r64 a rax rdi; or_r64_r64 a rax rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64Xor -> mov_r64_r64 a rax rdi; xor_r64_r64 a rax rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64Shl -> mov_r64_r64 a rax rdi; mov_r64_r64 a rcx rsi; shl_r64_cl a rax; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64Shr -> mov_r64_r64 a rax rdi; mov_r64_r64 a rcx rsi; shr_r64_cl a rax; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64UDiv -> mov_r64_r64 a rax rdi; xor_r32_r32 a rdx rdx; div_r64 a rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
-       | B64URem -> mov_r64_r64 a rax rdi; xor_r32_r32 a rdx rdx; div_r64 a rsi; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rdx
+       | B64Add -> mov_r64_r64 a rax rdi; add_r64_r64 a rax rsi; store_i64 dst rax
+       | B64Sub -> mov_r64_r64 a rax rdi; sub_r64_r64 a rax rsi; store_i64 dst rax
+       | B64Mul -> mov_r64_r64 a rax rdi; imul_r64_r64 a rax rsi; store_i64 dst rax
+       | B64And -> mov_r64_r64 a rax rdi; and_r64_r64 a rax rsi; store_i64 dst rax
+       | B64Or  -> mov_r64_r64 a rax rdi; or_r64_r64 a rax rsi; store_i64 dst rax
+       | B64Xor -> mov_r64_r64 a rax rdi; xor_r64_r64 a rax rsi; store_i64 dst rax
+       | B64Shl -> mov_r64_r64 a rax rdi; mov_r64_r64 a rcx rsi; shl_r64_cl a rax; store_i64 dst rax
+       | B64Shr -> mov_r64_r64 a rax rdi; mov_r64_r64 a rcx rsi; shr_r64_cl a rax; store_i64 dst rax
+       | B64UDiv -> mov_r64_r64 a rax rdi; xor_r32_r32 a rdx rdx; div_r64 a rsi; store_i64 dst rax
+       | B64URem -> mov_r64_r64 a rax rdi; xor_r32_r32 a rdx rdx; div_r64 a rsi; store_i64 dst rdx
        | B64CmpEq  -> cmp_r64_r64 a rdi rsi; setcc_al a 0x94; movzx_r32_al a rax; store_i32 dst rax
        | B64CmpNe  -> cmp_r64_r64 a rdi rsi; setcc_al a 0x95; movzx_r32_al a rax; store_i32 dst rax
        | B64CmpULt -> cmp_r64_r64 a rdi rsi; setcc_al a 0x92; movzx_r32_al a rax; store_i32 dst rax
@@ -1533,26 +1646,26 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
        | B64CmpUGt -> cmp_r64_r64 a rdi rsi; setcc_al a 0x97; movzx_r32_al a rax; store_i32 dst rax
        | B64CmpUGe -> cmp_r64_r64 a rdi rsi; setcc_al a 0x93; movzx_r32_al a rax; store_i32 dst rax)
     | IPtrAdd (dst, bp, off) ->
-      mov_r64_mem a rax ~base:rbp ~disp:(slot bp);
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot off);
+      load_i64 rax bp;
+      load_i64 rcx off;
       add_r64_r64 a rax rcx;
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | ILoad (dst, w, ptr, disp) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       (match w with
        | WU8  -> movzx_r32_m8 a rax ~base:rcx ~disp; store_i32 dst rax
        | WI8  -> movsx_r32_m8 a rax ~base:rcx ~disp; store_i32 dst rax
        | WU16 -> movzx_r32_m16 a rax ~base:rcx ~disp; store_i32 dst rax
        | WI16 -> movsx_r32_m16 a rax ~base:rcx ~disp; store_i32 dst rax
        | WI32 -> mov_r32_mem a rax ~base:rcx ~disp; store_i32 dst rax
-       | WI64 -> mov_r64_mem a rax ~base:rcx ~disp; mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax)
+       | WI64 -> mov_r64_mem a rax ~base:rcx ~disp; store_i64 dst rax)
     | IStore (w, ptr, disp, v) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       (match w with
        | WU8 | WI8   -> load_i32 rax v; mov_m8_r8 a ~base:rcx ~disp rax
        | WU16 | WI16 -> load_i32 rax v; mov_m16_r16 a ~base:rcx ~disp rax
        | WI32        -> load_i32 rax v; mov_mem_r32 a ~base:rcx ~disp rax
-       | WI64        -> mov_r64_mem a rax ~base:rbp ~disp:(slot v); mov_mem_r64 a ~base:rcx ~disp rax)
+       | WI64        -> load_i64 rax v; mov_mem_r64 a ~base:rcx ~disp rax)
     | IUnop (dst, op, src) ->
       load_i32 rdi src;
       (match op with
@@ -1602,13 +1715,23 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
       List.iteri (fun i fv ->
         let (_, ft) = List.nth sd.sd_fields i in
         let foff = field_offset structs sname i in
-        copy_mem ~dst_base:rbp ~dst_disp:(dst_disp + foff) ~src_base:rbp ~src_disp:(slot fv) (ty_size structs ft)
+        match ft with
+        | TI32 -> load_i32 rax fv; mov_mem_r32 a ~base:rbp ~disp:(dst_disp + foff) rax
+        | TI64 | TPtr -> load_i64 rax fv; mov_mem_r64 a ~base:rbp ~disp:(dst_disp + foff) rax
+        | TB256 -> load_b256 0 fv; vmovdqu_store a ~base:rbp ~disp:(dst_disp + foff) 0
+        | TV16 | TV32 -> load_v 0 fv; vec_store ~base:rbp ~disp:(dst_disp + foff) 0
+        | _ -> copy_mem ~dst_base:rbp ~dst_disp:(dst_disp + foff) ~src_base:rbp ~src_disp:(slot fv) (ty_size structs ft)
       ) fvals
     | IStructGet (dst, src, sname, fidx) ->
       let sd = Hashtbl.find structs sname in
       let (_, ft) = List.nth sd.sd_fields fidx in
       let foff = field_offset structs sname fidx in
-      copy_mem ~dst_base:rbp ~dst_disp:(slot dst) ~src_base:rbp ~src_disp:(slot src + foff) (ty_size structs ft)
+      (match ft with
+       | TI32 -> mov_r32_mem a rax ~base:rbp ~disp:(slot src + foff); store_i32 dst rax
+       | TI64 | TPtr -> mov_r64_mem a rax ~base:rbp ~disp:(slot src + foff); store_i64 dst rax
+       | TB256 -> vmovdqu_load a 0 ~base:rbp ~disp:(slot src + foff); store_b256 dst 0
+       | TV16 | TV32 -> vec_load 0 ~base:rbp ~disp:(slot src + foff); store_v dst 0
+       | _ -> copy_mem ~dst_base:rbp ~dst_disp:(slot dst) ~src_base:rbp ~src_disp:(slot src + foff) (ty_size structs ft))
     | ICall (dst, callee, args) ->
       let dst_t = vty dst in
       let dst_sz = ty_size structs dst_t in
@@ -1625,12 +1748,12 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           if !g < 6 then begin load_i32 arg_gprs.(!g) av; incr g end
           else begin load_i32 rax av; mov_mem_r32 a ~base:rsp ~disp:!st rax; st := !st + 8 end
         | TI64 | TPtr ->
-          if !g < 6 then begin mov_r64_mem a arg_gprs.(!g) ~base:rbp ~disp:(slot av); incr g end
-          else begin mov_r64_mem a rax ~base:rbp ~disp:(slot av); mov_mem_r64 a ~base:rsp ~disp:!st rax; st := !st + 8 end
+          if !g < 6 then begin load_i64 arg_gprs.(!g) av; incr g end
+          else begin load_i64 rax av; mov_mem_r64 a ~base:rsp ~disp:!st rax; st := !st + 8 end
         | TVoid -> ()
         | TB256 ->
-          if !x < 8 then begin vmovdqu_load a !x ~base:rbp ~disp:(slot av); incr x end
-          else begin vmovdqu_load a 8 ~base:rbp ~disp:(slot av); vmovdqu_store a ~base:rsp ~disp:!st 8; st := !st + 32 end
+          if !x < 8 then begin load_b256 !x av; incr x end
+          else begin load_b256 8 av; vmovdqu_store a ~base:rsp ~disp:!st 8; st := !st + 32 end
         | TV16 | TV32 ->
           if !x < 8 then begin load_v !x av; incr x end
           else begin load_v 8 av; vec_store ~base:rsp ~disp:!st 8; st := !st + vec_bytes end
@@ -1651,9 +1774,9 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
       (match dst_t with
        | TVoid -> ()
        | TI32 -> store_i32 dst rax
-       | TI64 | TPtr -> mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+       | TI64 | TPtr -> store_i64 dst rax
        | TV16 | TV32 -> store_v dst 0
-       | TB256 -> vmovdqu_store a ~base:rbp ~disp:(slot dst) 0
+       | TB256 -> store_b256 dst 0
        | TStruct _ ->
          if call_sret then ()
          else if dst_sz <= 8 then mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
@@ -1671,11 +1794,11 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           if !g < 6 then begin load_i32 arg_gprs.(!g) av; incr g end
           else begin load_i32 rax av; mov_mem_r32 a ~base:rsp ~disp:!st rax; st := !st + 8 end
         | TI64 | TPtr ->
-          if !g < 6 then begin mov_r64_mem a arg_gprs.(!g) ~base:rbp ~disp:(slot av); incr g end
-          else begin mov_r64_mem a rax ~base:rbp ~disp:(slot av); mov_mem_r64 a ~base:rsp ~disp:!st rax; st := !st + 8 end
+          if !g < 6 then begin load_i64 arg_gprs.(!g) av; incr g end
+          else begin load_i64 rax av; mov_mem_r64 a ~base:rsp ~disp:!st rax; st := !st + 8 end
         | TB256 ->
-          if !x < 8 then begin vmovdqu_load a !x ~base:rbp ~disp:(slot av); incr x end
-          else begin vmovdqu_load a 8 ~base:rbp ~disp:(slot av); vmovdqu_store a ~base:rsp ~disp:!st 8; st := !st + 32 end
+          if !x < 8 then begin load_b256 !x av; incr x end
+          else begin load_b256 8 av; vmovdqu_store a ~base:rsp ~disp:!st 8; st := !st + 32 end
         | TV16 | TV32 ->
           if !x < 8 then begin load_v !x av; incr x end
           else begin load_v 8 av; vec_store ~base:rsp ~disp:!st 8; st := !st + vec_bytes end
@@ -1763,17 +1886,17 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
     | IV16Lanes dst ->
       let n = match isa with AVX2 -> 16L | AVX512_AMX -> 32L in
       mov_r64_imm64 a rax n;
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | IV16LoadU (dst, ptr) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       vec_load 0 ~base:rcx ~disp:0;
       store_v dst 0
     | IV16LoadU8 (dst, ptr) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       (match isa with AVX2 -> vpmovzxbw_mem a 0 ~base:rcx | AVX512_AMX -> z_vpmovzxbw_mem a 0 ~base:rcx);
       store_v dst 0
     | IV16StoreU (ptr, src) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       load_v 0 src;
       vec_store ~base:rcx ~disp:0 0
     | IV16HMaxU16 (dst, src) ->
@@ -1843,35 +1966,58 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
     | IV32Lanes dst ->
       let n = match isa with AVX2 -> 8L | AVX512_AMX -> 16L in
       mov_r64_imm64 a rax n;
-      mov_mem_r64 a ~base:rbp ~disp:(slot dst) rax
+      store_i64 dst rax
     | IV32LoadU (dst, ptr) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       vec_load 0 ~base:rcx ~disp:0;
       store_v dst 0
     | IV32StoreU (ptr, src) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       load_v 0 src;
       vec_store ~base:rcx ~disp:0 0
     | IB8ShiftImm (dst, op, x, imm) ->
-      vmovdqu_load a 0 ~base:rbp ~disp:(slot x);
+      load_b256 0 x;
       (match op with
        | V32Srai -> vpsrad_imm a 0 0 imm
        | V32Srli -> vpsrld_imm a 0 0 imm
        | V32Slli -> vpslld_imm a 0 0 imm);
-      vmovdqu_store a ~base:rbp ~disp:(slot dst) 0
+      store_b256 dst 0
     | IB256LoadU (dst, ptr) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
+      load_i64 rcx ptr;
       vmovdqu_load a 0 ~base:rcx ~disp:0;
-      vmovdqu_store a ~base:rbp ~disp:(slot dst) 0
+      store_b256 dst 0
     | IB256StoreU (ptr, src) ->
-      mov_r64_mem a rcx ~base:rbp ~disp:(slot ptr);
-      vmovdqu_load a 0 ~base:rbp ~disp:(slot src);
+      load_i64 rcx ptr;
+      load_b256 0 src;
       vmovdqu_store a ~base:rcx ~disp:0 0
   in
 
-  List.iter (fun blk ->
+  let emit_epilogue () =
+    List.iter (fun (r, disp) -> mov_r64_mem a r ~base:rbp ~disp) callee_slots;
+    mov_r64_r64 a rsp rbp;
+    pop_r64 a rbp;
+    ret a
+  in
+
+  List.iteri (fun bi blk ->
     bind_lbl a (Hashtbl.find blk_lbls blk.b_label);
-    List.iter emit_instr blk.b_instrs;
+    List.iteri (fun ii ins ->
+      let g_saves = match Hashtbl.find_opt ra.call_save_gpr (bi, ii) with Some l -> l | None -> [] in
+      let v_saves = match Hashtbl.find_opt ra.call_save_vec (bi, ii) with Some l -> l | None -> [] in
+      List.iter (fun (v, r) -> mov_mem_r64 a ~base:rbp ~disp:(slot v) r) g_saves;
+      List.iter (fun (v, r) ->
+        match vty v with
+        | TB256 -> vmovdqu_store a ~base:rbp ~disp:(slot v) r
+        | _ -> vec_store ~base:rbp ~disp:(slot v) r
+      ) v_saves;
+      emit_instr ins;
+      List.iter (fun (v, r) -> mov_r64_mem a r ~base:rbp ~disp:(slot v)) g_saves;
+      List.iter (fun (v, r) ->
+        match vty v with
+        | TB256 -> vmovdqu_load a r ~base:rbp ~disp:(slot v)
+        | _ -> vec_load r ~base:rbp ~disp:(slot v)
+      ) v_saves
+    ) blk.b_instrs;
     match blk.b_term with
     | TJmp l -> jmp_lbl a (Hashtbl.find blk_lbls l)
     | TBr (cond, lt, lf) ->
@@ -1880,16 +2026,14 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
       jcc_lbl a 0x85 (Hashtbl.find blk_lbls lt); (* jne -> then *)
       jmp_lbl a (Hashtbl.find blk_lbls lf)
     | TRetVoid ->
-      mov_r64_r64 a rsp rbp;
-      pop_r64 a rbp;
-      ret a
+      emit_epilogue ()
     | TRet rv ->
       (match fn.fn_ret with
        | TVoid -> ()
        | TI32 -> load_i32 rax rv
-       | TI64 | TPtr -> mov_r64_mem a rax ~base:rbp ~disp:(slot rv)
+       | TI64 | TPtr -> load_i64 rax rv
        | TV16 | TV32 -> load_v 0 rv
-       | TB256 -> vmovdqu_load a 0 ~base:rbp ~disp:(slot rv)
+       | TB256 -> load_b256 0 rv
        | TStruct _ ->
          if has_sret then begin
            mov_r64_mem a rdi ~base:rbp ~disp:sret_slot;
@@ -1901,9 +2045,7 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
            mov_r64_mem a rax ~base:rbp ~disp:(slot rv);
            mov_r64_mem a rdx ~base:rbp ~disp:(slot rv + 8)
          end);
-      mov_r64_r64 a rsp rbp;
-      pop_r64 a rbp;
-      ret a
+      emit_epilogue ()
   ) fn.fn_blocks;
 
   let end_off = cur_off a in
@@ -2745,6 +2887,190 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     push_r64 a rax;
     call_sym a "ptlf_mc_q8_tile4x2_raw_i16";
     add_r64_imm32 a rsp 24;
+    ret a;
+    finish start_off
+
+  | ("ptlf_isa_amx_gemv_16x1" | "ptlf_isa_amx_gemv_16x1_fallback") when isa = AVX512_AMX ->
+    (* void ptlf_isa_amx_gemv_16x1(out[rdi], a_u8[rsi], a_rel[rdx], b_amx[rcx],
+       b_wsum[r8], b_rel[r9], nb[[rbp+16]], sh_chunk[[rbp+24]]) *)
+    let start_off = cur_off a in
+    push_r64 a rbp;
+    mov_r64_r64 a rbp rsp;
+    push_r64 a rbx;
+    push_r64 a r12;
+    push_r64 a r13;
+    push_r64 a r14;
+    push_r64 a r15;
+    mov_r64_mem a r10 ~base:rbp ~disp:16; (* r10 = nb *)
+    mov_r32_mem a rax ~base:rbp ~disp:24; (* eax = sh_chunk *)
+    let l_sh_ge0 = fresh_lbl a and l_sh_le31 = fresh_lbl a in
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x8D l_sh_ge0; (* jge *)
+    xor_r32_r32 a rax rax;
+    bind_lbl a l_sh_ge0;
+    mov_r32_imm32 a r11 31;
+    cmp_r32_r32 a rax r11;
+    jcc_lbl a 0x8E l_sh_le31; (* jle *)
+    mov_r32_r32 a rax r11;
+    bind_lbl a l_sh_le31;
+    vmovd_xmm_r32 a 15 rax; (* xmm15 = clamped sh_chunk *)
+    z_vpxord a 14 14 14;    (* zmm14 = tot *)
+    xor_r32_r32 a r11 r11;  (* r11 = b0 = 0 *)
+    let l_outer = fresh_lbl a and l_outer_done = fresh_lbl a in
+    bind_lbl a l_outer;
+    cmp_r64_r64 a r11 r10;
+    jcc_lbl a 0x83 l_outer_done; (* jae *)
+    mov_r64_r64 a r12 r11;
+    add_r64_imm32 a r12 16;
+    let l_bend_ok = fresh_lbl a in
+    cmp_r64_r64 a r12 r10;
+    jcc_lbl a 0x82 l_bend_ok; (* jb *)
+    mov_r64_r64 a r12 r10;
+    bind_lbl a l_bend_ok;
+    z_vpxord a 13 13 13;    (* zmm13 = c *)
+    mov_r64_r64 a r13 r11;  (* r13 = b = b0 *)
+    let l_inner = fresh_lbl a and l_inner_done = fresh_lbl a in
+    bind_lbl a l_inner;
+    cmp_r64_r64 a r13 r12;
+    jcc_lbl a 0x83 l_inner_done; (* jae *)
+    z_vpxord a 0 0 0; (* zmm0 = vdot *)
+    for kd = 0 to 7 do
+      mov_r32_mem a rax ~base:rsi ~disp:(kd * 4);
+      vmovd_xmm_r32 a 1 rax;
+      z_vpbroadcastd a 1 1;
+      z_vmovdqu32_load a 2 ~base:rcx ~disp:(kd * 64);
+      z_vpdpbusd a 0 1 2
+    done;
+    z_vmovdqu32_load a 1 ~base:r8 ~disp:0;
+    z_vpsubd a 0 0 1;
+    vmovdqu_load a 2 ~base:r9 ~disp:0;
+    movzx_r32_m16 a rax ~base:rdx ~disp:0;
+    vmovd_xmm_r32 a 3 rax;
+    vpbroadcastw a 3 3;
+    vpmulhrsw a 2 2 3;
+    z_vpmovsxwd a 2 2;
+    z_vpmulld a 0 0 2;
+    z_vpsrad_imm a 0 0 3;
+    z_vpaddd a 13 13 0;
+    add_r64_imm32 a rsi 32;
+    add_r64_imm32 a rdx 2;
+    add_r64_imm32 a rcx 512;
+    add_r64_imm32 a r8 64;
+    add_r64_imm32 a r9 32;
+    add_r64_imm32 a r13 1;
+    jmp_lbl a l_inner;
+    bind_lbl a l_inner_done;
+    z_vpsrad_xmm a 13 13 15;
+    z_vpaddd a 14 14 13;
+    add_r64_imm32 a r11 16;
+    jmp_lbl a l_outer;
+    bind_lbl a l_outer_done;
+    z_vmovdqu32_store a ~base:rdi ~disp:0 14;
+    pop_r64 a r15;
+    pop_r64 a r14;
+    pop_r64 a r13;
+    pop_r64 a r12;
+    pop_r64 a rbx;
+    mov_r64_r64 a rsp rbp;
+    pop_r64 a rbp;
+    ret a;
+    finish start_off
+
+  | ("ptlf_isa_amx_gemm_16x16" | "ptlf_isa_amx_gemm_16x16_fallback") when isa = AVX512_AMX ->
+    (* void ptlf_isa_amx_gemm_16x16(out[rdi], a_u8[rsi], a_rel[rdx], b_amx[rcx],
+       b_wsum[r8], b_rel[r9], nb[[rbp+16]], sh_chunk[[rbp+24]]) *)
+    let start_off = cur_off a in
+    push_r64 a rbp;
+    mov_r64_r64 a rbp rsp;
+    push_r64 a rbx;
+    push_r64 a r12;
+    push_r64 a r13;
+    push_r64 a r14;
+    push_r64 a r15;
+    sub_r64_imm32 a rsp 1032; (* 1024B for c[16][16] + 8B align *)
+    mov_r64_mem a r10 ~base:rbp ~disp:16; (* r10 = nb *)
+    mov_r32_mem a rax ~base:rbp ~disp:24; (* eax = sh_chunk *)
+    let l_sh_ge0 = fresh_lbl a and l_sh_le31 = fresh_lbl a in
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x8D l_sh_ge0;
+    xor_r32_r32 a rax rax;
+    bind_lbl a l_sh_ge0;
+    mov_r32_imm32 a r11 31;
+    cmp_r32_r32 a rax r11;
+    jcc_lbl a 0x8E l_sh_le31;
+    mov_r32_r32 a rax r11;
+    bind_lbl a l_sh_le31;
+    vmovd_xmm_r32 a 15 rax; (* xmm15 = sh_chunk *)
+    for m = 0 to 15 do z_vpxord a (16 + m) (16 + m) (16 + m) done; (* zmm16..31 = tot[0..15] *)
+    xor_r32_r32 a r11 r11; (* b0 = 0 *)
+    let l_outer = fresh_lbl a and l_outer_done = fresh_lbl a in
+    bind_lbl a l_outer;
+    cmp_r64_r64 a r11 r10;
+    jcc_lbl a 0x83 l_outer_done;
+    mov_r64_r64 a r12 r11;
+    add_r64_imm32 a r12 16;
+    let l_bend_ok = fresh_lbl a in
+    cmp_r64_r64 a r12 r10;
+    jcc_lbl a 0x82 l_bend_ok;
+    mov_r64_r64 a r12 r10;
+    bind_lbl a l_bend_ok;
+    z_vpxord a 0 0 0;
+    for m = 0 to 15 do z_vmovdqu32_store a ~base:rsp ~disp:(m * 64) 0 done;
+    mov_r64_r64 a r13 r11; (* b = b0 *)
+    let l_inner = fresh_lbl a and l_inner_done = fresh_lbl a in
+    bind_lbl a l_inner;
+    cmp_r64_r64 a r13 r12;
+    jcc_lbl a 0x83 l_inner_done;
+    z_vmovdqu32_load a 12 ~base:r8 ~disp:0; (* zmm12 = b_wsum *)
+    vmovdqu_load a 13 ~base:r9 ~disp:0;     (* ymm13 = b_rel *)
+    for m = 0 to 15 do
+      z_vpxord a 0 0 0;
+      for kd = 0 to 7 do
+        mov_r32_mem a rax ~base:rsi ~disp:(m * 32 + kd * 4);
+        vmovd_xmm_r32 a 1 rax;
+        z_vpbroadcastd a 1 1;
+        z_vmovdqu32_load a 2 ~base:rcx ~disp:(kd * 64);
+        z_vpdpbusd a 0 1 2
+      done;
+      z_vpsubd a 0 0 12;
+      movzx_r32_m16 a rax ~base:rdx ~disp:(m * 2);
+      vmovd_xmm_r32 a 3 rax;
+      vpbroadcastw a 3 3;
+      vpmulhrsw a 2 13 3;
+      z_vpmovsxwd a 2 2;
+      z_vpmulld a 0 0 2;
+      z_vpsrad_imm a 0 0 3;
+      z_vmovdqu32_load a 4 ~base:rsp ~disp:(m * 64);
+      z_vpaddd a 4 4 0;
+      z_vmovdqu32_store a ~base:rsp ~disp:(m * 64) 4
+    done;
+    add_r64_imm32 a rsi 512;
+    add_r64_imm32 a rdx 32;
+    add_r64_imm32 a rcx 512;
+    add_r64_imm32 a r8 64;
+    add_r64_imm32 a r9 32;
+    add_r64_imm32 a r13 1;
+    jmp_lbl a l_inner;
+    bind_lbl a l_inner_done;
+    for m = 0 to 15 do
+      z_vmovdqu32_load a 0 ~base:rsp ~disp:(m * 64);
+      z_vpsrad_xmm a 0 0 15;
+      z_vpaddd a (16 + m) (16 + m) 0
+    done;
+    add_r64_imm32 a r11 16;
+    jmp_lbl a l_outer;
+    bind_lbl a l_outer_done;
+    for m = 0 to 15 do
+      z_vmovdqu32_store a ~base:rdi ~disp:(m * 64) (16 + m)
+    done;
+    add_r64_imm32 a rsp 1032;
+    pop_r64 a r15;
+    pop_r64 a r14;
+    pop_r64 a r13;
+    pop_r64 a r12;
+    pop_r64 a rbx;
+    mov_r64_r64 a rsp rbp;
+    pop_r64 a rbp;
     ret a;
     finish start_off
 
