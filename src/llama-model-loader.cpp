@@ -1018,6 +1018,11 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, const ggml_tensor * scale_meta, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
 
+    if (w->type == GGML_TYPE_PTLF16) {
+        return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+               buft == ggml_backend_dev_buffer_type(dev);
+    }
+
     if (op == GGML_OP_NONE) {
         return true;
     }
