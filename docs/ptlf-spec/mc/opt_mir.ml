@@ -159,20 +159,55 @@ let fold_binop64 op a b =
   | B64Shr -> Some (Int64.shift_right_logical a (Int64.to_int b land 63))
   | _ -> None
 
-(* --- Pass 1: Small single-block pure leaf inlining --- *)
+(* --- Pass 1: Small pure leaf & multi-block function inlining --- *)
+
+let has_asm_fastpath = function
+  | "p16_mul" | "ptlf_ext_p16_mul_z"
+  | "p16_div" | "ptlf_ext_p16_div_z"
+  | "ptlf_ext_m_msb32"
+  | "ptlf_ext_m_q8_encode_norm_r"
+  | "ptlf_m_q8_encode_hsum" | "ptlf_ext_m_q8_encode_hsum"
+  | "ptlf_isa_b8_mac_i8" | "ptlf_ext_isa_mac_i8_b8"
+  | "ptlf_ext_isa_vnni_mac_i8_b8"
+  | "ptlf_isa_b8_swar2_mac_m7" | "ptlf_ext_isa_swar2_mac_m7_b8"
+  | "ptlf_isa_b8_mac2x2_i8" | "ptlf_ext_isa_mac2x2_i8_b8"
+  | "ptlf_ext_isa_vnni_mac2x2_i8_b8"
+  | "ptlf_isa_b8_hsum"
+  | "ptlf_isa_b8_mac_m9" | "ptlf_ext_isa_mac_m9_b8"
+  | "ptlf_isa_b8_swar2_mac_m9" | "ptlf_ext_isa_swar2_mac_m9_b8"
+  | "ptlf_ext_isa_chunk_acc_b8"
+  | "ptlf_ext_isa_hsum8_shr3_b8"
+  | "ptlf_isa_b8_dot_i16" | "ptlf_ext_isa_vnni_dot_i16_b8"
+  | "ptlf_ext_isa_dot32_i16_b32"
+  | "ptlf_acc_merge" -> true
+  | _ -> false
 
 let is_inlinable_leaf (fn : func) : bool =
-  match fn.fn_blocks with
-  | [blk] ->
-    let ok_term = match blk.b_term with TRet _ | TRetVoid -> true | _ -> false in
-    let n_ins = List.length blk.b_instrs in
-    ok_term && n_ins <= 14
-    && List.for_all (function
-         | ICall _ | ICallVoid _ | IAlloca _ | IStore _ | IV16StoreU _ | IV32StoreU _ | IB256StoreU _ -> false
-         | _ -> true) blk.b_instrs
+  if has_asm_fastpath fn.fn_name then false
+  else
+  let n_blks = List.length fn.fn_blocks in
+  if n_blks = 0 || n_blks > 12 then false
+  else
+    let n_ins = List.fold_left (fun acc b -> acc + List.length b.b_instrs) 0 fn.fn_blocks in
+    let n_calls =
+      List.fold_left (fun acc b ->
+        List.fold_left (fun c ins -> match ins with ICall _ | ICallVoid _ -> c + 1 | _ -> c) acc b.b_instrs
+      ) 0 fn.fn_blocks
+    in
+    let calls_ok = (n_calls = 0) || (n_blks = 1 && n_ins <= 10 && n_calls = 1) in
+    let no_self_call =
+      List.for_all (fun b ->
+        List.for_all (function
+          | ICall (_, callee, _) | ICallVoid (callee, _) -> callee <> fn.fn_name
+          | _ -> true) b.b_instrs) fn.fn_blocks
+    in
+    n_ins <= 48 && calls_ok && no_self_call
+    && List.for_all (fun b ->
+         List.for_all (function
+           | IAlloca _ | IStore _ | IV16StoreU _ | IV32StoreU _ | IB256StoreU _ -> false
+           | _ -> true) b.b_instrs) fn.fn_blocks
     && List.for_all (fun (_, t) -> match t with TStruct _ -> false | _ -> true) fn.fn_params
     && (match fn.fn_ret with TStruct _ -> false | _ -> true)
-  | _ -> false
 
 let inline_leaves_in_func (leaf_tbl : (string, func) Hashtbl.t) (fn : func) : func =
   let next_v = ref 0 in
@@ -183,59 +218,96 @@ let inline_leaves_in_func (leaf_tbl : (string, func) Hashtbl.t) (fn : func) : fu
     Hashtbl.replace fn.fn_vregs v ty;
     v
   in
-  let inline_call dst_opt callee args =
-    match Hashtbl.find_opt leaf_tbl callee with
+  let next_lbl = ref 0 in
+  List.iter (fun b -> if b.b_label >= !next_lbl then next_lbl := b.b_label + 1) fn.fn_blocks;
+  let fresh_lbl () = let l = !next_lbl in incr next_lbl; l in
+  let inlined_cnt = ref 0 in
+  let max_inlines = 48 in
+  let can_inline callee args =
+    if !inlined_cnt >= max_inlines then None
+    else match Hashtbl.find_opt leaf_tbl callee with
     | None -> None
     | Some lfn when lfn.fn_name = fn.fn_name -> None
     | Some lfn ->
       if List.length args <> List.length lfn.fn_params then None
-      else
-        let blk = List.hd lfn.fn_blocks in
-        let vmap = Hashtbl.create 32 in
-        (* Map parameter vregs 0..k-1 to fresh copies of caller args so mutation inside callee is safe *)
-        let init_moves =
-          List.mapi (fun idx ((_, pty), arg_v) ->
-            let fv = fresh pty in
-            Hashtbl.replace vmap idx fv;
-            IMov (fv, arg_v)) (List.combine lfn.fn_params args)
-        in
-        let get_v v =
-          match Hashtbl.find_opt vmap v with
-          | Some nv -> nv
-          | None ->
-            let ty = match Hashtbl.find_opt lfn.fn_vregs v with Some t -> t | None -> TI32 in
-            let nv = fresh ty in
-            Hashtbl.replace vmap v nv;
-            nv
-        in
-        let body = List.map (fun ins -> remap_instr get_v get_v ins) blk.b_instrs in
-        let epilogue =
-          match dst_opt, blk.b_term with
-          | Some d, TRet rv -> [IMov (d, get_v rv)]
-          | None, TRetVoid -> []
-          | None, TRet _ -> []
-          | Some _, TRetVoid -> []
-          | _ -> []
-        in
-        Some (init_moves @ body @ epilogue)
+      else Some lfn
+  in
+  let make_arg_map lfn args =
+    let vmap = Hashtbl.create 32 in
+    let init_moves =
+      List.mapi (fun idx ((_, pty), arg_v) ->
+        let fv = fresh pty in
+        Hashtbl.replace vmap idx fv;
+        IMov (fv, arg_v)) (List.combine lfn.fn_params args)
+    in
+    let get_v v =
+      match Hashtbl.find_opt vmap v with
+      | Some nv -> nv
+      | None ->
+        let ty = match Hashtbl.find_opt lfn.fn_vregs v with Some t -> t | None -> TI32 in
+        let nv = fresh ty in
+        Hashtbl.replace vmap v nv;
+        nv
+    in
+    (init_moves, get_v)
   in
   let opt_blk blk =
+    let out_blks = ref [] in
+    let cur_lbl = ref blk.b_label in
     let acc = ref [] in
+    let emit_call dst_opt callee args orig_ins =
+      match can_inline callee args with
+      | None -> acc := orig_ins :: !acc
+      | Some lfn ->
+        incr inlined_cnt;
+        let (init_moves, get_v) = make_arg_map lfn args in
+        (match lfn.fn_blocks with
+         | [cblk] ->
+           let body = List.map (fun ins -> remap_instr get_v get_v ins) cblk.b_instrs in
+           let epilogue =
+             match dst_opt, cblk.b_term with
+             | Some d, TRet rv -> [IMov (d, get_v rv)]
+             | _ -> []
+           in
+           List.iter (fun e -> acc := e :: !acc) (init_moves @ body @ epilogue)
+         | entry :: _ ->
+           let lbl_tbl = Hashtbl.create 16 in
+           let lmap l =
+             match Hashtbl.find_opt lbl_tbl l with
+             | Some nl -> nl
+             | None -> let nl = fresh_lbl () in Hashtbl.replace lbl_tbl l nl; nl
+           in
+           let cont_lbl = fresh_lbl () in
+           let head_ins = List.rev !acc @ init_moves in
+           out_blks := { b_label = !cur_lbl; b_instrs = head_ins; b_term = TJmp (lmap entry.b_label) } :: !out_blks;
+           List.iter (fun cb ->
+             let body = List.map (fun ins -> remap_instr get_v get_v ins) cb.b_instrs in
+             let (extra, term') =
+               match cb.b_term with
+               | TJmp t -> ([], TJmp (lmap t))
+               | TBr (c, t, f) -> ([], TBr (get_v c, lmap t, lmap f))
+               | TRet rv ->
+                 (match dst_opt with
+                  | Some d -> ([IMov (d, get_v rv)], TJmp cont_lbl)
+                  | None -> ([], TJmp cont_lbl))
+               | TRetVoid -> ([], TJmp cont_lbl)
+             in
+             out_blks := { b_label = lmap cb.b_label; b_instrs = body @ extra; b_term = term' } :: !out_blks
+           ) lfn.fn_blocks;
+           cur_lbl := cont_lbl;
+           acc := []
+         | [] -> acc := orig_ins :: !acc)
+    in
     List.iter (fun ins ->
       match ins with
-      | ICall (d, callee, args) ->
-        (match inline_call (Some d) callee args with
-         | Some expanded -> List.iter (fun e -> acc := e :: !acc) expanded
-         | None -> acc := ins :: !acc)
-      | ICallVoid (callee, args) ->
-        (match inline_call None callee args with
-         | Some expanded -> List.iter (fun e -> acc := e :: !acc) expanded
-         | None -> acc := ins :: !acc)
+      | ICall (d, callee, args) -> emit_call (Some d) callee args ins
+      | ICallVoid (callee, args) -> emit_call None callee args ins
       | _ -> acc := ins :: !acc
     ) blk.b_instrs;
-    { blk with b_instrs = List.rev !acc }
+    out_blks := { b_label = !cur_lbl; b_instrs = List.rev !acc; b_term = blk.b_term } :: !out_blks;
+    List.rev !out_blks
   in
-  { fn with fn_blocks = List.map opt_blk fn.fn_blocks }
+  { fn with fn_blocks = List.concat (List.map opt_blk fn.fn_blocks) }
 
 (* --- Pass 2: Local constant/copy propagation & algebraic simplification --- *)
 
@@ -408,11 +480,11 @@ let optimize_program (prog : program) : program =
        |> prune_unreachable
        |> dce_func
   in
+  let run_inline_round funcs =
+    let leaf_tbl = Hashtbl.create 128 in
+    List.iter (fun fn -> if is_inlinable_leaf fn then Hashtbl.replace leaf_tbl fn.fn_name fn) funcs;
+    List.map (fun fn -> fn |> inline_leaves_in_func leaf_tbl |> pre_opt) funcs
+  in
   let funcs1 = List.map pre_opt prog.p_funcs in
-  let leaf_tbl = Hashtbl.create 128 in
-  List.iter (fun fn -> if is_inlinable_leaf fn then Hashtbl.replace leaf_tbl fn.fn_name fn) funcs1;
-  let funcs2 = List.map (fun fn ->
-    fn |> inline_leaves_in_func leaf_tbl
-       |> pre_opt
-  ) funcs1 in
+  let funcs2 = funcs1 |> run_inline_round |> run_inline_round in
   { prog with p_funcs = funcs2 }

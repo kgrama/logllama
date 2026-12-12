@@ -436,6 +436,10 @@ let vmovd_xmm_r32 a xmm r32 =
 
 let vpbroadcastw a dst src = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x79 ~dst ~src1:0 ~src2:src
 let vpbroadcastw_128 a dst src = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:0 ~op:0x79 ~dst ~src1:0 ~src2:src
+let vpbroadcastw_mem_256 a ymm ~base ~disp =
+  vex3 a ~r:(ymm lsr 3) ~x:0 ~b:(base lsr 3) ~mmmmm:2 ~w:0 ~vvvv:0 ~l:1 ~pp:1;
+  emit_u8 a 0x79;
+  emit_mem_disp32 a ~reg:ymm ~base ~disp
 let vpbroadcastd a dst src = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x58 ~dst ~src1:0 ~src2:src
 let vpmulhrsw_128 a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:0 ~op:0x0B ~dst:d ~src1:s1 ~src2:s2
 let vpmovsxwd_128 a d s = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:0 ~op:0x23 ~dst:d ~src1:0 ~src2:s
@@ -616,6 +620,16 @@ let z_vmovdqu16_reg_mask a dst src k =
 
 let z_vpbroadcastw a d s = evex512_rrr a ~mm:2 ~pp:1 ~w:0 ~op:0x79 ~dst:d ~src1:0 ~src2:s ()
 let z_vpbroadcastd a d s = evex512_rrr a ~mm:2 ~pp:1 ~w:0 ~op:0x58 ~dst:d ~src1:0 ~src2:s ()
+let z_vpbroadcastd_mem a zmm ~base ~disp =
+  evex a ~r:((zmm lsr 3) land 1) ~x:0 ~b:((base lsr 3) land 1) ~rp:((zmm lsr 4) land 1)
+       ~mm:2 ~w:0 ~vvvv:0 ~pp:1 ~z:0 ~ll:2 ~bcast:0 ~vp:0 ~aaa:0;
+  emit_u8 a 0x58;
+  emit_mem_disp32 a ~reg:zmm ~base ~disp
+let z_vpdpbusd_mem a dst src1 ~base ~disp =
+  evex a ~r:((dst lsr 3) land 1) ~x:0 ~b:((base lsr 3) land 1) ~rp:((dst lsr 4) land 1)
+       ~mm:2 ~w:0 ~vvvv:(src1 land 0xf) ~pp:1 ~z:0 ~ll:2 ~bcast:0 ~vp:((src1 lsr 4) land 1) ~aaa:0;
+  emit_u8 a 0x50;
+  emit_mem_disp32 a ~reg:dst ~base ~disp
 let z_vpandd    a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xDB ~dst:d ~src1:s1 ~src2:s2 ()
 let z_vpord     a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xEB ~dst:d ~src1:s1 ~src2:s2 ()
 let z_vpxord    a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xEF ~dst:d ~src1:s1 ~src2:s2 ()
@@ -3052,20 +3066,19 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     bind_lbl a l_inner;
     cmp_r64_r64 a r13 r12;
     jcc_lbl a 0x83 l_inner_done; (* jae *)
-    z_vpxord a 0 0 0; (* zmm0 = vdot *)
+    z_vpxord a 0 0 0; z_vpxord a 4 4 4; z_vpxord a 5 5 5; z_vpxord a 6 6 6;
     for kd = 0 to 7 do
-      mov_r32_mem a rax ~base:rsi ~disp:(kd * 4);
-      vmovd_xmm_r32 a 1 rax;
-      z_vpbroadcastd a 1 1;
-      z_vmovdqu32_load a 2 ~base:rcx ~disp:(kd * 64);
-      z_vpdpbusd a 0 1 2
+      let acc = match kd land 3 with 0 -> 0 | 1 -> 4 | 2 -> 5 | _ -> 6 in
+      z_vpbroadcastd_mem a 1 ~base:rsi ~disp:(kd * 4);
+      z_vpdpbusd_mem a acc 1 ~base:rcx ~disp:(kd * 64)
     done;
+    z_vpaddd a 0 0 4;
+    z_vpaddd a 5 5 6;
+    z_vpaddd a 0 0 5;
     z_vmovdqu32_load a 1 ~base:r8 ~disp:0;
     z_vpsubd a 0 0 1;
     vmovdqu_load a 2 ~base:r9 ~disp:0;
-    movzx_r32_m16 a rax ~base:rdx ~disp:0;
-    vmovd_xmm_r32 a 3 rax;
-    vpbroadcastw a 3 3;
+    vpbroadcastw_mem_256 a 3 ~base:rdx ~disp:0;
     vpmulhrsw a 2 2 3;
     z_vpmovsxwd a 2 2;
     z_vpmulld a 0 0 2;
@@ -3199,9 +3212,7 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     for m = 0 to 15 do
       z_vmovdqu32_load a 0 ~base:rsp ~disp:(1024 + m * 64);
       z_vpsubd a 0 0 12;
-      movzx_r32_m16 a rax ~base:rdx ~disp:(m * 2);
-      vmovd_xmm_r32 a 3 rax;
-      vpbroadcastw a 3 3;
+      vpbroadcastw_mem_256 a 3 ~base:rdx ~disp:(m * 2);
       vpmulhrsw a 2 13 3;
       z_vpmovsxwd a 2 2;
       z_vpmulld a 0 0 2;
@@ -3212,32 +3223,28 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     done;
     jmp_lbl a l_block_done;
     bind_lbl a l_use_vnni;
-    (* 4-row register-blocked AVX-512 VNNI: loads each 64B b_amx slice once per 4 rows *)
-    for mb = 0 to 3 do
-      let m0 = mb * 4 in
-      z_vpxord a 0 0 0; z_vpxord a 1 1 1; z_vpxord a 2 2 2; z_vpxord a 3 3 3;
+    (* 8-row register-blocked AVX-512 VNNI: loads each 64B b_amx slice once per 8 rows *)
+    for mb = 0 to 1 do
+      let m0 = mb * 8 in
+      for ri = 0 to 7 do z_vpxord a ri ri ri done;
       for kd = 0 to 7 do
-        z_vmovdqu32_load a 4 ~base:rcx ~disp:(kd * 64);
-        for ri = 0 to 3 do
-          mov_r32_mem a rax ~base:rsi ~disp:((m0 + ri) * 32 + kd * 4);
-          vmovd_xmm_r32 a 5 rax;
-          z_vpbroadcastd a 5 5;
-          z_vpdpbusd a ri 5 4
+        z_vmovdqu32_load a 8 ~base:rcx ~disp:(kd * 64);
+        for ri = 0 to 7 do
+          z_vpbroadcastd_mem a 9 ~base:rsi ~disp:((m0 + ri) * 32 + kd * 4);
+          z_vpdpbusd a ri 9 8
         done
       done;
-      for ri = 0 to 3 do
+      for ri = 0 to 7 do
         let m = m0 + ri in
         z_vpsubd a ri ri 12;
-        movzx_r32_m16 a rax ~base:rdx ~disp:(m * 2);
-        vmovd_xmm_r32 a 6 rax;
-        vpbroadcastw a 6 6;
-        vpmulhrsw a 5 13 6;
-        z_vpmovsxwd a 5 5;
-        z_vpmulld a ri ri 5;
+        vpbroadcastw_mem_256 a 10 ~base:rdx ~disp:(m * 2);
+        vpmulhrsw a 9 13 10;
+        z_vpmovsxwd a 9 9;
+        z_vpmulld a ri ri 9;
         z_vpsrad_imm a ri ri 3;
-        z_vmovdqu32_load a 7 ~base:rsp ~disp:(m * 64);
-        z_vpaddd a 7 7 ri;
-        z_vmovdqu32_store a ~base:rsp ~disp:(m * 64) 7
+        z_vmovdqu32_load a 10 ~base:rsp ~disp:(m * 64);
+        z_vpaddd a 10 10 ri;
+        z_vmovdqu32_store a ~base:rsp ~disp:(m * 64) 10
       done
     done;
     bind_lbl a l_block_done;

@@ -1111,9 +1111,7 @@ let ffn_funcs () : func list = [
   (* 10. Elementwise activation & vector kernels *)
   def_fn "ptlf_vec_swiglu_p16" [("dst", TPtr); ("gate", TPtr); ("up", TPtr); ("n", TI64)] TVoid
     (fun b -> function [dst; gate; up; n] ->
-      for_u64 b (c64 b 0) n (c64 b 1) (fun i ->
-        let v = call b TI32 "p16_swiglu" [ld b WU16 (ptr_idx2 b gate i) 0; ld b WU16 (ptr_idx2 b up i) 0] in
-        st b WI16 (ptr_idx2 b dst i) 0 v);
+      callv b "ptlf_p16_swiglu_vec" [dst; gate; up; n];
       term b TRetVoid | _ -> assert false);
 
   def_fn "ptlf_vec_geglu_p16" [("dst", TPtr); ("gate", TPtr); ("up", TPtr); ("n", TI64)] TVoid
