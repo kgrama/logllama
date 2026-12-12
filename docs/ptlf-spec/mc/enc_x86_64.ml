@@ -535,6 +535,18 @@ let vpackssdw a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x6B ~dst:d ~sr
 let vpshufb   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x00 ~dst:d ~src1:s1 ~src2:s2
 let vpcmpeqb  a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x74 ~dst:d ~src1:s1 ~src2:s2
 let vpmovsxwd a d s     = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x23 ~dst:d ~src1:0 ~src2:s
+let vpmovsxbw a d s     = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x20 ~dst:d ~src1:0 ~src2:s
+let vpmovzxbw a d s     = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x30 ~dst:d ~src1:0 ~src2:s
+let vpbroadcastb a d s  = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x78 ~dst:d ~src1:0 ~src2:s
+let vphaddd   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x02 ~dst:d ~src1:s1 ~src2:s2
+let vpsadbw   a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0xF6 ~dst:d ~src1:s1 ~src2:s2
+let vpaddq_128 a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:0 ~op:0xD4 ~dst:d ~src1:s1 ~src2:s2
+let vpunpcklqdq_128 a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:0 ~op:0x6C ~dst:d ~src1:s1 ~src2:s2
+let vpsrldq_128 a d s imm =
+  vex3 a ~r:0 ~x:0 ~b:(s lsr 3) ~mmmmm:1 ~w:0 ~vvvv:d ~l:0 ~pp:1;
+  emit_u8 a 0x73;
+  modrm a ~md:3 ~reg:3 ~rm:s;
+  emit_u8 a (imm land 0xff)
 let vpsignd   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x0A ~dst:d ~src1:s1 ~src2:s2
 let vpmaxsd_128 a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:0 ~op:0x3D ~dst:d ~src1:s1 ~src2:s2
 let vpbroadcastq a dst src = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x59 ~dst ~src1:0 ~src2:src
@@ -630,6 +642,12 @@ let z_vpdpbusd_mem a dst src1 ~base ~disp =
        ~mm:2 ~w:0 ~vvvv:(src1 land 0xf) ~pp:1 ~z:0 ~ll:2 ~bcast:0 ~vp:((src1 lsr 4) land 1) ~aaa:0;
   emit_u8 a 0x50;
   emit_mem_disp32 a ~reg:dst ~base ~disp
+let y_vpdpbusd a d s1 s2 =
+  evex a ~r:((d lsr 3) land 1) ~x:((s2 lsr 4) land 1) ~b:((s2 lsr 3) land 1)
+       ~rp:((d lsr 4) land 1) ~mm:2 ~w:0 ~vvvv:(s1 land 0xf) ~pp:1
+       ~z:0 ~ll:1 ~bcast:0 ~vp:((s1 lsr 4) land 1) ~aaa:0;
+  emit_u8 a 0x50;
+  modrm a ~md:3 ~reg:d ~rm:s2
 let z_vpandd    a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xDB ~dst:d ~src1:s1 ~src2:s2 ()
 let z_vpord     a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xEB ~dst:d ~src1:s1 ~src2:s2 ()
 let z_vpxord    a d s1 s2 = evex512_rrr a ~mm:1 ~pp:1 ~w:0 ~op:0xEF ~dst:d ~src1:s1 ~src2:s2 ()
@@ -1919,6 +1937,158 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           vmovd_r32_xmm a rax 0; store_i32 dst rax; true
         | "ptlf_isa_b8_hsum", [va] ->
           load_b256 0 va;
+          vextracti128 a 1 0 1; vpaddd_128 a 0 0 1;
+          vpshufd_128 a 1 0 78; vpaddd_128 a 0 0 1;
+          vpshufd_128 a 1 0 177; vpaddd_128 a 0 0 1;
+          vmovd_r32_xmm a rax 0; store_i32 dst rax; true
+        | "ptlf_isa_b32_set1_i8", [vv] ->
+          load_i32 rax vv; vmovd_xmm_r32 a 0 rax; vpbroadcastb a 0 0; store_b256 dst 0; true
+        | "ptlf_isa_b32_u8_bias128", [vx] ->
+          load_b256 0 vx;
+          mov_r32_imm32 a rax 0x80808080;
+          vmovd_xmm_r32 a 1 rax; vpbroadcastd a 1 1;
+          vpxor a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b32_sad_u8", [vu] ->
+          load_b256 0 vu; vpxor a 1 1 1; vpsadbw a 0 0 1;
+          vextracti128 a 1 0 1; vpaddq_128 a 0 0 1;
+          vpsrldq_128 a 1 0 8; vpaddq_128 a 0 0 1;
+          vmovd_r32_xmm a rax 0; store_i32 dst rax; true
+        | "ptlf_isa_b16_pack_s32", [vlo; vhi] ->
+          load_b256 0 vlo; load_b256 1 vhi;
+          vpackssdw a 0 0 1; vpermq a 0 0 0xD8; store_b256 dst 0; true
+        | "ptlf_isa_b32_pack_s16", [vlo; vhi] ->
+          load_b256 0 vlo; load_b256 1 vhi;
+          vpacksswb a 0 0 1; vpermq a 0 0 0xD8; store_b256 dst 0; true
+        | "ptlf_isa_b8_dpwssd", [vacc; vx; vw] ->
+          load_b256 0 vacc; load_b256 1 vx; load_b256 2 vw;
+          vpmaddwd a 1 1 2; vpaddd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_dpbusd", [vacc; vu; vw] ->
+          load_b256 0 vacc; load_b256 1 vu; load_b256 2 vw;
+          if vec_bytes = 64 then begin
+            y_vpdpbusd a 0 1 2
+          end else begin
+            vpmovzxbw a 3 1; vpmovsxbw a 4 2; vpmaddwd a 3 3 4;
+            vextracti128 a 5 1 1; vextracti128 a 6 2 1;
+            vpmovzxbw a 5 5; vpmovsxbw a 6 6; vpmaddwd a 5 5 6;
+            vphaddd a 3 3 5; vpermq a 3 3 0xD8;
+            vpaddd a 0 0 3
+          end;
+          store_b256 dst 0; true
+        | "ptlf_isa_b8_mac_i8", [vacc; vx; vw; vsc] ->
+          load_b256 0 vacc; load_b256 1 vx; load_b256 2 vw;
+          vpmovsxbw a 3 1; vpmovsxbw a 4 2; vpmaddwd a 3 3 4;
+          vextracti128 a 5 1 1; vextracti128 a 6 2 1;
+          vpmovsxbw a 5 5; vpmovsxbw a 6 6; vpmaddwd a 5 5 6;
+          vphaddd a 3 3 5; vpermq a 3 3 0xD8;
+          load_i32 rax vsc; vmovd_xmm_r32 a 4 rax; vpbroadcastd a 4 4;
+          vpmulld a 3 3 4; vpaddd a 0 0 3; store_b256 dst 0; true
+        | "ptlf_isa_b8_dot_i16", [vx; vw] ->
+          vmovdqu_load a 0 ~base:rbp ~disp:(slot vx);
+          vmovdqu_load a 1 ~base:rbp ~disp:(slot vw);
+          vpmaddwd a 0 0 1;
+          vmovdqu_load a 2 ~base:rbp ~disp:(slot vx + 32);
+          vmovdqu_load a 3 ~base:rbp ~disp:(slot vw + 32);
+          vpmaddwd a 2 2 3;
+          vpaddd a 0 0 2; store_b256 dst 0; true
+        | "ptlf_isa_b8_mac_m9", [vacc; vx; vw; vsc] ->
+          load_b256 0 vacc;
+          vmovdqu_load a 1 ~base:rbp ~disp:(slot vx);
+          vmovdqu_load a 2 ~base:rbp ~disp:(slot vw);
+          vpmaddwd a 1 1 2;
+          vmovdqu_load a 3 ~base:rbp ~disp:(slot vx + 32);
+          vmovdqu_load a 4 ~base:rbp ~disp:(slot vw + 32);
+          vpmaddwd a 3 3 4;
+          vpaddd a 1 1 3; vpsrad_imm a 1 1 1;
+          load_i32 rax vsc; vmovd_xmm_r32 a 2 rax; vpbroadcastd a 2 2;
+          vpmulld a 1 1 2; vpaddd a 0 0 1; store_b256 dst 0; true
+        | "ptlf_isa_b8_dot_i16_i8", [vx; vw] ->
+          load_b256 2 vw;
+          vpmovsxbw a 1 2;
+          vmovdqu_load a 0 ~base:rbp ~disp:(slot vx);
+          vpmaddwd a 0 0 1;
+          vextracti128 a 3 2 1; vpmovsxbw a 3 3;
+          vmovdqu_load a 4 ~base:rbp ~disp:(slot vx + 32);
+          vpmaddwd a 3 4 3;
+          vpaddd a 0 0 3; store_b256 dst 0; true
+        | "ptlf_isa_b8_bfly4", [vx] ->
+          load_b256 0 vx; vperm2i128 a 1 0 0 0x01;
+          vpaddd a 2 0 1; vpsubd a 3 1 0;
+          vpblendd a 0 2 3 0xF0; store_b256 dst 0; true
+        | "ptlf_isa_b8_bfly2", [vx] ->
+          load_b256 0 vx; vpshufd a 1 0 0x4E;
+          vpaddd a 2 0 1; vpsubd a 3 1 0;
+          vpblendd a 0 2 3 0xCC; store_b256 dst 0; true
+        | "ptlf_isa_b8_bfly1", [vx] ->
+          load_b256 0 vx; vpshufd a 1 0 0xB1;
+          vpaddd a 2 0 1; vpsubd a 3 1 0;
+          vpblendd a 0 2 3 0xAA; store_b256 dst 0; true
+        | "ptlf_isa_b8_sdot_i8", [vacc; vx; vw] ->
+          load_b256 0 vacc; load_b256 1 vx; load_b256 2 vw;
+          vpmovsxbw a 3 1; vpmovsxbw a 4 2; vpmaddwd a 3 3 4;
+          vextracti128 a 5 1 1; vextracti128 a 6 2 1;
+          vpmovsxbw a 5 5; vpmovsxbw a 6 6; vpmaddwd a 5 5 6;
+          vphaddd a 3 3 5; vpermq a 3 3 0xD8; vpaddd a 0 0 3; store_b256 dst 0; true
+        | "ptlf_isa_b8_dpbusd_pair", [a0; a1; vu; wa; wb] ->
+          if vec_bytes = 64 then begin
+            load_b256 0 a0; load_b256 1 a1; load_b256 2 vu; load_b256 3 wa; load_b256 4 wb;
+            y_vpdpbusd a 0 2 3; y_vpdpbusd a 1 2 4;
+            vmovdqu_store a ~base:rbp ~disp:(slot dst) 0;
+            vmovdqu_store a ~base:rbp ~disp:(slot dst + 32) 1
+          end else begin
+            load_b256 0 vu;
+            vpmovzxbw a 1 0;
+            vextracti128 a 2 0 1; vpmovzxbw a 2 2;
+            load_b256 7 a0; load_b256 4 wa;
+            vpmovsxbw a 5 4; vpmaddwd a 5 1 5;
+            vextracti128 a 6 4 1; vpmovsxbw a 6 6; vpmaddwd a 6 2 6;
+            vphaddd a 5 5 6; vpermq a 5 5 0xD8; vpaddd a 7 7 5;
+            load_b256 3 a1; load_b256 4 wb;
+            vpmovsxbw a 5 4; vpmaddwd a 5 1 5;
+            vextracti128 a 6 4 1; vpmovsxbw a 6 6; vpmaddwd a 6 2 6;
+            vphaddd a 5 5 6; vpermq a 5 5 0xD8; vpaddd a 3 3 5;
+            vmovdqu_store a ~base:rbp ~disp:(slot dst) 7;
+            vmovdqu_store a ~base:rbp ~disp:(slot dst + 32) 3
+          end;
+          true
+        | "ptlf_isa_b8_mac2x2_i8", [acc; vx0; vx1; wa; wb; sc0a; sc0b; sc1a; sc1b] ->
+          let emit_mac_preext ~acc_off ~dst_off ~w_lo ~w_hi ~sc_v =
+            vpmaddwd a 7 1 w_lo;
+            vpmaddwd a 8 2 w_hi;
+            vphaddd a 7 7 8; vpermq a 7 7 0xD8;
+            load_i32 rax sc_v; vmovd_xmm_r32 a 8 rax; vpbroadcastd a 8 8;
+            vpmulld a 7 7 8;
+            vmovdqu_load a 8 ~base:rbp ~disp:(slot acc + acc_off);
+            vpaddd a 7 8 7;
+            vmovdqu_store a ~base:rbp ~disp:(slot dst + dst_off) 7
+          in
+          load_b256 0 wa; vpmovsxbw a 3 0; vextracti128 a 4 0 1; vpmovsxbw a 4 4;
+          load_b256 0 wb; vpmovsxbw a 5 0; vextracti128 a 6 0 1; vpmovsxbw a 6 6;
+          load_b256 0 vx0; vpmovsxbw a 1 0; vextracti128 a 2 0 1; vpmovsxbw a 2 2;
+          emit_mac_preext ~acc_off:0  ~dst_off:0  ~w_lo:3 ~w_hi:4 ~sc_v:sc0a;
+          emit_mac_preext ~acc_off:32 ~dst_off:32 ~w_lo:5 ~w_hi:6 ~sc_v:sc0b;
+          load_b256 0 vx1; vpmovsxbw a 1 0; vextracti128 a 2 0 1; vpmovsxbw a 2 2;
+          emit_mac_preext ~acc_off:64 ~dst_off:64 ~w_lo:3 ~w_hi:4 ~sc_v:sc1a;
+          emit_mac_preext ~acc_off:96 ~dst_off:96 ~w_lo:5 ~w_hi:6 ~sc_v:sc1b;
+          true
+        | "ptlf_isa_b32_oracle_dot_i8", [vsign; vkeep; va] ->
+          mov_r64_imm64 a rax 0x8040201008040201L;
+          vmovq_xmm_r64 a 5 rax; vpbroadcastq a 5 5;
+          mov_r64_imm64 a rax 0x0101010101010101L;
+          vmovq_xmm_r64 a 6 rax; vpshufd_128 a 6 6 0x4E;
+          mov_r64_imm64 a rax 0x0202020202020202L; vmovq_xmm_r64 a 7 rax;
+          mov_r64_imm64 a rax 0x0303030303030303L; vmovq_xmm_r64 a 8 rax;
+          vpunpcklqdq_128 a 7 7 8; vperm2i128 a 6 6 7 0x20;
+          load_i32 rax vkeep; vmovd_xmm_r32 a 1 rax; vpbroadcastd a 1 1;
+          vpshufb a 1 1 6; vpand a 1 1 5; vpcmpeqb a 1 1 5;
+          load_i32 rax vsign; vmovd_xmm_r32 a 2 rax; vpbroadcastd a 2 2;
+          vpshufb a 2 2 6; vpand a 2 2 5; vpcmpeqb a 2 2 5;
+          mov_r32_imm32 a rax 0x01010101; vmovd_xmm_r32 a 3 rax; vpbroadcastd a 3 3;
+          vpand a 1 1 3; vpor a 2 2 3; vpsignb a 1 1 2;
+          load_b256 0 va;
+          vpmovsxbw a 2 0; vpmovsxbw a 3 1; vpmaddwd a 2 2 3;
+          vextracti128 a 4 0 1; vextracti128 a 5 1 1;
+          vpmovsxbw a 4 4; vpmovsxbw a 5 5; vpmaddwd a 4 4 5;
+          vpaddd a 0 2 4;
           vextracti128 a 1 0 1; vpaddd_128 a 0 0 1;
           vpshufd_128 a 1 0 78; vpaddd_128 a 0 0 1;
           vpshufd_128 a 1 0 177; vpaddd_128 a 0 0 1;

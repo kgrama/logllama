@@ -391,3 +391,87 @@ Proof.
   - apply Z.leb_le in Hb. lia.
   - apply Z.leb_gt in Hb. lia.
 Qed.
+
+(* --------------------------------------------------------------------- *)
+(* 8. Verified SIMD hardware lowering soundness lemmas                   *)
+(* --------------------------------------------------------------------- *)
+
+(* vpmaddwd on zero-extended u8 * sign-extended s8 never overflows i32. *)
+Theorem ptlf_simd_dpbusd_no_sat : forall u0 u1 w0 w1,
+  0 <= u0 <= 255 -> 0 <= u1 <= 255 ->
+  -128 <= w0 <= 127 -> -128 <= w1 <= 127 ->
+  -65280 <= u0 * w0 + u1 * w1 <= 64770.
+Proof. intros. nia. Qed.
+
+(* vpmaddwd on sign-extended s8 * sign-extended s8 never overflows i32. *)
+Theorem ptlf_simd_mac_i8_no_sat : forall x0 x1 w0 w1,
+  -128 <= x0 <= 127 -> -128 <= x1 <= 127 ->
+  -128 <= w0 <= 127 -> -128 <= w1 <= 127 ->
+  -32512 <= x0 * w0 + x1 * w1 <= 32768.
+Proof. intros. nia. Qed.
+
+(* Associativity of pairwise vpmaddwd + vphaddd 4-lane dot product. *)
+Theorem ptlf_simd_dpbusd_4way_sum : forall acc u0 u1 u2 u3 w0 w1 w2 w3,
+  acc + ((u0 * w0 + u1 * w1) + (u2 * w2 + u3 * w3)) =
+  acc + u0 * w0 + u1 * w1 + u2 * w2 + u3 * w3.
+Proof. intros. ring. Qed.
+
+(* vpermq imm=0xD8 selects 64-bit chunks (0, 2, 1, 3), restoring linear
+   order [a0, a1, b0, b1] from 128-bit lane-interleaved [a0, b0, a1, b1]. *)
+Definition ptlf_simd_permq_d8 {A : Type} (l0 l1 l2 l3 : A) : A * A * A * A :=
+  (l0, l2, l1, l3).
+
+Theorem ptlf_simd_permq_d8_restores_linear :
+  forall (A : Type) (a0 a1 b0 b1 : A),
+  ptlf_simd_permq_d8 a0 b0 a1 b1 = (a0, a1, b0, b1).
+Proof. reflexivity. Qed.
+
+(* vpxor with 0x80 flips bit 7 on [0..255], matching (x + 128) mod 256. *)
+Theorem ptlf_simd_bias128_xor_exact : forall b,
+  0 <= b < 256 ->
+  Z.lxor b 128 = (b + 128) mod 256.
+Proof.
+  intros b Hb.
+  destruct (Z.ltb_spec b 128) as [Hlo|Hhi].
+  - rewrite Z.mod_small by lia.
+    rewrite <- Z.add_nocarry_lxor.
+    + lia.
+    + apply Z.bits_inj'. intros n Hn.
+      rewrite Z.land_spec, Z.bits_0.
+      destruct (Z.eq_dec n 7) as [->|Hne].
+      * destruct (Z.eq_dec b 0) as [->|Hnz]; [reflexivity|].
+        rewrite Z.bits_above_log2 by (try lia; apply Z.log2_lt_pow2; lia).
+        reflexivity.
+      * change 128 with (2 ^ 7). rewrite Z.pow2_bits_false by lia.
+        apply andb_false_r.
+  - assert (Hsub : (b + 128) mod 256 = b - 128).
+    { replace (b + 128) with ((b - 128) + 1 * 256) by lia.
+      rewrite Z.mod_add by lia. apply Z.mod_small. lia. }
+    rewrite Hsub.
+    assert (Hxor : Z.lxor (b - 128) 128 = b).
+    { rewrite <- Z.add_nocarry_lxor; [lia|].
+      apply Z.bits_inj'. intros n Hn.
+      rewrite Z.land_spec, Z.bits_0.
+      destruct (Z.eq_dec n 7) as [->|Hne].
+      - destruct (Z.eq_dec (b - 128) 0) as [Hz|Hnz]; [rewrite Hz; reflexivity|].
+        rewrite Z.bits_above_log2 by (try lia; apply Z.log2_lt_pow2; lia).
+        reflexivity.
+      - change 128 with (2 ^ 7). rewrite Z.pow2_bits_false by lia.
+        apply andb_false_r. }
+    rewrite <- Hxor at 1.
+    rewrite Z.lxor_assoc, Z.lxor_nilpotent, Z.lxor_0_r.
+    reflexivity.
+Qed.
+
+(* Branchless ternary weight reconstruction for oracle_dot_i8:
+   w(keep, sign) = if keep = 0 then 0 else if sign = 0 then 1 else -1.
+   Matches vpsignb(keep_mask & 1, sign_mask | 1) for all bit pairs. *)
+Definition ptlf_simd_oracle_w (kbit sbit : bool) : Z :=
+  if kbit then (if sbit then -1 else 1) else 0.
+
+Theorem ptlf_simd_oracle_dot_term_exact : forall kbit sbit a,
+  a * ptlf_simd_oracle_w kbit sbit =
+  if kbit then (if sbit then -a else a) else 0.
+Proof.
+  intros [|] [|] a; unfold ptlf_simd_oracle_w; lia.
+Qed.

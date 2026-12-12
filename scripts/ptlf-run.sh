@@ -6,10 +6,10 @@
 #   and rejects random non-optimal switches and runtime environment overrides.
 #
 # Usage:
-#   scripts/ptlf-run.sh [--allow-override] [--dry-run] <tool> [args...]
+#   scripts/ptlf-run.sh [--build] [--allow-override] [--dry-run] <tool> [args...]
 #
 # Examples:
-#   scripts/ptlf-run.sh llama-cli -m model-PTLF16.gguf -t 8 -p "Hello"
+#   scripts/ptlf-run.sh --build llama-cli -m model-PTLF16.gguf -t 8 -p "Hello"
 #   scripts/ptlf-run.sh llama-perplexity -m model-PTLF16.gguf -f wiki.test.raw -t 8
 #   PTLF_BPW=3 scripts/ptlf-run.sh --allow-override llama-cli -m model-PTLF16.gguf -t 8
 
@@ -17,27 +17,35 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BUILD_BIN="${PTLF_BUILD_DIR:-$ROOT_DIR/build}/bin"
+BUILD_DIR="${PTLF_BUILD_DIR:-$ROOT_DIR/build}"
+BUILD_BIN="$BUILD_DIR/bin"
 
+DO_BUILD=0
 ALLOW_OVERRIDE=0
 DRY_RUN=0
 
 usage() {
     cat >&2 <<'EOF'
-Usage: scripts/ptlf-run.sh [--allow-override] [--dry-run] <tool> [args...]
+Usage: scripts/ptlf-run.sh [--build] [--allow-override] [--dry-run] <tool> [args...]
 
 Enforces optimal PTLF runtime settings (PTLF_BPW=7, PTLF_DIFFUSION=8,
 PTLF_ORACLE_REFRESH=1, PTLF_ORACLE_KFRAC_Q8=16, PTLF_TG_STAGED=0) and blocks
 non-optimal runtime switches unless --allow-override is passed explicitly.
 
+Options:
+  --build           Configure (if needed) and build ggml-base, llama, and <tool> first
+  --allow-override  Allow intentional non-optimal overrides (logged explicitly)
+  --dry-run         Validate options and print resolved binary + env without running
+
 Supported tools:
-  llama-cli, llama-server, llama-perplexity, llama-bench,
-  llama-completion, llama-embedding, ptlf-train, ptlf-convert
+  llama-cli, llama-server, llama-perplexity, llama-bench, llama-completion,
+  llama-diffusion-cli, llama-embedding, ptlf-train, ptlf-convert, test-ptlf-lemmas
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --build)          DO_BUILD=1; shift ;;
         --allow-override) ALLOW_OVERRIDE=1; shift ;;
         --dry-run)        DRY_RUN=1; shift ;;
         -h|--help)        usage; exit 0 ;;
@@ -60,7 +68,7 @@ TOOL="$1"
 shift
 
 case "$TOOL" in
-    llama-cli|llama-server|llama-perplexity|llama-bench|llama-completion)
+    llama-cli|llama-server|llama-perplexity|llama-bench|llama-completion|llama-diffusion-cli)
         OPT_BPW="7"
         OPT_DIFFUSION="8"
         OPT_ORACLE_REFRESH="1"
@@ -84,7 +92,7 @@ case "$TOOL" in
         OPT_TG_STAGED="0"
         TOOL_KIND="train"
         ;;
-    ptlf-convert)
+    ptlf-convert|test-ptlf-lemmas)
         OPT_BPW=""
         OPT_DIFFUSION=""
         OPT_ORACLE_REFRESH=""
@@ -210,12 +218,23 @@ if [ ${#OVERRIDES[@]} -gt 0 ]; then
     done
 fi
 
+if [ "$DO_BUILD" -eq 1 ]; then
+    if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
+        cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release >&2
+    fi
+    if [ "$TOOL" = "test-ptlf-lemmas" ]; then
+        cmake --build "$BUILD_DIR" --target ggml-base "$TOOL" -j >&2
+    else
+        cmake --build "$BUILD_DIR" --target ggml-base llama "$TOOL" -j >&2
+    fi
+fi
+
 BIN="$BUILD_BIN/$TOOL"
 if [ ! -x "$BIN" ]; then
     if command -v "$TOOL" >/dev/null 2>&1; then
         BIN="$(command -v "$TOOL")"
     else
-        echo "[ptlf-run] ERROR: binary not found at $BIN (build with: cmake --build build --target $TOOL -j)" >&2
+        echo "[ptlf-run] ERROR: binary not found at $BIN (re-run with --build or: cmake --build build --target $TOOL -j)" >&2
         exit 127
     fi
 fi
