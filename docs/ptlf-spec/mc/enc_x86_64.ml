@@ -1008,7 +1008,10 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        ret a
      );
      def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> xor_r32_r32 a rax rax; ret a);
-     def_fn "ptlf_mc_isa_active_id" (fun () -> mov_r32_imm32 a rax 1; ret a)
+     def_fn "ptlf_mc_isa_active_id" (fun () -> mov_r32_imm32 a rax 1; ret a);
+     def_fn "ptlf_mc_amx_ldtilecfg" (fun () -> ret a);
+     def_fn "ptlf_mc_amx_gemm_16x16" (fun () -> ret a);
+     def_fn "ptlf_mc_amx_tilerelease" (fun () -> ret a)
    | AVX512_AMX ->
      def_fn "ptlf_mc_v16_lut_tbl" (fun () ->
        mov_r32_imm32 a rax 2825;
@@ -2210,6 +2213,10 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
             vmovdqu_store a ~base:rbp ~disp:(slot dst + off) 1
           done;
           true
+        | "ptlf_ext_isa_amx_epilogue_b8", [vacc; vdot; vws; vsc] ->
+          load_b256 0 vacc; load_b256 1 vdot; load_b256 2 vws; load_b256 3 vsc;
+          vpsubd a 1 1 2; vpmulld a 1 1 3; vpsrad_imm a 1 1 3; vpaddd a 0 0 1;
+          store_b256 dst 0; true
         | _ -> false
       in
       if not inline_b8_handled then begin

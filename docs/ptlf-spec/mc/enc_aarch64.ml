@@ -470,6 +470,9 @@ let emit_runtime_helpers (isa : aarch64_isa) (a : asm) (syms : sym list ref) =
   );
   (* ARMv8.2-A dotprod & ARMv8.6-A i8mm helpers *)
   def_fn "ptlf_mc_has_amx_or_vnni" (fun () -> movz_w a x0 0 0; ret a);
+  def_fn "ptlf_mc_amx_ldtilecfg" (fun () -> ret a);
+  def_fn "ptlf_mc_amx_gemm_16x16" (fun () -> ret a);
+  def_fn "ptlf_mc_amx_tilerelease" (fun () -> ret a);
   (match isa with
    | NEON ->
      def_fn "ptlf_mc_isa_active_id" (fun () -> movz_w a x0 5 0; ret a)

@@ -450,9 +450,9 @@ let ffn_funcs () : func list = [
       let m2_bp = ld b WI64 w off_m2_bp in
       let use_m2 = bin b BAnd (bin b BCmpEq bpw (c32 b 2))
                      (bin b BAnd (bin64 b B64CmpNe m2_bp (c64 b 0)) (bin64 b B64CmpULt n_tokens (c64 b 16))) in
-      let has_amx_hw0 = call b TI32 "ptlf_mc_has_amx_or_vnni" [] in
+      let has_amx_hw0 = bin b BAnd (bin b BCmpEq isa_id (c32 b 4)) (bin64 b B64CmpUGe n_tokens (c64 b 16)) in
       let use_amx_bounds = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0))
-                             (bin b BAnd (bin b BCmpNe has_amx_hw0 (c32 b 0)) (bin64 b B64CmpNe amx_b (c64 b 0))) in
+                             (bin b BAnd has_amx_hw0 (bin64 b B64CmpNe amx_b (c64 b 0))) in
       let r = vreg b TI64 in mov b r r0_in;
       let nr4 = ld b WI64 w off_n_rows4 in
       let nr16 = ld b WI64 w off_n_rows16 in
@@ -900,9 +900,9 @@ let ffn_funcs () : func list = [
       let m2_bp = ld b WI64 w off_m2_bp in
       let use_m2 = bin b BAnd (bin b BCmpEq bpw (c32 b 2))
                      (bin b BAnd (bin64 b B64CmpNe m2_bp (c64 b 0)) (bin64 b B64CmpULt n_tokens (c64 b 16))) in
-      let has_amx_hw = call b TI32 "ptlf_mc_has_amx_or_vnni" [] in
+      let has_amx_hw = bin b BAnd (bin b BCmpEq (call b TI32 "ptlf_mc_isa_active_id" []) (c32 b 4)) (bin64 b B64CmpUGe n_tokens (c64 b 16)) in
       let use_amx = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0))
-                      (bin b BAnd (bin b BCmpNe has_amx_hw (c32 b 0)) (bin64 b B64CmpNe amx_b (c64 b 0))) in
+                      (bin b BAnd has_amx_hw (bin64 b B64CmpNe amx_b (c64 b 0))) in
       let r0_p = alloca b 8 and r1_p = alloca b 8 in
       st b WI64 r0_p 0 (c64 b 0); st b WI64 r1_p 0 (c64 b 0);
       if_else b use_amx
@@ -941,9 +941,9 @@ let ffn_funcs () : func list = [
                      (bin b BAnd (bin b BCmpEq bpw_u (c32 b 2))
                        (bin b BAnd (bin64 b B64CmpNe m2_g (c64 b 0))
                          (bin b BAnd (bin64 b B64CmpNe m2_u (c64 b 0)) (bin64 b B64CmpULt n_tokens (c64 b 16))))) in
-      let has_amx_hw = call b TI32 "ptlf_mc_has_amx_or_vnni" [] in
+      let has_amx_hw = bin b BAnd (bin b BCmpEq (call b TI32 "ptlf_mc_isa_active_id" []) (c32 b 4)) (bin64 b B64CmpUGe n_tokens (c64 b 16)) in
       let both_amx = bin b BAnd (bin b BCmpEq use_m2 (c32 b 0))
-                       (bin b BAnd (bin b BCmpNe has_amx_hw (c32 b 0))
+                       (bin b BAnd has_amx_hw
                          (bin b BAnd (bin64 b B64CmpNe amx_g (c64 b 0)) (bin64 b B64CmpNe amx_u (c64 b 0)))) in
       if_else b both_amx
         (fun () -> ignore (call b TVoid "ptlf_thread_row_bounds_16" [n_rows; ith; nth; r0_p; r1_p]))
