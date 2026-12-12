@@ -21,7 +21,7 @@ Open Scope Z_scope.
 Definition m_gemma_embedding2_cfg : model_cfg := mk_model_cfg ARCH_GEMMA3N false false.
 
 Theorem m_gemma_embedding2_flags :
-  model_flags_of m_gemma_embedding2_cfg = mk_model_flags true false false false true true.
+  model_flags_of m_gemma_embedding2_cfg = mk_model_flags true false false false true true false.
 Proof. reflexivity. Qed.
 
 Definition m_gemma_embedding2_opt : model_opt_settings := opt_settings_of false.

@@ -28,7 +28,7 @@ Import ListNotations.
 Definition gemma_cfg : model_cfg := mk_model_cfg ARCH_GEMMA false false.
 
 Theorem gemma_flags :
-  model_flags_of gemma_cfg = mk_model_flags true false false false false true.
+  model_flags_of gemma_cfg = mk_model_flags true false false false false true false.
 Proof. reflexivity. Qed.
 
 Theorem gemma_glu_is_geglu :

@@ -29,6 +29,11 @@ ARCH = {
     "deepseek41": ("ARCH_PLE_SWIGLU", 10),
     "hy-v4-flash": ("ARCH_PLE_SWIGLU", 10),
     "qwen4exp": ("ARCH_PLE_SWIGLU", 10),
+    "granite": ("ARCH_GRANITE", 11),
+    "granite-moe": ("ARCH_GRANITE", 11),
+    "granite-hybrid": ("ARCH_GRANITE", 11),
+    "granite-swa": ("ARCH_GRANITE", 11),
+    "granite-switch": ("ARCH_GRANITE", 11),
 }
 
 # qwen35.cpp:21 and qwen3next.cpp:21 set is_recr from a full-attention interval
@@ -89,6 +94,7 @@ def flags_of(arch_id, altup, ple):
         "pre_attn": arch_id == 3,
         "scale_one": arch_id in (2, 6, 7, 9) or altup,
         "embd": ple_ok and (arch_id in (1, 2, 5, 6) or pa),
+        "inv_logit": arch_id == 11,
     }
 
 
@@ -198,7 +204,7 @@ def cfg_part(n, arch_name, fl, altup, ple, src, is_causal):
         "",
         f"Theorem {n}_flags :",
         f"  model_flags_of {n}_cfg = mk_model_flags {b(fl['geglu'])} {b(fl['reglu'])} "
-        f"{b(fl['v_norm'])} {b(fl['pre_attn'])} {b(fl['scale_one'])} {b(fl['embd'])}.",
+        f"{b(fl['v_norm'])} {b(fl['pre_attn'])} {b(fl['scale_one'])} {b(fl['embd'])} {b(fl['inv_logit'])}.",
         "Proof. reflexivity. Qed.",
         "",
         f"Definition {n}_opt : model_opt_settings := opt_settings_of {b(is_causal)}.",

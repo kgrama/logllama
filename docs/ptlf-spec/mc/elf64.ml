@@ -30,6 +30,7 @@ type sym_sec =
   | SecUndef
   | SecText
   | SecRodata
+  | SecBss
 
 type sym_bind =
   | BindLocal
@@ -129,12 +130,14 @@ let shndx_symtab = 4
 let shndx_strtab = 5
 let shndx_shstrtab = 6
 let shndx_note_gnustack = 7
-let num_sections = 8
+let shndx_bss = 8
+let num_sections = 9
 
 let emit_elf64
     ~(arch : arch)
     ~(text : bytes)
     ~(rodata : bytes)
+    ?(bss_size : int = 0)
     ~(syms : sym list)
     ~(relocs : reloc list)
     (out_path : string) : unit =
@@ -146,6 +149,7 @@ let emit_elf64
   let sh_name_strtab = add_str shstrtab ".strtab" in
   let sh_name_shstr  = add_str shstrtab ".shstrtab" in
   let sh_name_note   = add_str shstrtab ".note.GNU-stack" in
+  let sh_name_bss    = add_str shstrtab ".bss" in
 
   let strtab = create_strtab () in
 
@@ -168,6 +172,7 @@ let emit_elf64
   let sec_syms = [
     { s_name = ""; s_sec = SecText;   s_bind = BindLocal; s_type = TypeSection; s_value = 0; s_size = 0 };
     { s_name = ""; s_sec = SecRodata; s_bind = BindLocal; s_type = TypeSection; s_value = 0; s_size = 0 };
+    { s_name = ""; s_sec = SecBss;    s_bind = BindLocal; s_type = TypeSection; s_value = 0; s_size = 0 };
   ] in
   let local_syms  = List.filter (fun s -> s.s_bind = BindLocal) syms in
   let global_syms = List.filter (fun s -> s.s_bind = BindGlobal) syms @ List.rev !undef_syms in
@@ -198,6 +203,7 @@ let emit_elf64
       | SecUndef  -> 0
       | SecText   -> shndx_text
       | SecRodata -> shndx_rodata
+      | SecBss    -> shndx_bss
     in
     put_u32 symtab_buf st_name;
     put_u8  symtab_buf st_info;
@@ -313,6 +319,9 @@ let emit_elf64
   (* 7: .note.GNU-stack (SHT_PROGBITS=1, flags=0) *)
   put_shdr ~name:sh_name_note ~typ:1 ~flags:0 ~offset:off_note ~size:0
            ~link:0 ~info:0 ~align:1 ~entsize:0;
+  (* 8: .bss (SHT_NOBITS=8, SHF_WRITE|SHF_ALLOC=3) *)
+  put_shdr ~name:sh_name_bss ~typ:8 ~flags:3 ~offset:off_note ~size:bss_size
+           ~link:0 ~info:0 ~align:16 ~entsize:0;
 
   let oc = open_out_bin out_path in
   Buffer.output_buffer oc out;

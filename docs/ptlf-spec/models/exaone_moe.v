@@ -20,7 +20,7 @@ Open Scope Z_scope.
 Definition m_exaone_moe_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
 
 Theorem m_exaone_moe_flags :
-  model_flags_of m_exaone_moe_cfg = mk_model_flags false false false false false false.
+  model_flags_of m_exaone_moe_cfg = mk_model_flags false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_exaone_moe_opt : model_opt_settings := opt_settings_of true.

@@ -20,7 +20,7 @@ Open Scope Z_scope.
 Definition m_nanbeige_cfg : model_cfg := mk_model_cfg ARCH_OTHER false false.
 
 Theorem m_nanbeige_flags :
-  model_flags_of m_nanbeige_cfg = mk_model_flags false false false false false false.
+  model_flags_of m_nanbeige_cfg = mk_model_flags false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_nanbeige_opt : model_opt_settings := opt_settings_of true.

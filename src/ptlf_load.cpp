@@ -129,6 +129,11 @@ static inline int32_t ptlf_arch_id(llm_arch arch) {
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_QWEN4EXP:         return 10;
+        case LLM_ARCH_GRANITE:
+        case LLM_ARCH_GRANITE_MOE:
+        case LLM_ARCH_GRANITE_HYBRID:
+        case LLM_ARCH_GRANITE_SWA:
+        case LLM_ARCH_GRANITE_SWITCH:   return 11;
         default:                    return 0;
     }
 }
@@ -248,8 +253,7 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
             pm->residual_scale_p16 = (model.hparams.f_residual_scale != 0.0f && model.hparams.f_residual_scale != 1.0f)
                 ? ptlf_encode_f64((double) model.hparams.f_residual_scale) : 0;
             if (model.hparams.f_logit_scale != 0.0f && model.hparams.f_logit_scale != 1.0f) {
-                const bool inv_logit_scale =
-                    (model.arch == LLM_ARCH_GRANITE || model.arch == LLM_ARCH_GRANITE_MOE || model.arch == LLM_ARCH_GRANITE_HYBRID);
+                const bool inv_logit_scale = ptlf_ext_loader_inv_logit_scale(arch_id) != 0;
                 const double ls = inv_logit_scale ? (1.0 / (double) model.hparams.f_logit_scale) : (double) model.hparams.f_logit_scale;
                 pm->logit_scale_p16 = ptlf_encode_f64(ls);
             }

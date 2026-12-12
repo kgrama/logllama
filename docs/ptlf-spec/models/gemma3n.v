@@ -21,7 +21,7 @@ Open Scope Z_scope.
 Definition m_gemma3n_cfg : model_cfg := mk_model_cfg ARCH_GEMMA3N true true.
 
 Theorem m_gemma3n_flags :
-  model_flags_of m_gemma3n_cfg = mk_model_flags true false false false true true.
+  model_flags_of m_gemma3n_cfg = mk_model_flags true false false false true true false.
 Proof. reflexivity. Qed.
 
 Definition m_gemma3n_opt : model_opt_settings := opt_settings_of true.

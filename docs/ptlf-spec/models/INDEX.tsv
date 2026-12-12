@@ -9,6 +9,7 @@ bailingmoe2	dense,moe
 bailingmoe3	dense,moe,hybrid
 beam	sandwich,moe
 bert	none
+bienenelfe1	none
 bitnet	dense
 bloom	none
 chameleon	dense
@@ -19,6 +20,7 @@ clip	none
 clover_moe	dense,moe,hybrid
 codeshell	none
 cogvlm	dense
+cohere_asr_v2	none
 cohere2	dense
 cohere2moe	dense,moe
 command_r	dense
@@ -90,7 +92,6 @@ kimi_k3	moe,hybrid
 kimi_k31	moe,hybrid
 kimi_linear	dense,moe,hybrid
 kokoro	none
-kolibri1	sandwich,moe
 laguna	dense,moe
 lfm_base	none
 lfm2	dense,hybrid

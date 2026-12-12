@@ -39,6 +39,7 @@ Definition ARCH_GEMMA4_ASST  : Z := 7.
 Definition ARCH_SPARK2_5     : Z := 8.
 Definition ARCH_GROK         : Z := 9.
 Definition ARCH_PLE_SWIGLU   : Z := 10.
+Definition ARCH_GRANITE      : Z := 11.
 
 Record model_cfg : Type := mk_model_cfg {
   mc_arch      : Z;
@@ -47,12 +48,13 @@ Record model_cfg : Type := mk_model_cfg {
 }.
 
 Record model_flags : Type := mk_model_flags {
-  mf_geglu          : bool;
-  mf_reglu          : bool;
-  mf_v_norm         : bool;
-  mf_moe_pre_attn   : bool;
-  mf_attn_scale_one : bool;
-  mf_embd_scale     : bool
+  mf_geglu           : bool;
+  mf_reglu           : bool;
+  mf_v_norm          : bool;
+  mf_moe_pre_attn    : bool;
+  mf_attn_scale_one  : bool;
+  mf_embd_scale      : bool;
+  mf_inv_logit_scale : bool
 }.
 
 Record model_opt_settings : Type := mk_model_opt_settings {
@@ -82,7 +84,12 @@ Definition model_flags_of (c : model_cfg) : model_flags :=
     (loader_use_v_norm (mc_arch c))
     (loader_moe_pre_attn_router (mc_arch c))
     (loader_attn_scale_is_one (mc_arch c) (mc_has_altup c))
-    (loader_embd_scale_enabled (mc_arch c) pa).
+    (loader_embd_scale_enabled (mc_arch c) pa)
+    (loader_inv_logit_scale (mc_arch c)).
+
+Theorem loader_inv_logit_scale_iff : forall a,
+  loader_inv_logit_scale a = true <-> a = ARCH_GRANITE.
+Proof. intro a. unfold loader_inv_logit_scale, ARCH_GRANITE. apply Z.eqb_eq. Qed.
 
 Theorem loader_reglu_iff : forall a,
   loader_use_reglu a = true <-> a = ARCH_SMALLTHINKER.

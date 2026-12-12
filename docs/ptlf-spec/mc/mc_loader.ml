@@ -162,7 +162,7 @@ let loader_funcs () : func list = [
         [bb; corr_k; has_amx_or_vnni; i64_to_i32 b n_rows; i64_to_i32 b nb] in
       let use_amx_m7  = bin b BCmpEq pack_mode (c32 b 3) in
       let direct_m9   = bin b BCmpEq pack_mode (c32 b 1) in
-      let direct_m7   = bin b BCmpEq pack_mode (c32 b 2) in
+      let direct_m7   = bin b BOr (bin b BCmpEq pack_mode (c32 b 2)) use_amx_m7 in
       let direct_fast = bin b BOr direct_m9 direct_m7 in
 
       let nr4_al = max1_u64 b n_rows4 in
@@ -381,6 +381,49 @@ let loader_funcs () : func list = [
       let packed_ok = vreg b TI32 in
       if_else b direct_fast (fun () -> mov b packed_ok (c32 b 1)) (fun () -> mov b packed_ok (c32 b 0));
       let has_work = bin b BAnd (bin64 b B64CmpUGt n_rows4 (c64 b 0)) (bin64 b B64CmpUGt nb (c64 b 0)) in
+
+      (* Direct m7 -> AMX/VNNI 16x32 panel packing straight from raw_i8 (zero q_u32 round-trip) *)
+      if_then b (bin b BAnd use_amx_m7 (bin b BAnd has_work (bin64 b B64CmpNe raw_i8 (c64 b 0)))) (fun () ->
+        let n_panels16 = bin64 b B64Shr n_rows (c64 b 4) in
+        st64 b out off_n_rows16 (bin64 b B64Shl n_panels16 (c64 b 4));
+        let ab = call b TPtr "malloc" [bin64 b B64Shl (bin64 b B64Mul n_panels16 nb) (c64 b 9)] in
+        let aw = call b TPtr "malloc" [bin64 b B64Shl (bin64 b B64Mul n_panels16 nb) (c64 b 6)] in
+        let ar = call b TPtr "malloc" [bin64 b B64Shl (bin64 b B64Mul n_panels16 nb) (c64 b 5)] in
+        st64 b out off_amx_b ab;
+        st64 b out off_amx_wsum128 aw;
+        st64 b out off_amx_wrel ar;
+        let ok3 = bin b BAnd (bin64 b B64CmpNe ab (c64 b 0))
+                    (bin b BAnd (bin64 b B64CmpNe aw (c64 b 0)) (bin64 b B64CmpNe ar (c64 b 0))) in
+        if_else b ok3
+          (fun () ->
+            let nb128 = bin64 b B64Shl nb (c64 b 7) in
+            for_u64 b (c64 b 0) n_panels16 (c64 b 1) (fun p ->
+              let r = bin64 b B64Shl p (c64 b 4) in
+              let p_raw = ptr_add b raw_i8 (bin64 b B64Shl (bin64 b B64Mul p nb) (c64 b 9)) in
+              let b_dst  = ptr_add b ab (bin64 b B64Shl (bin64 b B64Mul p nb) (c64 b 9)) in
+              let ws_dst = ptr_add b aw (bin64 b B64Shl (bin64 b B64Mul p nb) (c64 b 6)) in
+              let wr_dst = ptr_add b ar (bin64 b B64Shl (bin64 b B64Mul p nb) (c64 b 5)) in
+              for_u64 b (c64 b 0) nb (c64 b 1) (fun bi ->
+                let b128 = bin64 b B64Shl bi (c64 b 7) in
+                callv b "ptlf_isa_amx_pack_b16_k32"
+                  [ptr_add b b_dst  (bin64 b B64Shl bi (c64 b 9));
+                   ptr_add b ws_dst (bin64 b B64Shl bi (c64 b 6));
+                   ptr_add b p_raw b128;
+                   ptr_add b p_raw (bin64 b B64Add nb128 b128);
+                   ptr_add b p_raw (bin64 b B64Add (bin64 b B64Shl nb128 (c64 b 1)) b128);
+                   ptr_add b p_raw (bin64 b B64Add (bin64 b B64Mul nb128 (c64 b 3)) b128)];
+                for tg = 0 to 3 do
+                  let rr = bin64 b B64Add r (c64 b (tg * 4)) in
+                  ignore (call b TPtr "memcpy"
+                    [ptr_add b wr_dst (bin64 b B64Add (bin64 b B64Shl bi (c64 b 5)) (c64 b (tg * 8)));
+                     ptr_idx2 b w_rel (bin64 b B64Add (bin64 b B64Mul rr nb) (bin64 b B64Shl bi (c64 b 2)));
+                     c64 b 8])
+                done)))
+          (fun () ->
+            callv b "free" [ab]; st64 b out off_amx_b (c64 b 0);
+            callv b "free" [aw]; st64 b out off_amx_wsum128 (c64 b 0);
+            callv b "free" [ar]; st64 b out off_amx_wrel (c64 b 0);
+            st64 b out off_n_rows16 (c64 b 0)));
 
       if_then b (bin b BAnd (bin b BCmpEq direct_fast (c32 b 0)) has_work) (fun () ->
         if_else b (bin b BCmpLe bb (c32 b 3))

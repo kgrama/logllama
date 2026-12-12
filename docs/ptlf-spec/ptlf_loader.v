@@ -168,7 +168,8 @@ Qed.
 (* arch_id: 0=OTHER, 1=GEMMA2/3, 2=GEMMA4, 3=SMALLTHINKER, 4=QWEN3MOE,   *)
 (*   5=GEMMA and GEMMA_EMBEDDING, 6=GEMMA3N and GEMMA_EMBEDDING2,        *)
 (*   7=GEMMA4_ASSISTANT, 8=SPARK2_5, 9=GROK,                             *)
-(*   10=DEEPSEEK41, HY_V4_FLASH and QWEN4EXP (PLE with SiLU)             *)
+(*   10=DEEPSEEK41, HY_V4_FLASH and QWEN4EXP (PLE with SiLU),            *)
+(*   11=GRANITE, GRANITE_MOE, GRANITE_HYBRID, GRANITE_SWA, GRANITE_SWITCH*)
 (* ===================================================================== *)
 
 (* GELU feed-forward: ids 1, 2 and 5 to 9.  A PLE or AltUp tensor also
@@ -204,6 +205,10 @@ Definition loader_embd_scale_enabled (arch_id : Z) (has_ple_or_altup : bool) : b
     (orb (orb (orb (arch_id =? 1) (arch_id =? 2))
               (orb (arch_id =? 5) (arch_id =? 6)))
          has_ple_or_altup).
+
+(* Logit scale divides logits by f_logit_scale instead of multiplying: id 11 (Granite family). *)
+Definition loader_inv_logit_scale (arch_id : Z) : bool :=
+  arch_id =? 11.
 
 (* The embedding scale is on only where the GELU feed-forward is on. *)
 Theorem loader_embd_scale_implies_geglu : forall a pa,

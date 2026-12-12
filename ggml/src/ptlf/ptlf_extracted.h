@@ -210,6 +210,7 @@ extern int32_t ptlf_ext_loader_moe_pre_attn_router(int32_t arch_id);
 extern int32_t ptlf_ext_loader_moe_norm_weights(int32_t arch_id, int32_t expert_weights_norm, int32_t has_gate_inp_b, int32_t has_gate_inp_s);
 extern int32_t ptlf_ext_loader_attn_scale_is_one(int32_t arch_id, int32_t has_altup);
 extern int32_t ptlf_ext_loader_embd_scale_enabled(int32_t arch_id, int32_t has_ple_or_altup);
+extern int32_t ptlf_ext_loader_inv_logit_scale(int32_t arch_id);
 extern int32_t ptlf_ext_loader_kv_src_layer(int32_t has_kv, int32_t kv_src, int32_t l);
 extern int32_t ptlf_ext_loader_can_left_rot(int32_t has_ple_or_altup, int32_t has_post_norm, int32_t has_laurel, int32_t has_out_scale, int32_t embd_div32);
 extern int32_t ptlf_ext_loader_router_gamma_sel(int32_t moe_pre_attn, int32_t has_gate_inp_s, int32_t has_pre_norm_2);

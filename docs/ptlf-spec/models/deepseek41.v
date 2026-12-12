@@ -20,7 +20,7 @@ Open Scope Z_scope.
 Definition m_deepseek41_cfg : model_cfg := mk_model_cfg ARCH_PLE_SWIGLU false true.
 
 Theorem m_deepseek41_flags :
-  model_flags_of m_deepseek41_cfg = mk_model_flags false false false false false false.
+  model_flags_of m_deepseek41_cfg = mk_model_flags false false false false false false false.
 Proof. reflexivity. Qed.
 
 Definition m_deepseek41_opt : model_opt_settings := opt_settings_of true.
