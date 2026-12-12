@@ -315,6 +315,22 @@ let ldr_w_imm    a rt rn imm12 = emit_u32 a (0xB9400000 lor ((imm12 land 0xfff) 
 let str_w_imm    a rt rn imm12 = emit_u32 a (0xB9000000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rt land 31))
 let ldrsh_w_imm  a rt rn imm12 = emit_u32 a (0x79C00000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rt land 31))
 let asr_w_imm    a rd rn imm = emit_u32 a (0x13007C00 lor ((imm land 31) lsl 16) lor ((rn land 31) lsl 5) lor (rd land 31))
+let lsr_w_imm    a rd rn imm = emit_u32 a (0x53007C00 lor ((imm land 31) lsl 16) lor ((rn land 31) lsl 5) lor (rd land 31))
+let lsl_w_imm    a rd rn imm =
+  let immr = (32 - imm) land 31 and imms = (31 - imm) land 31 in
+  emit_u32 a (0x53000000 lor (immr lsl 16) lor (imms lsl 10) lor ((rn land 31) lsl 5) lor (rd land 31))
+let sxtl2_4s_8h  a d n   = neon_rr  a 0x4F10A400 d n
+let smaxv_s_4s   a d n   = neon_rr  a 0x4EB0A800 d n
+let neg_4s       a d n   = neon_rr  a 0x6EA0B800 d n
+let cmlt_4s_z    a d n   = neon_rr  a 0x4EA0A800 d n
+let sqxtn_4h_4s  a d n   = neon_rr  a 0x0E614800 d n
+let sqxtn2_8h_4s a d n   = neon_rr  a 0x4E614800 d n
+let rev64_4s     a d n   = neon_rr  a 0x4EA00800 d n
+let ext_16b      a d n m imm4 = neon_rrr a (0x6E000000 lor ((imm4 land 15) lsl 11)) d n m
+let trn1_4s      a d n m = neon_rrr a 0x4E802800 d n m
+let trn1_2d      a d n m = neon_rrr a 0x4EC02800 d n m
+let stp_x_pre    a rt1 rt2 = emit_u32 a (0xA9BF03E0 lor ((rt2 land 31) lsl 10) lor (rt1 land 31))
+let ldp_x_post   a rt1 rt2 = emit_u32 a (0xA8C103E0 lor ((rt2 land 31) lsl 10) lor (rt1 land 31))
 
 (* ---- Runtime helpers in AArch64 machine code ---- *)
 let emit_runtime_helpers (isa : aarch64_isa) (a : asm) (syms : sym list ref) =
@@ -1497,6 +1513,396 @@ let emit_fast_hot_fn (isa : aarch64_isa) (a : asm) (name : string) : sym option 
     bcond_lbl a 1 l_loop;
     bind_lbl a l_done;
     mov_w a x0 x9;
+    ret a;
+    finish start_off
+
+  | "ptlf_isa_b32_oracle_dot_i8" ->
+    (* int32_t ptlf_isa_b32_oracle_dot_i8(int32_t sign [w0], int32_t keep [w1], b32_t va [v0, v1]) *)
+    let start_off = cur_off a in
+    mov_x_imm64 a x9 0x8040201008040201L;
+    dup_2d_x a 16 x9;
+    sub_sp_imm12 a 32;
+    movz_x a x9 0 0; str_x_0 a x9 sp;
+    mov_x_imm64 a x9 0x0101010101010101L; lea_base_disp a x10 sp 8; str_x_0 a x9 x10;
+    mov_x_imm64 a x9 0x0202020202020202L; lea_base_disp a x10 sp 16; str_x_0 a x9 x10;
+    mov_x_imm64 a x9 0x0303030303030303L; lea_base_disp a x10 sp 24; str_x_0 a x9 x10;
+    ldr_q_imm a 17 sp 0;
+    ldr_q_imm a 18 sp 1;
+    add_sp_imm12 a 32;
+    dup_4s_w a 19 x1; (* keep *)
+    dup_4s_w a 20 x0; (* sign *)
+    tbl_16b a 21 19 17; and_16b a 21 21 16; cmeq_16b a 21 21 16;
+    tbl_16b a 22 20 17; and_16b a 22 22 16; cmeq_16b a 22 22 16;
+    and_16b a 0 0 21;
+    neg_16b a 23 0;
+    bsl_16b a 22 23 0;
+    saddlp_8h_16b a 0 22;
+    saddlp_4s_8h a 0 0;
+    tbl_16b a 21 19 18; and_16b a 21 21 16; cmeq_16b a 21 21 16;
+    tbl_16b a 22 20 18; and_16b a 22 22 16; cmeq_16b a 22 22 16;
+    and_16b a 1 1 21;
+    neg_16b a 23 1;
+    bsl_16b a 22 23 1;
+    saddlp_8h_16b a 1 22;
+    saddlp_4s_8h a 1 1;
+    add_4s a 0 0 1;
+    addv_s_4s a 0 0;
+    umov_w_s a x0 0 0;
+    ret a;
+    finish start_off
+
+  | "ptlf_m9_block_add_simd" ->
+    (* void ptlf_m9_block_add_simd(int16_t * dst_q [x0], uint16_t * dst_sc [x1],
+       const int16_t * ax [x2], uint16_t asc [w3], const int16_t * bx [x4], uint16_t bsc [w5]) *)
+    let start_off = cur_off a in
+    stp_x29_x30_pre a;
+    mov_sp_x a x29 sp;
+    stp_x_pre a 19 20;
+    stp_x_pre a 21 22;
+    stp_x_pre a 23 24;
+    stp_x_pre a 25 26;
+    sub_sp_imm12 a 160; (* [sp+0..127]=vs[32], [sp+128]=asc, [sp+132]=bsc, [sp+136]=ra, [sp+140]=rb, [sp+144]=q_hi_u *)
+    mov_x a 19 x0; (* dst_q *)
+    mov_x a 20 x1; (* dst_sc *)
+    mov_x a 21 x2; (* ax *)
+    mov_x a 22 x4; (* bx *)
+    str_w_imm a x3 sp 32; (* [sp+128]=asc *)
+    str_w_imm a 5 sp 33;  (* [sp+132]=bsc *)
+    let l_ret = fresh_lbl a and l_chk_a = fresh_lbl a and l_chk_b = fresh_lbl a and l_both = fresh_lbl a in
+    movz_w a x9 0x7fff 0;
+    and_w a 23 x3 x9; (* w23 = ra *)
+    and_w a 24 5 x9;  (* w24 = rb *)
+    orr_w a x10 23 24;
+    cmp_w_imm a x10 0;
+    bcond_lbl a 1 l_chk_a;
+    eor_16b a 0 0 0;
+    for k = 0 to 3 do str_q_imm a 0 19 k done;
+    strh_w_0 a xzr 20;
+    b_lbl a l_ret;
+    bind_lbl a l_chk_a;
+    cmp_w_imm a 23 0;
+    bcond_lbl a 1 l_chk_b;
+    (* ra == 0: copy/negate bx *)
+    ldr_w_imm a x10 sp 33;
+    movz_w a x11 0x8000 0;
+    and_w a x10 x10 x11;
+    let l_stb = fresh_lbl a in
+    for k = 0 to 3 do ldr_q_imm a k 22 k done;
+    cmp_w_imm a x10 0;
+    bcond_lbl a 0 l_stb;
+    for k = 0 to 3 do neg_8h a k k done;
+    bind_lbl a l_stb;
+    for k = 0 to 3 do str_q_imm a k 19 k done;
+    strh_w_0 a 24 20;
+    b_lbl a l_ret;
+    bind_lbl a l_chk_b;
+    cmp_w_imm a 24 0;
+    bcond_lbl a 1 l_both;
+    (* rb == 0: copy/negate ax *)
+    ldr_w_imm a x10 sp 32;
+    movz_w a x11 0x8000 0;
+    and_w a x10 x10 x11;
+    let l_sta = fresh_lbl a in
+    for k = 0 to 3 do ldr_q_imm a k 21 k done;
+    cmp_w_imm a x10 0;
+    bcond_lbl a 0 l_sta;
+    for k = 0 to 3 do neg_8h a k k done;
+    bind_lbl a l_sta;
+    for k = 0 to 3 do str_q_imm a k 19 k done;
+    strh_w_0 a 23 20;
+    b_lbl a l_ret;
+    bind_lbl a l_both;
+    str_w_imm a 23 sp 34; (* [sp+136]=ra *)
+    str_w_imm a 24 sp 35; (* [sp+140]=rb *)
+    lsr_w_imm a x9 23 8;  (* qa_u *)
+    lsr_w_imm a x10 24 8; (* qb_u *)
+    cmp_w a x9 x10;
+    csel_w a 25 x9 x10 10; (* ge: w25 = q_hi_u *)
+    str_w_imm a 25 sp 36;  (* [sp+144]=q_hi_u *)
+    (* wa *)
+    movz_w a x9 255 0;
+    and_w a x0 23 x9;
+    bl_sym a "ptlf_mant_poly3_s32";
+    ldr_w_imm a x9 sp 34; lsr_w_imm a x9 x9 8;
+    sub_w a x1 25 x9;
+    bl_sym a "ptlf_scale_down_binexp_s32";
+    ldr_w_imm a x9 sp 32; movz_w a x10 0x8000 0; and_w a x9 x9 x10;
+    neg_w a x10 x0; cmp_w_imm a x9 0; csel_w a 26 x10 x0 1; (* w26 = wa *)
+    (* wb *)
+    ldr_w_imm a x9 sp 35; movz_w a x10 255 0; and_w a x0 x9 x10;
+    bl_sym a "ptlf_mant_poly3_s32";
+    ldr_w_imm a x9 sp 35; lsr_w_imm a x9 x9 8;
+    sub_w a x1 25 x9;
+    bl_sym a "ptlf_scale_down_binexp_s32";
+    ldr_w_imm a x9 sp 33; movz_w a x10 0x8000 0; and_w a x9 x9 x10;
+    neg_w a x10 x0; cmp_w_imm a x9 0; csel_w a x0 x10 x0 1; (* w0 = wb *)
+    (* Compute 32x i32 vs[0..7] = ax*wa + bx*wb in v0..v7 *)
+    dup_4s_w a 16 26; (* v16 = wa *)
+    dup_4s_w a 17 x0; (* v17 = wb *)
+    for k = 0 to 3 do
+      ldr_q_imm a 18 21 k;
+      ldr_q_imm a 19 22 k;
+      sxtl_4s_4h a (k * 2) 18;     mul_4s a (k * 2) (k * 2) 16;
+      sxtl_4s_4h a 20 19;          mul_4s a 20 20 17;
+      add_4s a (k * 2) (k * 2) 20;
+      str_q_imm a (k * 2) sp (k * 2);
+      sxtl2_4s_8h a (k * 2 + 1) 18; mul_4s a (k * 2 + 1) (k * 2 + 1) 16;
+      sxtl2_4s_8h a 20 19;          mul_4s a 20 20 17;
+      add_4s a (k * 2 + 1) (k * 2 + 1) 20;
+      str_q_imm a (k * 2 + 1) sp (k * 2 + 1)
+    done;
+    abs_4s a 16 0;
+    for k = 1 to 7 do abs_4s a 17 k; smax_4s a 16 16 17 done;
+    smaxv_s_4s a 16 16;
+    umov_w_s a 23 16 0; (* w23 = max_s *)
+    cmp_w_imm a 23 0;
+    let l_nz = fresh_lbl a in
+    bcond_lbl a 1 l_nz;
+    eor_16b a 0 0 0;
+    for k = 0 to 3 do str_q_imm a 0 19 k done;
+    strh_w_0 a xzr 20;
+    b_lbl a l_ret;
+    bind_lbl a l_nz;
+    (* s_enc = ((max_s << 8) + 255) / 511u *)
+    lsl_w_imm a x9 23 8;
+    movz_w a x10 255 0; add_w a x9 x9 x10;
+    movz_w a x10 511 0; udiv_w a x9 x9 x10;
+    lsl_w_imm a x2 x9 3;
+    movz_w a x0 0 0;
+    sub_w_imm a x1 25 64; (* q_hi *)
+    bl_sym a "p16_encode_mant";
+    strh_w_0 a x0 20;
+    (* sh loop while m_sh > 120256 *)
+    movz_w a 24 0 0; (* w24 = sh *)
+    mov_w_imm32 a x10 120256;
+    let l_sh = fresh_lbl a and l_sh_done = fresh_lbl a in
+    bind_lbl a l_sh;
+    cmp_w a 23 x10;
+    bcond_lbl a 13 l_sh_done; (* le *)
+    asr_w_imm a 23 23 1;
+    movz_w a x9 1 0; add_w a 24 24 x9;
+    b_lbl a l_sh;
+    bind_lbl a l_sh_done;
+    movz_w a x0 9 0;
+    mov_w a x1 23;
+    bl_sym a "ptlf_ext_m_quant_lin_rec";
+    dup_4s_w a 16 x0; (* rec_v *)
+    movz_w a x9 511 0; dup_4s_w a 17 x9;
+    mov_w_imm32 a x9 131072; dup_4s_w a 18 x9;
+    neg_w a x9 24; dup_4s_w a 19 x9; (* -sh *)
+    for k = 0 to 7 do
+      ldr_q_imm a k sp k;
+      sshl_4s a k k 19;
+      abs_4s a 20 k;
+      mul_4s a 20 20 16;
+      add_4s a 20 20 18;
+      sshr_4s_imm a 20 20 18;
+      smin_4s a 20 20 17;
+      neg_4s a 21 20;
+      cmlt_4s_z a 22 k;
+      mov_v16b a k 22;
+      bsl_16b a k 21 20
+    done;
+    for k = 0 to 3 do
+      sqxtn_4h_4s a (k * 2) (k * 2);
+      sqxtn2_8h_4s a (k * 2) (k * 2 + 1);
+      str_q_imm a (k * 2) 19 k
+    done;
+    bind_lbl a l_ret;
+    add_sp_imm12 a 160;
+    ldp_x_post a 25 26;
+    ldp_x_post a 23 24;
+    ldp_x_post a 21 22;
+    ldp_x_post a 19 20;
+    ldp_x29_x30_post a;
+    ret a;
+    finish start_off
+
+  | "ptlf_rot32_to_m9_act_simd" ->
+    (* void ptlf_rot32_to_m9_act_simd(uint32_t * dst_u32 [x0], int16_t * dst_i16 [x1],
+       uint16_t * out_sc [x2], const uint16_t * src [x3], size_t len [x4]) *)
+    let start_off = cur_off a in
+    stp_x29_x30_pre a;
+    mov_sp_x a x29 sp;
+    stp_x_pre a 19 20;
+    stp_x_pre a 21 22;
+    stp_x_pre a 23 24;
+    stp_x_pre a 25 26;
+    sub_sp_imm12 a 224; (* [sp+0..63]=tmp[32], [sp+64..191]=fx[32], [sp+192]=q_max_u, [sp+196]=max_abs *)
+    mov_x a 19 x0; (* dst_u32 *)
+    mov_x a 20 x1; (* dst_i16 *)
+    mov_x a 21 x2; (* out_sc *)
+    mov_x a 22 x3; (* src *)
+    mov_x a 23 x4; (* len *)
+    let l_zero = fresh_lbl a and l_ret = fresh_lbl a and l_lt32 = fresh_lbl a and l_after_m = fresh_lbl a in
+    cmp_x_imm a 23 0;
+    bcond_lbl a 0 l_zero;
+    cmp_x_imm a 23 32;
+    bcond_lbl a 1 l_lt32;
+    (* Fast NEON mirror_sign32_p16 for len == 32: mask = 2272753800 = 0x87777888 *)
+    movz_w a x9 0x7fff 0; dup_8h_w a 16 x9;
+    let mk_hmask m16 sp_q_idx =
+      let w0 = ref 0L and w1 = ref 0L and w2 = ref 0L and w3 = ref 0L in
+      for i = 0 to 15 do
+        if (m16 lsr i) land 1 <> 0 then begin
+          let v = Int64.shift_left 0x8000L ((i land 3) * 16) in
+          match i lsr 2 with
+          | 0 -> w0 := Int64.logor !w0 v
+          | 1 -> w1 := Int64.logor !w1 v
+          | 2 -> w2 := Int64.logor !w2 v
+          | _ -> w3 := Int64.logor !w3 v
+        end
+      done;
+      let base_off = sp_q_idx * 16 in
+      mov_x_imm64 a x9 !w0; lea_base_disp a x10 sp (base_off + 0);  str_x_0 a x9 x10;
+      mov_x_imm64 a x9 !w1; lea_base_disp a x10 sp (base_off + 8);  str_x_0 a x9 x10;
+      mov_x_imm64 a x9 !w2; lea_base_disp a x10 sp (base_off + 16); str_x_0 a x9 x10;
+      mov_x_imm64 a x9 !w3; lea_base_disp a x10 sp (base_off + 24); str_x_0 a x9 x10
+    in
+    mk_hmask 0x7888 4; (* [sp+64..95] *)
+    mk_hmask 0x8777 6; (* [sp+96..127] *)
+    for k = 0 to 3 do
+      ldr_q_imm a 0 22 k;
+      ldr_q_imm a 1 sp (4 + k);
+      and_16b a 2 0 16;
+      cmeq_8h_z a 2 2;
+      bic_16b a 1 1 2;
+      eor_16b a 0 0 1;
+      str_q_imm a 0 sp k
+    done;
+    b_lbl a l_after_m;
+    bind_lbl a l_lt32;
+    mov_sp_x a x0 sp;
+    mov_x a x1 22;
+    mov_x a x2 23;
+    bl_sym a "ptlf_mirror_sign32_p16";
+    bind_lbl a l_after_m;
+    mov_sp_x a x0 sp;
+    movz_x a x1 32 0;
+    bl_sym a "ptlf_p16_max_r_vec_simd";
+    cmp_w_imm a x0 0;
+    bcond_lbl a 0 l_zero;
+    lsr_w_imm a 24 x0 8; (* w24 = q_max_u *)
+    lea_base_disp a x0 sp 64;
+    mov_sp_x a x1 sp;
+    movz_x a x2 32 0;
+    mov_w a x3 24;
+    bl_sym a "ptlf_decode_rot_fx_vec_simd";
+    (* 5-stage 8-NEON-register in-register FWHT32 in v0..v7 *)
+    for k = 0 to 7 do ldr_q_imm a k sp (4 + k) done;
+    (* Stage 1 (stride 1) *)
+    for k = 0 to 7 do
+      rev64_4s a 16 k;
+      add_4s a 17 k 16;
+      sub_4s a 18 k 16;
+      trn1_4s a k 17 18
+    done;
+    (* Stage 2 (stride 2) *)
+    for k = 0 to 7 do
+      ext_16b a 16 k k 8;
+      add_4s a 17 k 16;
+      sub_4s a 18 k 16;
+      trn1_2d a k 17 18
+    done;
+    (* Stage 3 (stride 4) *)
+    for p = 0 to 3 do
+      let a_r = p * 2 and b_r = p * 2 + 1 in
+      add_4s a 16 a_r b_r; sub_4s a b_r a_r b_r; mov_v16b a a_r 16
+    done;
+    (* Stage 4 (stride 8) *)
+    List.iter (fun (a_r, b_r) ->
+      add_4s a 16 a_r b_r; sub_4s a b_r a_r b_r; mov_v16b a a_r 16
+    ) [(0,2); (1,3); (4,6); (5,7)];
+    (* Stage 5 (stride 16) *)
+    for k = 0 to 3 do
+      add_4s a 16 k (k + 4); sub_4s a (k + 4) k (k + 4); mov_v16b a k 16
+    done;
+    for k = 0 to 7 do str_q_imm a k sp (4 + k) done;
+    (* max_abs across v0..v7 *)
+    abs_4s a 16 0;
+    for k = 1 to 7 do abs_4s a 17 k; smax_4s a 16 16 17 done;
+    smaxv_s_4s a 16 16;
+    umov_w_s a 25 16 0; (* w25 = max_abs *)
+    cmp_w_imm a 25 0;
+    bcond_lbl a 0 l_zero;
+    (* sc = p16_encode_mant(0, q_max_u - 67, max_abs << 11) *)
+    movz_w a x0 0 0;
+    sub_w_imm a x1 24 67;
+    lsl_w_imm a x2 25 11;
+    bl_sym a "p16_encode_mant";
+    mov_w a 26 x0; (* w26 = sc *)
+    cmp_x_imm a 23 32;
+    let l_sc_st = fresh_lbl a in
+    bcond_lbl a 2 l_sc_st; (* hs / uge *)
+    mov_w a x0 23; bl_sym a "p16_of_pos_int"; mov_w a 23 x0;
+    movz_w a x0 32 0; bl_sym a "p16_of_pos_int";
+    mov_w a x1 x0; mov_w a x0 23; bl_sym a "p16_div";
+    bl_sym a "p16_sqrt";
+    mov_w a x1 x0; mov_w a x0 26; bl_sym a "p16_mul";
+    mov_w a 26 x0;
+    bind_lbl a l_sc_st;
+    strh_w_0 a 26 21;
+    (* rec_v = ptlf_ext_m_quant_lin_rec(9, max_abs) *)
+    movz_w a x0 9 0;
+    mov_w a x1 25;
+    bl_sym a "ptlf_ext_m_quant_lin_rec";
+    dup_4s_w a 16 x0;
+    movz_w a x9 511 0; dup_4s_w a 17 x9;
+    mov_w_imm32 a x9 131072; dup_4s_w a 18 x9;
+    for k = 0 to 7 do
+      ldr_q_imm a k sp (4 + k);
+      abs_4s a 20 k;
+      mul_4s a 20 20 16;
+      add_4s a 20 20 18;
+      sshr_4s_imm a 20 20 18;
+      smin_4s a 20 20 17;
+      neg_4s a 21 20;
+      cmlt_4s_z a 22 k;
+      mov_v16b a k 22;
+      bsl_16b a k 21 20
+    done;
+    cmp_x_imm a 20 0;
+    let l_chk_u32 = fresh_lbl a in
+    bcond_lbl a 0 l_chk_u32;
+    for k = 0 to 3 do
+      sqxtn_4h_4s a 16 (k * 2);
+      sqxtn2_8h_4s a 16 (k * 2 + 1);
+      str_q_imm a 16 20 k
+    done;
+    bind_lbl a l_chk_u32;
+    cmp_x_imm a 19 0;
+    bcond_lbl a 0 l_ret;
+    for k = 0 to 7 do str_q_imm a k sp (4 + k) done;
+    mov_x a x0 19;
+    lea_base_disp a x1 sp 64;
+    movz_w a x2 9 0;
+    bl_sym a "ptlf_pack_poly_blk_u32";
+    b_lbl a l_ret;
+    bind_lbl a l_zero;
+    cmp_x_imm a 20 0;
+    let l_z_u32 = fresh_lbl a in
+    bcond_lbl a 0 l_z_u32;
+    eor_16b a 0 0 0;
+    for k = 0 to 3 do str_q_imm a 0 20 k done;
+    bind_lbl a l_z_u32;
+    cmp_x_imm a 19 0;
+    let l_z_sc = fresh_lbl a in
+    bcond_lbl a 0 l_z_sc;
+    eor_16b a 0 0 0;
+    for k = 0 to 7 do str_q_imm a 0 sp (4 + k) done;
+    mov_x a x0 19;
+    lea_base_disp a x1 sp 64;
+    movz_w a x2 9 0;
+    bl_sym a "ptlf_pack_poly_blk_u32";
+    bind_lbl a l_z_sc;
+    strh_w_0 a xzr 21;
+    bind_lbl a l_ret;
+    add_sp_imm12 a 224;
+    ldp_x_post a 25 26;
+    ldp_x_post a 23 24;
+    ldp_x_post a 21 22;
+    ldp_x_post a 19 20;
+    ldp_x29_x30_post a;
     ret a;
     finish start_off
 

@@ -1000,21 +1000,25 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
      def_fn "ptlf_mc_vnni_dpwssd_zmm" (fun () -> z_vpdpwssd a 0 1 2; ret a);
      def_fn "ptlf_mc_amx_ldtilecfg" (fun () -> amx_ldtilecfg_rdi a; ret a);
      def_fn "ptlf_mc_amx_tilerelease" (fun () -> amx_tilerelease a; ret a);
-     (* Runtime CPUID feature check: bit 0 = AVX512_VNNI (leaf 7.0 ECX[11]),
-        bit 1 = AMX-TILE & AMX-INT8 (leaf 7.0 EDX[24] & EDX[25]). *)
+     (* Runtime CPUID + OSXSAVE/XGETBV feature check:
+        bit 0 = AVX512_VNNI (leaf 7.0 ECX[11]),
+        bit 1 = AMX-TILE & AMX-INT8 (leaf 7.0 EDX[24..25]) AND OSXSAVE (leaf 1 ECX[27]) AND XCR0[18:17]=0b11. *)
      def_fn "ptlf_mc_x86_caps" (fun () ->
+       let r12 = 12 in
        push_r64 a rbx;
+       push_r64 a r12;
+       xor_r32_r32 a r12 r12;
+       (* Leaf 7.0 *)
        mov_r32_imm32 a rax 7;
        xor_r32_r32 a rcx rcx;
        cpuid a;
-       xor_r32_r32 a rax rax;
        (* ECX bit 11 = AVX512_VNNI *)
        mov_r32_imm32 a rsi (1 lsl 11);
        and_r32_r32 a rsi rcx;
        let l_no_vnni = fresh_lbl a in
        test_r32_r32 a rsi rsi;
        jcc_lbl a 0x84 l_no_vnni;
-       mov_r32_imm32 a rax 1;
+       mov_r32_imm32 a r12 1;
        bind_lbl a l_no_vnni;
        (* EDX bits 24 & 25 = AMX-TILE & AMX-INT8 *)
        mov_r32_imm32 a rsi ((1 lsl 24) lor (1 lsl 25));
@@ -1023,9 +1027,26 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
        let l_no_amx = fresh_lbl a in
        cmp_r32_r32 a rdi rsi;
        jcc_lbl a 0x85 l_no_amx;
+       (* Leaf 1: check ECX bit 27 = OSXSAVE *)
+       mov_r32_imm32 a rax 1;
+       xor_r32_r32 a rcx rcx;
+       cpuid a;
+       mov_r32_imm32 a rsi (1 lsl 27);
+       and_r32_r32 a rcx rsi;
+       test_r32_r32 a rcx rcx;
+       jcc_lbl a 0x84 l_no_amx;
+       (* XGETBV(0): verify XCR0 bits 17 & 18 (XTILECFG & XTILEDATA) *)
+       xor_r32_r32 a rcx rcx;
+       emit_u8 a 0x0F; emit_u8 a 0x01; emit_u8 a 0xD0; (* xgetbv *)
+       mov_r32_imm32 a rsi 0x60000;
+       and_r32_r32 a rax rsi;
+       cmp_r32_r32 a rax rsi;
+       jcc_lbl a 0x85 l_no_amx;
        mov_r32_imm32 a rsi 2;
-       or_r32_r32 a rax rsi;
+       or_r32_r32 a r12 rsi;
        bind_lbl a l_no_amx;
+       mov_r32_r32 a rax r12;
+       pop_r64 a r12;
        pop_r64 a rbx;
        ret a);
      def_fn "ptlf_mc_has_amx_or_vnni" (fun () ->
@@ -3059,7 +3080,9 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
 
   | ("ptlf_isa_amx_gemm_16x16" | "ptlf_isa_amx_gemm_16x16_fallback") when isa = AVX512_AMX ->
     (* void ptlf_isa_amx_gemm_16x16(out[rdi], a_u8[rsi], a_rel[rdx], b_amx[rcx],
-       b_wsum[r8], b_rel[r9], nb[[rbp+16]], sh_chunk[[rbp+24]]) *)
+       b_wsum[r8], b_rel[r9], nb[[rbp+16]], sh_chunk[[rbp+24]])
+       Runtime dispatches to hardware AMX-INT8 (tdpbusd) when CPUID+XCR0 bit 1 is set,
+       otherwise runs hardware AVX-512 VNNI (vpdpbusd). *)
     let start_off = cur_off a in
     push_r64 a rbp;
     mov_r64_r64 a rbp rsp;
@@ -3068,7 +3091,43 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     push_r64 a r13;
     push_r64 a r14;
     push_r64 a r15;
-    sub_r64_imm32 a rsp 1032; (* 1024B for c[16][16] + 8B align *)
+    (* [rsp+0..1023]=c[16][16], [rsp+1024..2047]=amx_dot[16][16], [rsp+2048..2111]=tilecfg(64B),
+       [rsp+2112..2159]=saved args during caps call; total 2168B (5 pushes+rbp+ret+2168 = 2224, 16B aligned) *)
+    sub_r64_imm32 a rsp 2168;
+    mov_mem_r64 a ~base:rsp ~disp:2112 rdi;
+    mov_mem_r64 a ~base:rsp ~disp:2120 rsi;
+    mov_mem_r64 a ~base:rsp ~disp:2128 rdx;
+    mov_mem_r64 a ~base:rsp ~disp:2136 rcx;
+    mov_mem_r64 a ~base:rsp ~disp:2144 r8;
+    mov_mem_r64 a ~base:rsp ~disp:2152 r9;
+    call_sym a "ptlf_mc_x86_caps";
+    and_r32_imm32 a rax 2;
+    mov_r32_r32 a r14 rax; (* r14d != 0 iff hardware AMX-INT8 enabled *)
+    mov_r64_mem a rdi ~base:rsp ~disp:2112;
+    mov_r64_mem a rsi ~base:rsp ~disp:2120;
+    mov_r64_mem a rdx ~base:rsp ~disp:2128;
+    mov_r64_mem a rcx ~base:rsp ~disp:2136;
+    mov_r64_mem a r8  ~base:rsp ~disp:2144;
+    mov_r64_mem a r9  ~base:rsp ~disp:2152;
+    let l_skip_cfg = fresh_lbl a in
+    test_r32_r32 a r14 r14;
+    jcc_lbl a 0x84 l_skip_cfg;
+    (* Build 64-byte AMX tilecfg at [rsp+2048]: palette=1, tmm0=16x64B, tmm1=16x32B, tmm2=8x64B *)
+    z_vpxord a 0 0 0;
+    z_vmovdqu32_store a ~base:rsp ~disp:2048 0;
+    mov_r32_imm32 a rax 1;    mov_mem_r16 a ~base:rsp ~disp:2048 rax; (* palette_id=1, start_row=0 *)
+    mov_r32_imm32 a rax 64;   mov_mem_r16 a ~base:rsp ~disp:2064 rax; (* colsb[0]=64 *)
+    mov_r32_imm32 a rax 32;   mov_mem_r16 a ~base:rsp ~disp:2066 rax; (* colsb[1]=32 *)
+    mov_r32_imm32 a rax 64;   mov_mem_r16 a ~base:rsp ~disp:2068 rax; (* colsb[2]=64 *)
+    mov_r32_imm32 a rax 0x1010; mov_mem_r16 a ~base:rsp ~disp:2096 rax; (* rows[0]=16, rows[1]=16 *)
+    mov_r32_imm32 a rax 8;    mov_mem_r16 a ~base:rsp ~disp:2098 rax; (* rows[2]=8 *)
+    mov_r64_r64 a rax rdi;
+    lea_r64_mem a rdi ~base:rsp ~disp:2048;
+    amx_ldtilecfg_rdi a;
+    mov_r64_r64 a rdi rax;
+    mov_r64_imm64 a r15 32L; (* A stride = 32B *)
+    mov_r64_imm64 a rbx 64L; (* B/C stride = 64B *)
+    bind_lbl a l_skip_cfg;
     mov_r64_mem a r10 ~base:rbp ~disp:16; (* r10 = nb *)
     mov_r32_mem a rax ~base:rbp ~disp:24; (* eax = sh_chunk *)
     let l_sh_ge0 = fresh_lbl a and l_sh_le31 = fresh_lbl a in
@@ -3104,6 +3163,32 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     jcc_lbl a 0x83 l_inner_done;
     z_vmovdqu32_load a 12 ~base:r8 ~disp:0; (* zmm12 = b_wsum *)
     vmovdqu_load a 13 ~base:r9 ~disp:0;     (* ymm13 = b_rel *)
+    let l_use_vnni = fresh_lbl a and l_block_done = fresh_lbl a in
+    test_r32_r32 a r14 r14;
+    jcc_lbl a 0x84 l_use_vnni;
+    (* Hardware AMX-INT8 path: tilezero + 2x tileloadd + tdpbusd + tilestored *)
+    emit_u8 a 0xC4; emit_u8 a 0xE2; emit_u8 a 0x7B; emit_u8 a 0x49; emit_u8 a 0xC0; (* tilezero tmm0 *)
+    amx_tileloadd a 1 ~base:rsi ~stride:r15;
+    amx_tileloadd a 2 ~base:rcx ~stride:rbx;
+    amx_tdpbusd a 0 1 2;
+    lea_r64_mem a rax ~base:rsp ~disp:1024;
+    amx_tilestored a ~base:rax ~stride:rbx 0;
+    for m = 0 to 15 do
+      z_vmovdqu32_load a 0 ~base:rsp ~disp:(1024 + m * 64);
+      z_vpsubd a 0 0 12;
+      movzx_r32_m16 a rax ~base:rdx ~disp:(m * 2);
+      vmovd_xmm_r32 a 3 rax;
+      vpbroadcastw a 3 3;
+      vpmulhrsw a 2 13 3;
+      z_vpmovsxwd a 2 2;
+      z_vpmulld a 0 0 2;
+      z_vpsrad_imm a 0 0 3;
+      z_vmovdqu32_load a 4 ~base:rsp ~disp:(m * 64);
+      z_vpaddd a 4 4 0;
+      z_vmovdqu32_store a ~base:rsp ~disp:(m * 64) 4
+    done;
+    jmp_lbl a l_block_done;
+    bind_lbl a l_use_vnni;
     for m = 0 to 15 do
       z_vpxord a 0 0 0;
       for kd = 0 to 7 do
@@ -3125,6 +3210,7 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
       z_vpaddd a 4 4 0;
       z_vmovdqu32_store a ~base:rsp ~disp:(m * 64) 4
     done;
+    bind_lbl a l_block_done;
     add_r64_imm32 a rsi 512;
     add_r64_imm32 a rdx 32;
     add_r64_imm32 a rcx 512;
@@ -3141,10 +3227,15 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     add_r64_imm32 a r11 16;
     jmp_lbl a l_outer;
     bind_lbl a l_outer_done;
+    let l_skip_rel = fresh_lbl a in
+    test_r32_r32 a r14 r14;
+    jcc_lbl a 0x84 l_skip_rel;
+    amx_tilerelease a;
+    bind_lbl a l_skip_rel;
     for m = 0 to 15 do
       z_vmovdqu32_store a ~base:rdi ~disp:(m * 64) (16 + m)
     done;
-    add_r64_imm32 a rsp 1032;
+    add_r64_imm32 a rsp 2168;
     pop_r64 a r15;
     pop_r64 a r14;
     pop_r64 a r13;
