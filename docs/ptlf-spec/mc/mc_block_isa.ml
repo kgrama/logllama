@@ -31,6 +31,20 @@ let s8_sat b x =
   if_then b (bin b BCmpGt r (c32 b 127))    (fun () -> mov b r (c32 b 127));
   r
 
+let mac_i8_body b vacc vx vw sc =
+  let pa = spill_b256 b vacc and px = spill_b256 b vx and pw = spill_b256 b vw in
+  for_u64 b (c64 b 0) (c64 b 8) (c64 b 1) (fun k ->
+    let base = bin64 b B64Shl k (c64 b 2) in
+    let q = vreg b TI32 in mov b q (c32 b 0);
+    for j = 0 to 3 do
+      let idx = bin64 b B64Add base (c64 b j) in
+      let p = bin b BMul (ld b WI8 (ptr_add b px idx) 0) (ld b WI8 (ptr_add b pw idx) 0) in
+      mov b q (bin b BAdd q p)
+    done;
+    let ap = ptr_idx4 b pa k in
+    st b WI32 ap 0 (bin b BAdd (ld b WI32 ap 0) (bin b BMul q sc)));
+  term b (TRet (b256_load b pa))
+
 let def_b8_bin name op =
   def_fn name [("a", TB256); ("b", TB256)] TB256 (fun b -> function [va; vb] ->
     let pa = spill_b256 b va and pb = spill_b256 b vb and pr = alloca b 32 in
@@ -230,19 +244,31 @@ let block_isa_funcs () : func list = [
       term b (TRet r) | _ -> assert false);
 
   def_fn "ptlf_isa_b8_mac_i8" [("acc", TB256); ("vx", TB256); ("w", TB256); ("sc", TI32)] TB256
-    (fun b -> function [vacc; vx; vw; sc] ->
-      let pa = spill_b256 b vacc and px = spill_b256 b vx and pw = spill_b256 b vw in
-      for_u64 b (c64 b 0) (c64 b 8) (c64 b 1) (fun k ->
-        let base = bin64 b B64Shl k (c64 b 2) in
-        let q = vreg b TI32 in mov b q (c32 b 0);
-        for j = 0 to 3 do
-          let idx = bin64 b B64Add base (c64 b j) in
-          let p = bin b BMul (ld b WI8 (ptr_add b px idx) 0) (ld b WI8 (ptr_add b pw idx) 0) in
-          mov b q (bin b BAdd q p)
-        done;
-        let ap = ptr_idx4 b pa k in
-        st b WI32 ap 0 (bin b BAdd (ld b WI32 ap 0) (bin b BMul q sc)));
-      term b (TRet (b256_load b pa)) | _ -> assert false);
+    (fun b -> function [vacc; vx; vw; sc] -> mac_i8_body b vacc vx vw sc | _ -> assert false);
+
+  def_fn "ptlf_isa_b32_abs_i8" [("vx", TB256)] TB256
+    (fun b -> function [vx] ->
+      let px = spill_b256 b vx in
+      for_u64 b (c64 b 0) (c64 b 32) (c64 b 1) (fun i ->
+        let p = ptr_add b px i in
+        let v = ld b WI8 p 0 in
+        if_then b (bin b BCmpLt v (c32 b 0)) (fun () -> st b WI8 p 0 (bin b BSub (c32 b 0) v)));
+      term b (TRet (b256_load b px)) | _ -> assert false);
+
+  (* ax = |vx| is unused here; the x86 lowering uses it *)
+  def_fn "ptlf_isa_b8_mac_i8_tab" [("acc", TB256); ("vx", TB256); ("ax", TB256); ("w", TB256); ("sp", TPtr)] TB256
+    (fun b -> function [vacc; vx; _ax; vw; sp] -> mac_i8_body b vacc vx vw (ld b WI16 sp 0) | _ -> assert false);
+
+  (* dst[k] = m_mulhrs_s16 wrel[k] xrel[k / 4] as i16, k < 16; returns 1 if some value is 32768 *)
+  def_fn "ptlf_isa_b16_mulhrs_tab4" [("dst", TPtr); ("wrel", TPtr); ("xrel", TPtr)] TI32
+    (fun b -> function [dst; wrel; xrel] ->
+      let flag = vreg b TI32 in mov b flag (c32 b 0);
+      for k = 0 to 15 do
+        let s = call b TI32 "ptlf_ext_m_mulhrs_s16" [ld b WI16 wrel (k * 2); ld b WI16 xrel ((k / 4) * 2)] in
+        st b WI16 dst (k * 2) s;
+        mov b flag (bin b BOr flag (bin b BCmpEq s (c32 b 32768)))
+      done;
+      term b (TRet flag) | _ -> assert false);
 
   def_fn "ptlf_isa_b8_mac2x2_i8"
     [("acc", TStruct "b32_i32_t"); ("vx0", TB256); ("vx1", TB256);

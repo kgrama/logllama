@@ -51,19 +51,54 @@ let tile4x2_i8_chunk b ~wi8_tile ~wrel_tile ~xi8:(xi8 : vreg array) ~xrel:(xrel 
     ~b0 ~bend ~tot ~slot0 ~sh_chunk =
   let acc = Array.init 2 (fun _ -> Array.init 4 (fun _ ->
     let c = vreg b TB256 in mov b c (b8_zero b); c)) in
-  for_u64 b b0 bend (c64 b 1) (fun bi ->
-    let wrp = ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)) in
-    let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
-    for t = 0 to 1 do
-      let xr = ld b WI16 (ptr_idx2 b xrel.(t) bi) 0 in
-      let s0, s1, s2, s3 = mulhrs4 b wrp xr in
-      let sc = [| s0; s1; s2; s3 |] in
-      let vx = b256_load b (ptr_add b xi8.(t) (bin64 b B64Shl bi (c64 b 5))) in
-      for r = 0 to 3 do
-        let w = b256_load b (ptr_add b wp (c64 b (r * 32))) in
-        mov b acc.(t).(r) (call b TB256 "ptlf_ext_isa_mac_i8_b8" [acc.(t).(r); vx; w; sc.(r)])
-      done
-    done);
+  (* T6: scale table tab[t][bi - b0][r] = m_mulhrs_s16 (w_rel r bi) (x_rel t bi), built once per chunk *)
+  let tab = alloca b 256 in
+  let flag = vreg b TI32 in mov b flag (c32 b 0);
+  let n = bin64 b B64Sub bend b0 in
+  let n4 = bin64 b B64And n (c64 b (-4)) in
+  for t = 0 to 1 do
+    let tab_t = ptr_add b tab (c64 b (t * 128)) in
+    for_u64 b (c64 b 0) n4 (c64 b 4) (fun g ->
+      let bi = bin64 b B64Add b0 g in
+      let f = call b TI32 "ptlf_isa_b16_mulhrs_tab4"
+        [ptr_add b tab_t (bin64 b B64Shl g (c64 b 3)); ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)); ptr_idx2 b xrel.(t) bi] in
+      mov b flag (bin b BOr flag f));
+    for_u64 b n4 n (c64 b 1) (fun g ->
+      let bi = bin64 b B64Add b0 g in
+      let s0, s1, s2, s3 = mulhrs4 b (ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3))) (ld b WI16 (ptr_idx2 b xrel.(t) bi) 0) in
+      let tp = ptr_add b tab_t (bin64 b B64Shl g (c64 b 3)) in
+      List.iteri (fun r s ->
+        st b WI16 tp (r * 2) s;
+        mov b flag (bin b BOr flag (bin b BCmpEq s (c32 b 32768)))) [s0; s1; s2; s3])
+  done;
+  if_else b (bin b BCmpEq flag (c32 b 0))
+    (fun () ->
+      for_u64 b b0 bend (c64 b 1) (fun bi ->
+        let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
+        let tp = ptr_add b tab (bin64 b B64Shl (bin64 b B64Sub bi b0) (c64 b 3)) in
+        for t = 0 to 1 do
+          let vx = b256_load b (ptr_add b xi8.(t) (bin64 b B64Shl bi (c64 b 5))) in
+          let ax = call b TB256 "ptlf_isa_b32_abs_i8" [vx] in
+          for r = 0 to 3 do
+            let w = b256_load b (ptr_add b wp (c64 b (r * 32))) in
+            mov b acc.(t).(r) (call b TB256 "ptlf_isa_b8_mac_i8_tab"
+              [acc.(t).(r); vx; ax; w; ptr_add b tp (c64 b (t * 128 + r * 2))])
+          done
+        done))
+    (fun () ->
+      for_u64 b b0 bend (c64 b 1) (fun bi ->
+        let wrp = ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)) in
+        let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
+        for t = 0 to 1 do
+          let xr = ld b WI16 (ptr_idx2 b xrel.(t) bi) 0 in
+          let s0, s1, s2, s3 = mulhrs4 b wrp xr in
+          let sc = [| s0; s1; s2; s3 |] in
+          let vx = b256_load b (ptr_add b xi8.(t) (bin64 b B64Shl bi (c64 b 5))) in
+          for r = 0 to 3 do
+            let w = b256_load b (ptr_add b wp (c64 b (r * 32))) in
+            mov b acc.(t).(r) (call b TB256 "ptlf_ext_isa_mac_i8_b8" [acc.(t).(r); vx; w; sc.(r)])
+          done
+        done));
   for t = 0 to 1 do
     for r = 0 to 3 do
       let p = ptr_add b tot (c64 b ((slot0 + t * 4 + r) * 32)) in

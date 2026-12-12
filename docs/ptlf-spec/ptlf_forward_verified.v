@@ -604,6 +604,95 @@ Proof.
   rewrite Hs, E01, E23. ring.
 Qed.
 
+(* T6: hoisted vector block scales. One vpmulhrsw lane is
+   wrap16 (((a * b) >> 14) + 1) >> 1). For i16 a, b that are not both -32768
+   it equals m_mulhrs_s16 a b and fits i16, so a per-chunk table of
+   vpmulhrsw results gives the T5 scale of every block. When both inputs are
+   -32768, m_mulhrs_s16 = 32768 and the chunk keeps the per-block path. *)
+Definition ptlf_simd_wrap16 (v : Z) : Z := (v + 32768) mod 65536 - 32768.
+
+Definition ptlf_simd_vpmulhrsw (a b : Z) : Z :=
+  ptlf_simd_wrap16 (Z.shiftr (Z.shiftr (a * b) 14 + 1) 1).
+
+Lemma ptlf_simd_mulhrs_prod_bound : forall a b,
+  -32768 <= a <= 32767 -> -32768 <= b <= 32767 -> ~ (a = -32768 /\ b = -32768) ->
+  -1073709056 <= a * b <= 1073709056.
+Proof.
+  intros a b Ha Hb Hn.
+  destruct (Z.eq_dec a (-32768)) as [Ea | Ea].
+  - subst a. assert (b <> -32768) by tauto. nia.
+  - destruct (Z.eq_dec b (-32768)) as [Eb | Eb].
+    + subst b. nia.
+    + nia.
+Qed.
+
+Lemma ptlf_simd_shiftr_round : forall x,
+  Z.shiftr (Z.shiftr x 14 + 1) 1 = Z.shiftr (x + 16384) 15.
+Proof.
+  intros x.
+  rewrite !Z.shiftr_div_pow2 by lia.
+  change (2 ^ 14) with 16384. change (2 ^ 1) with 2. change (2 ^ 15) with 32768.
+  replace (x / 16384 + 1) with ((x + 16384) / 16384)
+    by (replace (x + 16384) with (x + 1 * 16384) by lia; rewrite Z.div_add by lia; lia).
+  rewrite Z.div_div by lia. reflexivity.
+Qed.
+
+Theorem ptlf_simd_vpmulhrsw_exact : forall a b,
+  -32768 <= a <= 32767 -> -32768 <= b <= 32767 -> ~ (a = -32768 /\ b = -32768) ->
+  ptlf_simd_vpmulhrsw a b = m_mulhrs_s16 a b /\
+  -32768 <= m_mulhrs_s16 a b <= 32767.
+Proof.
+  intros a b Ha Hb Hn.
+  pose proof (ptlf_simd_mulhrs_prod_bound a b Ha Hb Hn) as Hp.
+  assert (Hm : -32768 <= m_mulhrs_s16 a b <= 32767).
+  { unfold m_mulhrs_s16. rewrite Z.shiftr_div_pow2 by lia. change (2 ^ 15) with 32768.
+    split.
+    - apply Z.div_le_lower_bound; lia.
+    - assert ((a * b + 16384) / 32768 < 32768) by (apply Z.div_lt_upper_bound; lia). lia. }
+  split; [| exact Hm].
+  unfold ptlf_simd_vpmulhrsw, ptlf_simd_wrap16.
+  rewrite ptlf_simd_shiftr_round. fold (m_mulhrs_s16 a b).
+  rewrite Z.mod_small by lia. lia.
+Qed.
+
+(* Both inputs -32768 is the only i16 pair with m_mulhrs_s16 outside i16. *)
+Theorem ptlf_simd_mulhrs_corner : forall a b,
+  -32768 <= a <= 32767 -> -32768 <= b <= 32767 ->
+  (m_mulhrs_s16 a b = 32768 <-> a = -32768 /\ b = -32768).
+Proof.
+  intros a b Ha Hb. split.
+  - intros H.
+    destruct (Z.eq_dec a (-32768)), (Z.eq_dec b (-32768)); try (split; assumption);
+      exfalso; assert (Hn : ~ (a = -32768 /\ b = -32768)) by tauto;
+      destruct (ptlf_simd_vpmulhrsw_exact a b Ha Hb Hn) as [_ Hm]; lia.
+  - intros [-> ->]. reflexivity.
+Qed.
+
+(* Scale table lane k of a 4-block group: block k / 4, row k mod 4.
+   vpbroadcastq + vpshuflw 0x00 / vpshufhw 0x55 (low 128) and
+   vpshuflw 0xAA / vpshufhw 0xFF (high 128) + vpblendd 0xF0 select x[k / 4]. *)
+Definition ptlf_simd_xexp_sel (k : Z) : Z :=
+  let lane := k / 8 in
+  let j := k mod 8 in
+  if j <? 4 then (if lane =? 0 then 0 else 2) else (if lane =? 0 then 1 else 3).
+
+Theorem ptlf_simd_xexp_sel_exact : forall k, 0 <= k < 16 -> ptlf_simd_xexp_sel k = k / 4.
+Proof.
+  intros k Hk.
+  assert (H : forall n : nat, (n < 16)%nat -> ptlf_simd_xexp_sel (Z.of_nat n) = Z.of_nat n / 4).
+  { intros n Hn. do 16 (destruct n as [| n]; [reflexivity |]). lia. }
+  replace k with (Z.of_nat (Z.to_nat k)) by lia. apply H. lia.
+Qed.
+
+(* Hoisting: the table holds the T5 scale of each (block, row). *)
+Theorem ptlf_simd_scale_tab_hoist : forall (w x : Z -> Z) (k : Z),
+  -32768 <= w k <= 32767 -> -32768 <= x (k / 4) <= 32767 ->
+  ~ (w k = -32768 /\ x (k / 4) = -32768) ->
+  ptlf_simd_vpmulhrsw (w k) (x (k / 4)) = m_mulhrs_s16 (w k) (x (k / 4)).
+Proof.
+  intros w x k Hw Hx Hn. apply (ptlf_simd_vpmulhrsw_exact _ _ Hw Hx Hn).
+Qed.
+
 (* P1 & P2: AVX2 16-YMM register-blocked GEMM tile budget & weight-reuse factor. *)
 Definition ptlf_simd_avx2_tile_regs (m_rows n_toks n_scratch : Z) : Z :=
   m_rows * n_toks + n_scratch.

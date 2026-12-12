@@ -32,7 +32,7 @@ for f in $SPEC_FILES; do
 done
 
 # 2. Build direct machine-code compiler (ptlf_mc)
-for f in elf64.ml mir.ml opt_mir.ml regalloc.ml frontend_ast.ml mc_lemmas.ml mc_block_isa.ml mc_loader.ml mc_simd.ml mc_simd_quant.ml mc_simd_gemm.ml mc_simd_tiles.ml mc_train.ml mc_graph.ml mc_diffusion.ml mc_oracle.ml mc_ffn.ml mc_attn.ml enc_x86_64.ml enc_aarch64.ml abi_header.ml ptlf_mc.ml; do
+for f in elf64.ml mir.ml opt_mir.ml regalloc.ml frontend_ast.ml mc_lemmas.ml mc_block_isa.ml mc_loader.ml mc_simd.ml mc_simd_quant.ml mc_simd_gemm.ml mc_simd_tiles.ml mc_train.ml mc_graph.ml mc_diffusion.ml mc_oracle.ml mc_ffn.ml mc_graph_fused.ml mc_attn.ml enc_x86_64.ml enc_aarch64.ml abi_header.ml ptlf_mc.ml; do
   cp "$MC_DIR/$f" "$BUILD_DIR/$f"
 done
 
@@ -54,6 +54,7 @@ ocamlopt -I +compiler-libs ocamlcommon.cmxa \
   "$BUILD_DIR/mc_diffusion.ml" \
   "$BUILD_DIR/mc_oracle.ml" \
   "$BUILD_DIR/mc_ffn.ml" \
+  "$BUILD_DIR/mc_graph_fused.ml" \
   "$BUILD_DIR/mc_attn.ml" \
   "$BUILD_DIR/enc_x86_64.ml" \
   "$BUILD_DIR/enc_aarch64.ml" \

@@ -577,6 +577,17 @@ let vmovdqu_load_128 a xmm ~base ~disp =
 let vpshufd a d s imm =
   vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x70 ~dst:d ~src1:0 ~src2:s;
   emit_u8 a (imm land 0xff)
+let vpshuflw a d s imm =
+  vex_rrr a ~mmmmm:1 ~pp:3 ~w:0 ~l:1 ~op:0x70 ~dst:d ~src1:0 ~src2:s;
+  emit_u8 a (imm land 0xff)
+let vpshufhw a d s imm =
+  vex_rrr a ~mmmmm:1 ~pp:2 ~w:0 ~l:1 ~op:0x70 ~dst:d ~src1:0 ~src2:s;
+  emit_u8 a (imm land 0xff)
+let vptest a s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x17 ~dst:s1 ~src1:0 ~src2:s2
+let vpbroadcastq_mem_256 a ymm ~base ~disp =
+  vex3 a ~r:(ymm lsr 3) ~x:0 ~b:(base lsr 3) ~mmmmm:2 ~w:0 ~vvvv:0 ~l:1 ~pp:1;
+  emit_u8 a 0x59;
+  emit_mem_disp32 a ~reg:ymm ~base ~disp
 let vpblendd a d s1 s2 imm =
   vex_rrr a ~mmmmm:3 ~pp:1 ~w:0 ~l:1 ~op:0x02 ~dst:d ~src1:s1 ~src2:s2;
   emit_u8 a (imm land 0xff)
@@ -1554,6 +1565,7 @@ let x86_inline_callees = [
   "ptlf_isa_b32_oracle_dot_i8"; "ptlf_isa_b32_oracle_bit_mask"; "ptlf_isa_b32_oracle_shuf_mask";
   "ptlf_isa_b32_oracle_dot_i8_pre"; "ptlf_ext_isa_wsum_v_i16_mac_b32"; "ptlf_ext_isa_sra_add_b32";
   "ptlf_ext_isa_amx_epilogue_b8"; "ptlf_isa_b16_mulhrs_bcast";
+  "ptlf_isa_b32_abs_i8"; "ptlf_isa_b8_mac_i8_tab"; "ptlf_isa_b16_mulhrs_tab4";
 ]
 
 let x86_inline_callee_tbl =
@@ -1563,10 +1575,11 @@ let x86_inline_callee_tbl =
 
 let x86_is_inline_callee name = Hashtbl.mem x86_inline_callee_tbl name
 
-(* inline lowerings that write only ymm0..ymm5 and GPR scratch *)
+(* inline lowerings that write only ymm0..ymm4 and GPR scratch *)
 let x86_low_vec_scratch_callees = [
   "ptlf_isa_b8_set1"; "ptlf_isa_b8_mac_i8"; "ptlf_ext_isa_mac_i8_b8";
   "ptlf_ext_m_mulhrs_s16"; "ptlf_ext_isa_chunk_acc_b8"; "ptlf_ext_isa_hsum8_shr3_b8"; "ptlf_isa_b8_hsum";
+  "ptlf_isa_b32_abs_i8"; "ptlf_isa_b8_mac_i8_tab"; "ptlf_isa_b16_mulhrs_tab4";
 ]
 
 (* ---- Compile a single MIR function to x86-64 machine code ---- *)
@@ -1634,7 +1647,7 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   ) fn.fn_blocks;
 
   (* Run graph-coloring register allocator (GPR + vector, coalescing + call-site splitting) *)
-  (* ymm6..ymm8 are free when every lowering in fn uses only ymm0..ymm5 as scratch *)
+  (* ymm5..ymm8 are free when every lowering in fn uses only ymm0..ymm4 as scratch *)
   let low_vec_scratch =
     isa = AVX2 &&
     List.for_all (fun blk ->
@@ -1650,7 +1663,7 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   let tregs : Regalloc.target_regs = {
     gpr_callee = [3; 12; 13; 14; 15]; (* rbx, r12..r15 *)
     gpr_caller = [10; 11];            (* r10, r11 *)
-    vec_caller = (if low_vec_scratch then [6; 7; 8] else []) @ [9; 10; 11; 12; 13; 14; 15];
+    vec_caller = (if low_vec_scratch then [5; 6; 7; 8] else []) @ [9; 10; 11; 12; 13; 14; 15];
     allow_b256 = true;
     inline_callee = x86_is_inline_callee;
     inline_shifts = true;
@@ -2217,13 +2230,52 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           (* T1 (ptlf_simd_maddubsw_abs_sign_no_sat) + T5 (ptlf_simd_maddwd_scale_mac_lane) *)
           let rx = vsrc 1 vx in
           let rw = vsrc 2 vw in
-          vpabsb a 3 rx; vpsignb a 5 rw rx; vpmaddubsw a 3 3 5;
+          vpsignb a 4 rw rx; vpabsb a 3 rx; vpmaddubsw a 3 3 4;
           emit_pairs_times_scale ~p:3 ~tmp:4 vsc;
           let racc = vsrc 0 vacc in
           (match Hashtbl.find_opt ra.vec_reg dst with
            | Some rd -> vpaddd a rd racc 3
            | None -> vpaddd a 0 racc 3; store_b256 dst 0);
           true
+        | "ptlf_isa_b32_abs_i8", [vx] ->
+          let rx = vsrc 1 vx in
+          (match Hashtbl.find_opt ra.vec_reg dst with
+           | Some rd -> vpabsb a rd rx
+           | None -> vpabsb a 0 rx; store_b256 dst 0);
+          true
+        | "ptlf_isa_b8_mac_i8_tab", [vacc; vx; vax; vw; vsp] ->
+          (* T1 + T5 with the scale read from a T6 table entry (ax = |vx|) *)
+          let rx = vsrc 1 vx in
+          let rw = vsrc 3 vw in
+          vpsignb a 3 rw rx;
+          let rax_ = vsrc 2 vax in
+          vpmaddubsw a 3 rax_ 3;
+          let sp = match Hashtbl.find_opt ra.gpr_reg vsp with Some r -> r | None -> load_i64 rcx vsp; rcx in
+          vpbroadcastw_mem_256 a 4 ~base:sp ~disp:0;
+          vpmaddwd a 3 3 4;
+          let racc = vsrc 0 vacc in
+          (match Hashtbl.find_opt ra.vec_reg dst with
+           | Some rd -> vpaddd a rd racc 3
+           | None -> vpaddd a 0 racc 3; store_b256 dst 0);
+          true
+        | "ptlf_isa_b16_mulhrs_tab4", [vdst; vwrel; vxrel] ->
+          (* T6 (ptlf_simd_vpmulhrsw_exact, ptlf_simd_xexp_sel_exact): 16 scales, flag = any lane with both -32768 *)
+          let gp v r = match Hashtbl.find_opt ra.gpr_reg v with Some x -> x | None -> load_i64 r v; r in
+          let pw = gp vwrel r8 in
+          let px = gp vxrel r9 in
+          let pd = gp vdst rsi in
+          vmovdqu_load a 0 ~base:pw ~disp:0;
+          vpbroadcastq_mem_256 a 1 ~base:px ~disp:0;
+          vpshuflw a 2 1 0x00; vpshufhw a 2 2 0x55;
+          vpshuflw a 3 1 0xAA; vpshufhw a 3 3 0xFF;
+          vpblendd a 1 2 3 0xF0;
+          vpcmpeqw a 2 2 2; vpsllw_imm a 2 2 15;
+          vpcmpeqw a 3 0 2; vpcmpeqw a 2 1 2; vpand a 3 3 2;
+          vpmulhrsw a 0 0 1;
+          vmovdqu_store a ~base:pd ~disp:0 0;
+          xor_r32_r32 a rax rax;
+          vptest a 3 3; setcc_al a 0x95; movzx_r32_al a rax;
+          store_i32 dst rax; true
         | "ptlf_ext_m_mulhrs_s16", [va; vb] ->
           load_i32 rax va; load_i32 rcx vb;
           imul_r32_r32 a rax rcx;
