@@ -288,6 +288,34 @@ let umaxv_h_8h a vd vn = neon_rr a 0x6E70A800 vd vn
 let sdot_4s  a d n m = neon_rrr a 0x4E809400 d n m
 let smmla_4s a d n m = neon_rrr a 0x4E80A400 d n m
 
+(* Additional NEON SIMD helpers for GEMM, m9_to_i8, and oracle Phase A *)
+let smull_8h     a d n m = neon_rrr a 0x0E20C000 d n m
+let smlal2_8h    a d n m = neon_rrr a 0x4E208000 d n m
+let saddlp_4s_8h a d n   = neon_rr  a 0x4E602800 d n
+let saddlp_8h_16b a d n  = neon_rr  a 0x4E202800 d n
+let addv_s_4s    a d n   = neon_rr  a 0x4EB1B800 d n
+let sqxtn_8b_8h  a d n   = neon_rr  a 0x0E214800 d n
+let sqxtn2_16b_8h a d n  = neon_rr  a 0x4E214800 d n
+let sxtl_4s_4h   a d n   = neon_rr  a 0x0F10A400 d n
+let sshl_4s      a d n m = neon_rrr a 0x4EA04400 d n m
+let neg_16b      a d n   = neon_rr  a 0x6E20B800 d n
+let cmeq_16b     a d n m = neon_rrr a 0x6E208C00 d n m
+let tbl_16b      a d n m = neon_rrr a 0x4E000000 d n m
+let mov_v16b     a d n   = orr_16b a d n n
+let dup_2d_x     a vd rn = neon_rr a 0x4E080C00 vd rn
+let dup_4s_elem  a vd vn idx =
+  let imm5 = ((idx land 3) lsl 3) lor 4 in
+  emit_u32 a (0x4E000400 lor (imm5 lsl 16) lor ((vn land 31) lsl 5) lor (vd land 31))
+let umov_w_s     a rd vn idx =
+  let imm5 = ((idx land 3) lsl 3) lor 4 in
+  emit_u32 a (0x0E003C00 lor (imm5 lsl 16) lor ((vn land 31) lsl 5) lor (rd land 31))
+let ldr_q_imm    a vt rn imm12 = emit_u32 a (0x3DC00000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (vt land 31))
+let str_q_imm    a vt rn imm12 = emit_u32 a (0x3D800000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (vt land 31))
+let ldr_w_imm    a rt rn imm12 = emit_u32 a (0xB9400000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rt land 31))
+let str_w_imm    a rt rn imm12 = emit_u32 a (0xB9000000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rt land 31))
+let ldrsh_w_imm  a rt rn imm12 = emit_u32 a (0x79C00000 lor ((imm12 land 0xfff) lsl 10) lor ((rn land 31) lsl 5) lor (rt land 31))
+let asr_w_imm    a rd rn imm = emit_u32 a (0x13007C00 lor ((imm land 31) lsl 16) lor ((rn land 31) lsl 5) lor (rd land 31))
+
 (* ---- Runtime helpers in AArch64 machine code ---- *)
 let emit_runtime_helpers (isa : aarch64_isa) (a : asm) (syms : sym list ref) =
   let def_fn name body =
@@ -1005,7 +1033,7 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
 
 (* ---- Fast zero-spill register-allocated AArch64 NEON hot kernels ---- *)
 (* Only caller-saved SIMD regs v0..v7 and v16..v23 are used (v8..v15 untouched). *)
-let emit_fast_hot_fn (a : asm) (name : string) : sym option =
+let emit_fast_hot_fn (isa : aarch64_isa) (a : asm) (name : string) : sym option =
   let x13 = 13 and x14 = 14 and x15 = 15 in
   let finish start_off =
     let end_off = cur_off a in
@@ -1209,6 +1237,269 @@ let emit_fast_hot_fn (a : asm) (name : string) : sym option =
     ret a;
     finish start_off
 
+  | "ptlf_m9_to_i8_block_simd" ->
+    (* void ptlf_m9_to_i8_block_simd(int8_t * dst [x0], const int16_t * src [x1]) *)
+    let start_off = cur_off a in
+    movz_w a x9 127 0; dup_8h_w a 16 x9;
+    movz_w a x9 255 0; dup_8h_w a 17 x9;
+    movz_w a x9 1 0;   dup_8h_w a 18 x9;
+    let conv_half v_dst v_src =
+      abs_8h a 19 v_src;
+      mul_8h a 19 19 16;
+      add_8h a 19 19 17;
+      ushr_8h_imm a 20 19 9;
+      add_8h a 19 19 20;
+      add_8h a 19 19 18;
+      ushr_8h_imm a 19 19 9;
+      neg_8h a 20 19;
+      cmlt_8h_z a 21 v_src;
+      mov_v16b a v_dst 21;
+      bsl_16b a v_dst 20 19
+    in
+    ldr_q_imm a 0 x1 0;  conv_half 0 0;
+    ldr_q_imm a 1 x1 1;  conv_half 1 1;
+    sqxtn_8b_8h a 0 0;
+    sqxtn2_16b_8h a 0 1;
+    str_q_imm a 0 x0 0;
+    ldr_q_imm a 2 x1 2;  conv_half 2 2;
+    ldr_q_imm a 3 x1 3;  conv_half 3 3;
+    sqxtn_8b_8h a 2 2;
+    sqxtn2_16b_8h a 2 3;
+    str_q_imm a 2 x0 1;
+    ret a;
+    finish start_off
+
+  | "ptlf_q8_tile4x1_raw_i8_simd" ->
+    (* void ptlf_q8_tile4x1_raw_i8_simd(int32_t out[4] [x0], const int8_t * wi8 [x1],
+       const int16_t * wrel [x2], const int8_t * xi8 [x3], const int16_t * xrel [x4],
+       size_t nb [x5], int sh_chunk [w6]) *)
+    let start_off = cur_off a in
+    let l_outer = fresh_lbl a and l_ge16 = fresh_lbl a and l_inner = fresh_lbl a and l_epi = fresh_lbl a in
+    eor_16b a 0 0 0; eor_16b a 1 1 1; eor_16b a 2 2 2; eor_16b a 3 3 3;
+    cmp_w_imm a 6 0;
+    csel_w a 6 6 xzr 12;
+    neg_w a 6 6;
+    dup_4s_w a 20 6;
+    bind_lbl a l_outer;
+    cmp_x_imm a 5 0;
+    bcond_lbl a 0 l_epi;
+    movz_x a x9 16 0;
+    cmp_x a 5 x9;
+    bcond_lbl a 2 l_ge16;
+    mov_x a x9 5;
+    bind_lbl a l_ge16;
+    sub_x_x a 5 5 x9;
+    eor_16b a 16 16 16; eor_16b a 17 17 17; eor_16b a 18 18 18; eor_16b a 19 19 19;
+    bind_lbl a l_inner;
+    ldr_d_0 a 21 x2;
+    ldrh_w_0 a x10 x4;
+    dup_8h_w a 22 x10;
+    sqrdmulh_8h a 21 21 22;
+    sxtl_4s_4h a 21 21;
+    ldr_q_imm a 22 x3 0;
+    ldr_q_imm a 23 x3 1;
+    for ri = 0 to 3 do
+      ldr_q_imm a 24 x1 (ri * 2);
+      ldr_q_imm a 25 x1 (ri * 2 + 1);
+      (match isa with
+       | NEON_I8MM ->
+         eor_16b a 26 26 26;
+         sdot_4s a 26 24 22;
+         sdot_4s a 26 25 23
+       | NEON ->
+         smull_8h a 27 24 22;
+         smlal2_8h a 27 24 22;
+         saddlp_4s_8h a 26 27;
+         smull_8h a 27 25 23;
+         smlal2_8h a 27 25 23;
+         saddlp_4s_8h a 27 27;
+         add_4s a 26 26 27);
+      dup_4s_elem a 27 21 ri;
+      mul_4s a 26 26 27;
+      add_4s a (16 + ri) (16 + ri) 26
+    done;
+    add_x_imm a x1 x1 128;
+    add_x_imm a x2 x2 8;
+    add_x_imm a x3 x3 32;
+    add_x_imm a x4 x4 2;
+    sub_x_imm a x9 x9 1;
+    cmp_x_imm a x9 0;
+    bcond_lbl a 1 l_inner;
+    for ri = 0 to 3 do
+      sshl_4s a (16 + ri) (16 + ri) 20;
+      add_4s a ri ri (16 + ri)
+    done;
+    b_lbl a l_outer;
+    bind_lbl a l_epi;
+    for ri = 0 to 3 do
+      sshr_4s_imm a ri ri 3;
+      addv_s_4s a ri ri;
+      umov_w_s a x10 ri 0;
+      str_w_imm a x10 x0 ri
+    done;
+    ret a;
+    finish start_off
+
+  | "ptlf_q8_tile4x2_raw_i8_simd" ->
+    (* void ptlf_q8_tile4x2_raw_i8_simd(int32_t out[2][4] [x0], const int8_t * wi8 [x1],
+       const int16_t * wrel [x2], const int8_t * xi8_0 [x3], const int16_t * xrel_0 [x4],
+       const int8_t * xi8_1 [x5], const int16_t * xrel_1 [x6], size_t nb [x7],
+       int sh_chunk [[sp+0]]) *)
+    let start_off = cur_off a in
+    let l_outer = fresh_lbl a and l_ge16 = fresh_lbl a and l_inner = fresh_lbl a and l_epi = fresh_lbl a in
+    for k = 0 to 7 do eor_16b a k k k done;
+    ldr_w_0 a x10 sp;
+    cmp_w_imm a x10 0;
+    csel_w a x10 x10 xzr 12;
+    neg_w a x10 x10;
+    dup_4s_w a 31 x10;
+    bind_lbl a l_outer;
+    cmp_x_imm a 7 0;
+    bcond_lbl a 0 l_epi;
+    movz_x a x9 16 0;
+    cmp_x a 7 x9;
+    bcond_lbl a 2 l_ge16;
+    mov_x a x9 7;
+    bind_lbl a l_ge16;
+    sub_x_x a 7 7 x9;
+    for k = 0 to 7 do eor_16b a (16 + k) (16 + k) (16 + k) done;
+    bind_lbl a l_inner;
+    ldr_d_0 a 26 x2;
+    ldrh_w_0 a x10 x4; dup_8h_w a 24 x10; sqrdmulh_8h a 24 26 24; sxtl_4s_4h a 24 24;
+    ldrh_w_0 a x10 6;  dup_8h_w a 25 x10; sqrdmulh_8h a 25 26 25; sxtl_4s_4h a 25 25;
+    ldr_q_imm a 26 x3 0; ldr_q_imm a 27 x3 1;
+    for ri = 0 to 3 do
+      (match isa with
+       | NEON_I8MM ->
+         ldr_q_imm a 30 x1 (ri * 2);
+         eor_16b a 28 28 28;
+         sdot_4s a 28 30 26;
+         ldr_q_imm a 29 x1 (ri * 2 + 1);
+         sdot_4s a 28 29 27;
+         dup_4s_elem a 30 24 ri;
+         mul_4s a 28 28 30;
+         add_4s a (16 + ri) (16 + ri) 28
+       | NEON ->
+         ldr_q_imm a 30 x1 (ri * 2);
+         smull_8h a 28 30 26; smlal2_8h a 28 30 26; saddlp_4s_8h a 28 28;
+         ldr_q_imm a 30 x1 (ri * 2 + 1);
+         smull_8h a 29 30 27; smlal2_8h a 29 30 27; saddlp_4s_8h a 29 29;
+         add_4s a 28 28 29;
+         dup_4s_elem a 30 24 ri;
+         mul_4s a 28 28 30;
+         add_4s a (16 + ri) (16 + ri) 28)
+    done;
+    ldr_q_imm a 26 5 0; ldr_q_imm a 27 5 1;
+    for ri = 0 to 3 do
+      (match isa with
+       | NEON_I8MM ->
+         ldr_q_imm a 30 x1 (ri * 2);
+         eor_16b a 28 28 28;
+         sdot_4s a 28 30 26;
+         ldr_q_imm a 29 x1 (ri * 2 + 1);
+         sdot_4s a 28 29 27;
+         dup_4s_elem a 30 25 ri;
+         mul_4s a 28 28 30;
+         add_4s a (20 + ri) (20 + ri) 28
+       | NEON ->
+         ldr_q_imm a 30 x1 (ri * 2);
+         smull_8h a 28 30 26; smlal2_8h a 28 30 26; saddlp_4s_8h a 28 28;
+         ldr_q_imm a 30 x1 (ri * 2 + 1);
+         smull_8h a 29 30 27; smlal2_8h a 29 30 27; saddlp_4s_8h a 29 29;
+         add_4s a 28 28 29;
+         dup_4s_elem a 30 25 ri;
+         mul_4s a 28 28 30;
+         add_4s a (20 + ri) (20 + ri) 28)
+    done;
+    add_x_imm a x1 x1 128;
+    add_x_imm a x2 x2 8;
+    add_x_imm a x3 x3 32;
+    add_x_imm a x4 x4 2;
+    add_x_imm a 5 5 32;
+    add_x_imm a 6 6 2;
+    sub_x_imm a x9 x9 1;
+    cmp_x_imm a x9 0;
+    bcond_lbl a 1 l_inner;
+    for k = 0 to 7 do
+      sshl_4s a (16 + k) (16 + k) 31;
+      add_4s a k k (16 + k)
+    done;
+    b_lbl a l_outer;
+    bind_lbl a l_epi;
+    for k = 0 to 7 do
+      sshr_4s_imm a k k 3;
+      addv_s_4s a k k;
+      umov_w_s a x10 k 0;
+      str_w_imm a x10 x0 k
+    done;
+    ret a;
+    finish start_off
+
+  | "ptlf_oracle_phase_a_m7_row" ->
+    (* int32_t ptlf_oracle_phase_a_m7_row(const ptlf_oracle_blk_t * row_blks [x0],
+       size_t nb [x1], const int8_t * act_i8 [x2], const int16_t * xrel [x3]) *)
+    let start_off = cur_off a in
+    let l_loop = fresh_lbl a and l_next = fresh_lbl a and l_done = fresh_lbl a in
+    mov_x_imm64 a x9 0x8040201008040201L;
+    dup_2d_x a 16 x9;
+    sub_sp_imm12 a 32;
+    movz_x a x9 0 0; str_x_0 a x9 sp;
+    mov_x_imm64 a x9 0x0101010101010101L; lea_base_disp a x10 sp 8; str_x_0 a x9 x10;
+    mov_x_imm64 a x9 0x0202020202020202L; lea_base_disp a x10 sp 16; str_x_0 a x9 x10;
+    mov_x_imm64 a x9 0x0303030303030303L; lea_base_disp a x10 sp 24; str_x_0 a x9 x10;
+    ldr_q_imm a 17 sp 0;
+    ldr_q_imm a 18 sp 1;
+    add_sp_imm12 a 32;
+    movz_w a x9 0 0;
+    cmp_x_imm a x1 0;
+    bcond_lbl a 0 l_done;
+    bind_lbl a l_loop;
+    ldr_w_imm a x10 x0 1;
+    cmp_w_imm a x10 0;
+    bcond_lbl a 0 l_next;
+    ldrsh_w_imm a x11 x0 4;
+    ldrsh_w_0 a x12 x3;
+    mul_w a x11 x11 x12;
+    asr_w_imm a x11 x11 16;
+    cmp_w_imm a x11 0;
+    bcond_lbl a 0 l_next;
+    ldr_w_0 a x12 x0;
+    dup_4s_w a 19 x10;
+    dup_4s_w a 20 x12;
+    tbl_16b a 21 19 17; and_16b a 21 21 16; cmeq_16b a 21 21 16;
+    tbl_16b a 22 20 17; and_16b a 22 22 16; cmeq_16b a 22 22 16;
+    ldr_q_imm a 0 x2 0;
+    and_16b a 0 0 21;
+    neg_16b a 23 0;
+    bsl_16b a 22 23 0;
+    saddlp_8h_16b a 0 22;
+    saddlp_4s_8h a 0 0;
+    tbl_16b a 21 19 18; and_16b a 21 21 16; cmeq_16b a 21 21 16;
+    tbl_16b a 22 20 18; and_16b a 22 22 16; cmeq_16b a 22 22 16;
+    ldr_q_imm a 1 x2 1;
+    and_16b a 1 1 21;
+    neg_16b a 23 1;
+    bsl_16b a 22 23 1;
+    saddlp_8h_16b a 1 22;
+    saddlp_4s_8h a 1 1;
+    add_4s a 0 0 1;
+    addv_s_4s a 0 0;
+    umov_w_s a x12 0 0;
+    mul_w a x12 x12 x11;
+    asr_w_imm a x12 x12 6;
+    add_w a x9 x9 x12;
+    bind_lbl a l_next;
+    add_x_imm a x0 x0 12;
+    add_x_imm a x2 x2 32;
+    add_x_imm a x3 x3 2;
+    sub_x_imm a x1 x1 1;
+    cmp_x_imm a x1 0;
+    bcond_lbl a 1 l_loop;
+    bind_lbl a l_done;
+    mov_w a x0 x9;
+    ret a;
+    finish start_off
+
   | _ -> None
 
 let compile_program ~(isa : aarch64_isa) (prog : Mir.program) (out_obj : string) : int =
@@ -1242,7 +1533,7 @@ let compile_program ~(isa : aarch64_isa) (prog : Mir.program) (out_obj : string)
   List.iter (fun fn ->
     while cur_off a land 15 <> 0 do emit_u32 a 0xD503201F done; (* NOP *)
     let s =
-      match emit_fast_hot_fn a fn.fn_name with
+      match emit_fast_hot_fn isa a fn.fn_name with
       | Some fast_sym -> fast_sym
       | None -> compile_func a structs fn
     in

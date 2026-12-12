@@ -126,6 +126,20 @@ let movsx_r32_m16 a dst ~base ~disp =
   rex a ~w:0 ~r:(dst lsr 3) ~x:0 ~b:(base lsr 3);
   emit_u8 a 0x0F; emit_u8 a 0xBF;
   emit_mem_disp32 a ~reg:dst ~base ~disp
+let mov_mem_r16 a ~base ~disp src =
+  emit_u8 a 0x66;
+  if src >= 8 || base >= 8 then rex a ~w:0 ~r:(src lsr 3) ~x:0 ~b:(base lsr 3);
+  emit_u8 a 0x89;
+  emit_mem_disp32 a ~reg:src ~base ~disp
+let test_r32_imm32 a dst imm =
+  if dst >= 8 then rex a ~w:0 ~r:0 ~x:0 ~b:(dst lsr 3);
+  emit_u8 a 0xF7;
+  modrm a ~md:3 ~reg:0 ~rm:dst;
+  emit_i32 a imm
+let test_r64_r64 a d s =
+  rex a ~w:1 ~r:(s lsr 3) ~x:0 ~b:(d lsr 3);
+  emit_u8 a 0x85;
+  modrm a ~md:3 ~reg:s ~rm:d
 
 let mov_m8_r8 a ~base ~disp src =
   let v = 0x40 lor (((src lsr 3) land 1) lsl 2) lor ((base lsr 3) land 1) in
@@ -512,6 +526,49 @@ let vpgatherdd a ~dst ~base ~idx ~mask =
   end
 
 let vpackusdw a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x2B ~dst:d ~src1:s1 ~src2:s2
+let vpacksswb a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x63 ~dst:d ~src1:s1 ~src2:s2
+let vpackssdw a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x6B ~dst:d ~src1:s1 ~src2:s2
+let vpshufb   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x00 ~dst:d ~src1:s1 ~src2:s2
+let vpcmpeqb  a d s1 s2 = vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x74 ~dst:d ~src1:s1 ~src2:s2
+let vpmovsxwd a d s     = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x23 ~dst:d ~src1:0 ~src2:s
+let vpsignd   a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x0A ~dst:d ~src1:s1 ~src2:s2
+let vpmaxsd_128 a d s1 s2 = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:0 ~op:0x3D ~dst:d ~src1:s1 ~src2:s2
+let vpbroadcastq a dst src = vex_rrr a ~mmmmm:2 ~pp:1 ~w:0 ~l:1 ~op:0x59 ~dst ~src1:0 ~src2:src
+let vmovq_xmm_r64 a xmm r64 =
+  vex3 a ~r:(xmm lsr 3) ~x:0 ~b:(r64 lsr 3) ~mmmmm:1 ~w:1 ~vvvv:0 ~l:0 ~pp:1;
+  emit_u8 a 0x6E;
+  modrm a ~md:3 ~reg:xmm ~rm:r64
+let vmovdqu_load_128 a xmm ~base ~disp =
+  vex3 a ~r:(xmm lsr 3) ~x:0 ~b:(base lsr 3) ~mmmmm:1 ~w:0 ~vvvv:0 ~l:0 ~pp:2;
+  emit_u8 a 0x6F;
+  emit_mem_disp32 a ~reg:xmm ~base ~disp
+let vpshufd a d s imm =
+  vex_rrr a ~mmmmm:1 ~pp:1 ~w:0 ~l:1 ~op:0x70 ~dst:d ~src1:0 ~src2:s;
+  emit_u8 a (imm land 0xff)
+let vpblendd a d s1 s2 imm =
+  vex_rrr a ~mmmmm:3 ~pp:1 ~w:0 ~l:1 ~op:0x02 ~dst:d ~src1:s1 ~src2:s2;
+  emit_u8 a (imm land 0xff)
+let vperm2i128 a d s1 s2 imm =
+  vex_rrr a ~mmmmm:3 ~pp:1 ~w:0 ~l:1 ~op:0x46 ~dst:d ~src1:s1 ~src2:s2;
+  emit_u8 a (imm land 0xff)
+let movsx_r32_m16 a dst ~base ~disp =
+  rex a ~w:0 ~r:(dst lsr 3) ~x:0 ~b:(base lsr 3);
+  emit_u8 a 0x0F; emit_u8 a 0xBF;
+  emit_mem_disp32 a ~reg:dst ~base ~disp
+let mov_mem_r16 a ~base ~disp src =
+  emit_u8 a 0x66;
+  if src >= 8 || base >= 8 then rex a ~w:0 ~r:(src lsr 3) ~x:0 ~b:(base lsr 3);
+  emit_u8 a 0x89;
+  emit_mem_disp32 a ~reg:src ~base ~disp
+let test_r32_imm32 a dst imm =
+  if dst >= 8 then rex a ~w:0 ~r:0 ~x:0 ~b:(dst lsr 3);
+  emit_u8 a 0xF7;
+  modrm a ~md:3 ~reg:0 ~rm:dst;
+  emit_i32 a imm
+let test_r64_r64 a d s =
+  rex a ~w:1 ~r:(s lsr 3) ~x:0 ~b:(d lsr 3);
+  emit_u8 a 0x85;
+  modrm a ~md:3 ~reg:s ~rm:d
 
 let vpermq a d s imm =
   vex3 a ~r:(d lsr 3) ~x:0 ~b:(s lsr 3) ~mmmmm:3 ~w:1 ~vvvv:0 ~l:1 ~pp:1;
@@ -3088,6 +3145,600 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
       z_vmovdqu32_store a ~base:rdi ~disp:(m * 64) (16 + m)
     done;
     add_r64_imm32 a rsp 1032;
+    pop_r64 a r15;
+    pop_r64 a r14;
+    pop_r64 a r13;
+    pop_r64 a r12;
+    pop_r64 a rbx;
+    mov_r64_r64 a rsp rbp;
+    pop_r64 a rbp;
+    ret a;
+    finish start_off
+
+  | "ptlf_isa_b32_oracle_dot_i8" ->
+    (* int32_t ptlf_isa_b32_oracle_dot_i8(int32_t sign [edi], int32_t keep [esi], b32_t va [ymm0]) *)
+    let start_off = cur_off a in
+    sub_r64_imm32 a rsp 32;
+    xor_r64_r64 a rax rax;
+    mov_mem_r64 a ~base:rsp ~disp:0 rax;
+    mov_r64_imm64 a rax 0x0101010101010101L;
+    mov_mem_r64 a ~base:rsp ~disp:8 rax;
+    mov_r64_imm64 a rax 0x0202020202020202L;
+    mov_mem_r64 a ~base:rsp ~disp:16 rax;
+    mov_r64_imm64 a rax 0x0303030303030303L;
+    mov_mem_r64 a ~base:rsp ~disp:24 rax;
+    vmovdqu_load a 3 ~base:rsp ~disp:0; (* ymm3 = shuf *)
+    add_r64_imm32 a rsp 32;
+    mov_r64_imm64 a rax 0x8040201008040201L;
+    vmovq_xmm_r64 a 4 rax;
+    vpbroadcastq a 4 4; (* ymm4 = bits *)
+    mov_r32_imm32 a rax 0x01010101;
+    vmovd_xmm_r32 a 5 rax;
+    vpbroadcastd a 5 5; (* ymm5 = ones_b *)
+    mov_r32_imm32 a rax 0x00010001;
+    vmovd_xmm_r32 a 6 rax;
+    vpbroadcastd a 6 6; (* ymm6 = ones_w *)
+    (* keep mask -> ymm1 *)
+    vmovd_xmm_r32 a 1 rsi;
+    vpbroadcastd a 1 1;
+    vpshufb a 1 1 3;
+    vpand a 1 1 4;
+    vpcmpeqb a 1 1 4;
+    (* sign mask -> ymm2 *)
+    vmovd_xmm_r32 a 2 rdi;
+    vpbroadcastd a 2 2;
+    vpshufb a 2 2 3;
+    vpand a 2 2 4;
+    vpcmpeqb a 2 2 4;
+    (* apply keep & sign to va (ymm0) *)
+    vpand a 0 0 1;
+    vpor a 2 2 5;
+    vpsignb a 0 0 2;
+    vpmaddubsw a 0 5 0;
+    vpmaddwd a 0 0 6;
+    vextracti128 a 1 0 1;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 78;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 177;
+    vpaddd_128 a 0 0 1;
+    vmovd_r32_xmm a rax 0;
+    ret a;
+    finish start_off
+
+  | "ptlf_oracle_phase_a_m7_row" ->
+    (* int32_t ptlf_oracle_phase_a_m7_row(const ptlf_oracle_blk_t * row_blks [rdi],
+       size_t nb [rsi], const int8_t * act_i8 [rdx], const int16_t * xrel [rcx]) *)
+    let start_off = cur_off a in
+    let l_loop = fresh_lbl a in
+    let l_next = fresh_lbl a in
+    let l_done = fresh_lbl a in
+    sub_r64_imm32 a rsp 32;
+    xor_r64_r64 a rax rax;
+    mov_mem_r64 a ~base:rsp ~disp:0 rax;
+    mov_r64_imm64 a rax 0x0101010101010101L;
+    mov_mem_r64 a ~base:rsp ~disp:8 rax;
+    mov_r64_imm64 a rax 0x0202020202020202L;
+    mov_mem_r64 a ~base:rsp ~disp:16 rax;
+    mov_r64_imm64 a rax 0x0303030303030303L;
+    mov_mem_r64 a ~base:rsp ~disp:24 rax;
+    vmovdqu_load a 12 ~base:rsp ~disp:0; (* ymm12 = shuf *)
+    add_r64_imm32 a rsp 32;
+    mov_r64_imm64 a rax 0x8040201008040201L;
+    vmovq_xmm_r64 a 13 rax;
+    vpbroadcastq a 13 13; (* ymm13 = bits *)
+    mov_r32_imm32 a rax 0x01010101;
+    vmovd_xmm_r32 a 14 rax;
+    vpbroadcastd a 14 14; (* ymm14 = ones_b *)
+    mov_r32_imm32 a rax 0x00010001;
+    vmovd_xmm_r32 a 15 rax;
+    vpbroadcastd a 15 15; (* ymm15 = ones_w *)
+    xor_r32_r32 a r8 r8; (* r8d = total *)
+    test_r64_r64 a rsi rsi;
+    jcc_lbl a 0x84 l_done;
+    bind_lbl a l_loop;
+    mov_r32_mem a r9 ~base:rdi ~disp:4; (* r9d = keep *)
+    test_r32_r32 a r9 r9;
+    jcc_lbl a 0x84 l_next;
+    movsx_r32_m16 a r10 ~base:rdi ~disp:8; (* r10d = scale_r *)
+    movsx_r32_m16 a r11 ~base:rcx ~disp:0; (* r11d = xrel[b] *)
+    imul_r32_r32 a r10 r11;
+    sar_r32_imm8 a r10 16; (* r10d = sc_blk *)
+    test_r32_r32 a r10 r10;
+    jcc_lbl a 0x84 l_next;
+    (* keep mask -> ymm1 *)
+    vmovd_xmm_r32 a 1 r9;
+    vpbroadcastd a 1 1;
+    vpshufb a 1 1 12;
+    vpand a 1 1 13;
+    vpcmpeqb a 1 1 13;
+    (* sign mask -> ymm2 *)
+    mov_r32_mem a rax ~base:rdi ~disp:0;
+    vmovd_xmm_r32 a 2 rax;
+    vpbroadcastd a 2 2;
+    vpshufb a 2 2 12;
+    vpand a 2 2 13;
+    vpcmpeqb a 2 2 13;
+    (* load act_i8 -> ymm0, apply keep & sign, horizontal sum *)
+    vmovdqu_load a 0 ~base:rdx ~disp:0;
+    vpand a 0 0 1;
+    vpor a 2 2 14;
+    vpsignb a 0 0 2;
+    vpmaddubsw a 0 14 0;
+    vpmaddwd a 0 0 15;
+    vextracti128 a 1 0 1;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 78;
+    vpaddd_128 a 0 0 1;
+    vpshufd_128 a 1 0 177;
+    vpaddd_128 a 0 0 1;
+    vmovd_r32_xmm a rax 0; (* rax = bdot *)
+    imul_r32_r32 a rax r10;
+    sar_r32_imm8 a rax 6;
+    add_r32_r32 a r8 rax;
+    bind_lbl a l_next;
+    add_r64_imm32 a rdi 12;
+    add_r64_imm32 a rdx 32;
+    add_r64_imm32 a rcx 2;
+    sub_r64_imm32 a rsi 1;
+    jcc_lbl a 0x85 l_loop;
+    bind_lbl a l_done;
+    mov_r32_r32 a rax r8;
+    ret a;
+    finish start_off
+
+  | "ptlf_m9_to_i8_block_simd" ->
+    (* void ptlf_m9_to_i8_block_simd(int8_t * dst_i8 [rdi], const int16_t * src_i16 [rsi]) *)
+    let start_off = cur_off a in
+    mov_r32_imm32 a rax 127;
+    vmovd_xmm_r32 a 6 rax; vpbroadcastw a 6 6; (* ymm6 = 127 *)
+    mov_r32_imm32 a rax 255;
+    vmovd_xmm_r32 a 7 rax; vpbroadcastw a 7 7; (* ymm7 = 255 *)
+    mov_r32_imm32 a rax 1;
+    vmovd_xmm_r32 a 8 rax; vpbroadcastw a 8 8; (* ymm8 = 1 *)
+    (* lo 16 i16 -> ymm0 *)
+    vmovdqu_load a 0 ~base:rsi ~disp:0;
+    vpabsw a 2 0;
+    vpmullw a 2 2 6;
+    vpaddw a 2 2 7;
+    vpsrlw_imm a 3 2 9;
+    vpaddw a 2 2 3;
+    vpaddw a 2 2 8;
+    vpsrlw_imm a 2 2 9;
+    vpsignw a 0 2 0;
+    (* hi 16 i16 -> ymm1 *)
+    vmovdqu_load a 1 ~base:rsi ~disp:32;
+    vpabsw a 2 1;
+    vpmullw a 2 2 6;
+    vpaddw a 2 2 7;
+    vpsrlw_imm a 3 2 9;
+    vpaddw a 2 2 3;
+    vpaddw a 2 2 8;
+    vpsrlw_imm a 2 2 9;
+    vpsignw a 1 2 1;
+    (* pack 32x i16 -> 32x i8 in-order *)
+    vpacksswb a 0 0 1;
+    vpermq a 0 0 0xD8;
+    vmovdqu_store a ~base:rdi ~disp:0 0;
+    ret a;
+    finish start_off
+
+  | "ptlf_m9_block_add_simd" ->
+    (* void ptlf_m9_block_add_simd(int16_t * dst_q [rdi], uint16_t * dst_sc [rsi],
+       const int16_t * ax [rdx], uint16_t asc [ecx], const int16_t * bx [r8], uint16_t bsc [r9d]) *)
+    let start_off = cur_off a in
+    push_r64 a rbp;
+    mov_r64_r64 a rbp rsp;
+    push_r64 a rbx;
+    push_r64 a r12;
+    push_r64 a r13;
+    push_r64 a r14;
+    push_r64 a r15;
+    sub_r64_imm32 a rsp 152; (* 5 pushes(40)+rbp(8)+ret(8)+152=208 (16B aligned) *)
+    (* Save args: r12=dst_q, r13=dst_sc, r14=ax, r15=bx, [rsp+128]=asc, [rsp+132]=bsc *)
+    mov_r64_r64 a r12 rdi;
+    mov_r64_r64 a r13 rsi;
+    mov_r64_r64 a r14 rdx;
+    mov_r64_r64 a r15 r8;
+    mov_mem_r32 a ~base:rsp ~disp:128 rcx;
+    mov_mem_r32 a ~base:rsp ~disp:132 r9;
+    let l_ret = fresh_lbl a in
+    let l_check_a = fresh_lbl a in
+    let l_check_b = fresh_lbl a in
+    let l_both = fresh_lbl a in
+    mov_r32_r32 a rax rcx; and_r32_imm32 a rax 0x7fff; (* ra *)
+    mov_r32_r32 a rbx r9;  and_r32_imm32 a rbx 0x7fff; (* rb *)
+    mov_r32_r32 a rdx rax; or_r32_r32 a rdx rbx;
+    test_r32_r32 a rdx rdx;
+    jcc_lbl a 0x85 l_check_a;
+    (* Both zero *)
+    vpxor a 0 0 0;
+    vmovdqu_store a ~base:r12 ~disp:0 0;
+    vmovdqu_store a ~base:r12 ~disp:32 0;
+    xor_r32_r32 a rax rax;
+    mov_mem_r16 a ~base:r13 ~disp:0 rax;
+    jmp_lbl a l_ret;
+    bind_lbl a l_check_a;
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x85 l_check_b;
+    (* ra == 0: copy/negate bx, dst_sc = rb *)
+    vmovdqu_load a 0 ~base:r15 ~disp:0;
+    vmovdqu_load a 1 ~base:r15 ~disp:32;
+    mov_r32_mem a rdx ~base:rsp ~disp:132;
+    test_r32_imm32 a rdx 0x8000;
+    let l_stb = fresh_lbl a in
+    jcc_lbl a 0x84 l_stb;
+    vpxor a 2 2 2;
+    vpsubw a 0 2 0;
+    vpsubw a 1 2 1;
+    bind_lbl a l_stb;
+    vmovdqu_store a ~base:r12 ~disp:0 0;
+    vmovdqu_store a ~base:r12 ~disp:32 1;
+    mov_mem_r16 a ~base:r13 ~disp:0 rbx;
+    jmp_lbl a l_ret;
+    bind_lbl a l_check_b;
+    test_r32_r32 a rbx rbx;
+    jcc_lbl a 0x85 l_both;
+    (* rb == 0: copy/negate ax, dst_sc = ra *)
+    vmovdqu_load a 0 ~base:r14 ~disp:0;
+    vmovdqu_load a 1 ~base:r14 ~disp:32;
+    mov_r32_mem a rdx ~base:rsp ~disp:128;
+    test_r32_imm32 a rdx 0x8000;
+    let l_sta = fresh_lbl a in
+    jcc_lbl a 0x84 l_sta;
+    vpxor a 2 2 2;
+    vpsubw a 0 2 0;
+    vpsubw a 1 2 1;
+    bind_lbl a l_sta;
+    vmovdqu_store a ~base:r12 ~disp:0 0;
+    vmovdqu_store a ~base:r12 ~disp:32 1;
+    mov_mem_r16 a ~base:r13 ~disp:0 rax;
+    jmp_lbl a l_ret;
+    bind_lbl a l_both;
+    (* Both nonzero: compute q_hi_u, wa, wb *)
+    mov_mem_r32 a ~base:rsp ~disp:136 rax; (* ra *)
+    mov_mem_r32 a ~base:rsp ~disp:140 rbx; (* rb *)
+    shr_r32_imm8 a rax 8; (* qa_u *)
+    shr_r32_imm8 a rbx 8; (* qb_u *)
+    mov_r32_r32 a rdx rax;
+    cmp_r32_r32 a rbx rdx;
+    cmovcc_r32 a 0x4F rdx rbx; (* cmovg: rdx = q_hi_u *)
+    mov_mem_r32 a ~base:rsp ~disp:144 rdx; (* q_hi_u *)
+    (* wa = ptlf_scale_down_binexp_s32(ptlf_mant_poly3_s32(ra & 255), q_hi_u - qa_u) *)
+    mov_r32_mem a rdi ~base:rsp ~disp:136;
+    and_r32_imm32 a rdi 255;
+    call_sym a "ptlf_mant_poly3_s32";
+    mov_r32_r32 a rdi rax;
+    mov_r32_mem a rsi ~base:rsp ~disp:144;
+    mov_r32_mem a rdx ~base:rsp ~disp:136;
+    shr_r32_imm8 a rdx 8;
+    sub_r32_r32 a rsi rdx;
+    call_sym a "ptlf_scale_down_binexp_s32";
+    mov_r32_mem a rdx ~base:rsp ~disp:128;
+    test_r32_imm32 a rdx 0x8000;
+    let l_wa_pos = fresh_lbl a in
+    jcc_lbl a 0x84 l_wa_pos;
+    neg_r32 a rax;
+    bind_lbl a l_wa_pos;
+    mov_r32_r32 a rbx rax; (* rbx = wa *)
+    (* wb = ptlf_scale_down_binexp_s32(ptlf_mant_poly3_s32(rb & 255), q_hi_u - qb_u) *)
+    mov_r32_mem a rdi ~base:rsp ~disp:140;
+    and_r32_imm32 a rdi 255;
+    call_sym a "ptlf_mant_poly3_s32";
+    mov_r32_r32 a rdi rax;
+    mov_r32_mem a rsi ~base:rsp ~disp:144;
+    mov_r32_mem a rdx ~base:rsp ~disp:140;
+    shr_r32_imm8 a rdx 8;
+    sub_r32_r32 a rsi rdx;
+    call_sym a "ptlf_scale_down_binexp_s32";
+    mov_r32_mem a rdx ~base:rsp ~disp:132;
+    test_r32_imm32 a rdx 0x8000;
+    let l_wb_pos = fresh_lbl a in
+    jcc_lbl a 0x84 l_wb_pos;
+    neg_r32 a rax;
+    bind_lbl a l_wb_pos;
+    (* Compute 32x i32 vs[0..3] = ax*wa + bx*wb in ymm0..3 and max_abs in rax *)
+    vmovd_xmm_r32 a 8 rbx; vpbroadcastd a 8 8; (* ymm8 = wa *)
+    vmovd_xmm_r32 a 9 rax; vpbroadcastd a 9 9; (* ymm9 = wb *)
+    for k = 0 to 3 do
+      vmovdqu_load_128 a 10 ~base:r14 ~disp:(k * 16);
+      vpmovsxwd a 10 10;
+      vpmulld a 10 10 8;
+      vmovdqu_load_128 a 11 ~base:r15 ~disp:(k * 16);
+      vpmovsxwd a 11 11;
+      vpmulld a 11 11 9;
+      vpaddd a k 10 11;
+      vmovdqu_store a ~base:rsp ~disp:(k * 32) k
+    done;
+    vpabsd a 4 0; vpabsd a 5 1; vpmaxsd a 4 4 5;
+    vpabsd a 5 2; vpmaxsd a 4 4 5;
+    vpabsd a 5 3; vpmaxsd a 4 4 5;
+    vextracti128 a 5 4 1;
+    vpmaxsd_128 a 4 4 5;
+    vpshufd_128 a 5 4 78;
+    vpmaxsd_128 a 4 4 5;
+    vpshufd_128 a 5 4 177;
+    vpmaxsd_128 a 4 4 5;
+    vmovd_r32_xmm a rax 4; (* rax = max_s *)
+    test_r32_r32 a rax rax;
+    let l_nz = fresh_lbl a in
+    jcc_lbl a 0x85 l_nz;
+    vpxor a 0 0 0;
+    vmovdqu_store a ~base:r12 ~disp:0 0;
+    vmovdqu_store a ~base:r12 ~disp:32 0;
+    xor_r32_r32 a rax rax;
+    mov_mem_r16 a ~base:r13 ~disp:0 rax;
+    jmp_lbl a l_ret;
+    bind_lbl a l_nz;
+    mov_r32_r32 a rbx rax; (* rbx = max_s *)
+    (* s_enc = ((max_s << 8) + 255) / 511u *)
+    shl_r32_imm8 a rax 8;
+    add_r32_imm32 a rax 255;
+    xor_r32_r32 a rdx rdx;
+    mov_r32_imm32 a rcx 511;
+    emit_u8 a 0xF7; modrm a ~md:3 ~reg:6 ~rm:rcx; (* div rcx *)
+    shl_r32_imm8 a rax 3;
+    mov_r32_r32 a rdx rax;
+    xor_r32_r32 a rdi rdi;
+    mov_r32_mem a rsi ~base:rsp ~disp:144;
+    sub_r32_imm32 a rsi 64; (* q_hi *)
+    call_sym a "p16_encode_mant";
+    mov_mem_r16 a ~base:r13 ~disp:0 rax;
+    (* sh loop while m_sh > 120256 *)
+    xor_r32_r32 a r14 r14; (* r14d = sh *)
+    let l_sh = fresh_lbl a and l_sh_done = fresh_lbl a in
+    bind_lbl a l_sh;
+    cmp_r32_imm32 a rbx 120256;
+    jcc_lbl a 0x8E l_sh_done; (* jle *)
+    sar_r32_imm8 a rbx 1;
+    add_r32_imm32 a r14 1;
+    jmp_lbl a l_sh;
+    bind_lbl a l_sh_done;
+    mov_r32_imm32 a rdi 9;
+    mov_r32_r32 a rsi rbx;
+    call_sym a "ptlf_ext_m_quant_lin_rec";
+    (* Vectorized quant32_signed(vs[0..3], 511, rec_v[eax], sh[r14d]) + pack_i32_to_i16 *)
+    vmovd_xmm_r32 a 8 rax; vpbroadcastd a 8 8; (* ymm8 = rec_v *)
+    mov_r32_imm32 a rax 511;
+    vmovd_xmm_r32 a 9 rax; vpbroadcastd a 9 9; (* ymm9 = 511 *)
+    mov_r32_imm32 a rax 131072;
+    vmovd_xmm_r32 a 10 rax; vpbroadcastd a 10 10; (* ymm10 = 131072 *)
+    vmovd_xmm_r32 a 11 r14; (* xmm11 = sh *)
+    for k = 0 to 3 do
+      vmovdqu_load a k ~base:rsp ~disp:(k * 32);
+      vpsrad_xmm a k k 11;
+      vpabsd a 5 k;
+      vpmulld a 5 5 8;
+      vpaddd a 5 5 10;
+      vpsrad_imm a 5 5 18;
+      vpminsd a 5 5 9;
+      vpsignd a k 5 k
+    done;
+    vpackssdw a 0 0 1; vpermq a 0 0 0xD8;
+    vpackssdw a 2 2 3; vpermq a 2 2 0xD8;
+    vmovdqu_store a ~base:r12 ~disp:0 0;
+    vmovdqu_store a ~base:r12 ~disp:32 2;
+    bind_lbl a l_ret;
+    add_r64_imm32 a rsp 152;
+    pop_r64 a r15;
+    pop_r64 a r14;
+    pop_r64 a r13;
+    pop_r64 a r12;
+    pop_r64 a rbx;
+    mov_r64_r64 a rsp rbp;
+    pop_r64 a rbp;
+    ret a;
+    finish start_off
+
+  | "ptlf_rot32_to_m9_act_simd" ->
+    (* void ptlf_rot32_to_m9_act_simd(uint32_t * dst_u32 [rdi], int16_t * dst_i16 [rsi],
+       uint16_t * out_sc [rdx], const uint16_t * src [rcx], size_t len [r8]) *)
+    let start_off = cur_off a in
+    push_r64 a rbp;
+    mov_r64_r64 a rbp rsp;
+    push_r64 a rbx;
+    push_r64 a r12;
+    push_r64 a r13;
+    push_r64 a r14;
+    push_r64 a r15;
+    sub_r64_imm32 a rsp 216; (* 5 pushes(40)+rbp(8)+ret(8)+216=272 (16B aligned) *)
+    (* [rsp+0..63]=tmp[32], [rsp+64..191]=fx[32], [rsp+192]=q_max_u, [rsp+196]=max_abs, [rsp+200]=src *)
+    mov_r64_r64 a r12 rdi; (* dst_u32 *)
+    mov_r64_r64 a r13 rsi; (* dst_i16 *)
+    mov_r64_r64 a r14 rdx; (* out_sc *)
+    mov_r64_r64 a r15 r8;  (* len *)
+    mov_mem_r64 a ~base:rsp ~disp:200 rcx;
+    let l_zero = fresh_lbl a in
+    let l_ret = fresh_lbl a in
+    let l_len_lt32 = fresh_lbl a in
+    let l_after_mirror = fresh_lbl a in
+    test_r64_r64 a r15 r15;
+    jcc_lbl a 0x84 l_zero;
+    cmp_r64_imm32 a r15 32;
+    jcc_lbl a 0x85 l_len_lt32;
+    (* Fast AVX2 mirror_sign32_p16 for len == 32: XOR 0x8000 where mask bit=1 and (c & 0x7FFF) != 0 *)
+    (* mask = 0x87777748: lo16 = 0x7748, hi16 = 0x8777 *)
+    vmovdqu_load a 0 ~base:rcx ~disp:0;
+    vmovdqu_load a 1 ~base:rcx ~disp:32;
+    mov_r32_imm32 a rax 0x7fff7fff;
+    vmovd_xmm_r32 a 4 rax; vpbroadcastd a 4 4; (* ymm4 = 0x7FFF *)
+    vpxor a 5 5 5;
+    (* Build sign-flip mask for lo16 (0x7748): bits 3,6,8,9,10,12,13,14 -> build on stack [rsp+64..127] *)
+    let mk_word_mask m16 disp =
+      let w0 = ref 0L and w1 = ref 0L and w2 = ref 0L and w3 = ref 0L in
+      for i = 0 to 15 do
+        if (m16 lsr i) land 1 <> 0 then begin
+          let v = Int64.shift_left 0x8000L ((i land 3) * 16) in
+          match i lsr 2 with
+          | 0 -> w0 := Int64.logor !w0 v
+          | 1 -> w1 := Int64.logor !w1 v
+          | 2 -> w2 := Int64.logor !w2 v
+          | _ -> w3 := Int64.logor !w3 v
+        end
+      done;
+      mov_r64_imm64 a rax !w0; mov_mem_r64 a ~base:rsp ~disp:(disp + 0) rax;
+      mov_r64_imm64 a rax !w1; mov_mem_r64 a ~base:rsp ~disp:(disp + 8) rax;
+      mov_r64_imm64 a rax !w2; mov_mem_r64 a ~base:rsp ~disp:(disp + 16) rax;
+      mov_r64_imm64 a rax !w3; mov_mem_r64 a ~base:rsp ~disp:(disp + 24) rax
+    in
+    mk_word_mask 0x7748 64;
+    mk_word_mask 0x8777 96;
+    vmovdqu_load a 2 ~base:rsp ~disp:64;
+    vmovdqu_load a 3 ~base:rsp ~disp:96;
+    (* mask out zeros: nz = ~((v & 0x7FFF) == 0) *)
+    vpand a 6 0 4; vpcmpeqw a 6 6 5; vpandn a 2 6 2; vpxor a 0 0 2;
+    vpand a 6 1 4; vpcmpeqw a 6 6 5; vpandn a 3 6 3; vpxor a 1 1 3;
+    vmovdqu_store a ~base:rsp ~disp:0 0;
+    vmovdqu_store a ~base:rsp ~disp:32 1;
+    jmp_lbl a l_after_mirror;
+    bind_lbl a l_len_lt32;
+    mov_r64_r64 a rdi rsp;
+    mov_r64_mem a rsi ~base:rsp ~disp:200;
+    mov_r64_r64 a rdx r15;
+    call_sym a "ptlf_mirror_sign32_p16";
+    bind_lbl a l_after_mirror;
+    (* r_max = ptlf_p16_max_r_vec_simd(tmp, 32) *)
+    mov_r64_r64 a rdi rsp;
+    mov_r64_imm64 a rsi 32L;
+    call_sym a "ptlf_p16_max_r_vec_simd";
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x84 l_zero;
+    shr_r32_imm8 a rax 8;
+    mov_mem_r32 a ~base:rsp ~disp:192 rax; (* q_max_u *)
+    (* decode_rot_fx_vec_simd(fx[rsp+64], tmp[rsp+0], 32, q_max_u) *)
+    lea_r64_mem a rdi ~base:rsp ~disp:64;
+    mov_r64_r64 a rsi rsp;
+    mov_r64_imm64 a rdx 32L;
+    mov_r32_r32 a rcx rax;
+    call_sym a "ptlf_decode_rot_fx_vec_simd";
+    (* 5-stage 4-YMM FWHT32 in ymm0..ymm3 *)
+    for k = 0 to 3 do vmovdqu_load a k ~base:rsp ~disp:(64 + k * 32) done;
+    (* Stage 1 (stride 1) *)
+    for k = 0 to 3 do
+      vpshufd a 4 k 0xB1;
+      vpaddd a 5 k 4;
+      vpsubd a 6 4 k;
+      vpblendd a k 5 6 0xAA
+    done;
+    (* Stage 2 (stride 2) *)
+    for k = 0 to 3 do
+      vpshufd a 4 k 0x4E;
+      vpaddd a 5 k 4;
+      vpsubd a 6 4 k;
+      vpblendd a k 5 6 0xCC
+    done;
+    (* Stage 3 (stride 4) *)
+    for k = 0 to 3 do
+      vperm2i128 a 4 k k 0x01;
+      vpaddd a 5 k 4;
+      vpsubd a 6 4 k;
+      vpblendd a k 5 6 0xF0
+    done;
+    (* Stage 4 (stride 8) *)
+    vpaddd a 4 0 1; vpsubd a 1 0 1; vpor a 0 4 4;
+    vpaddd a 4 2 3; vpsubd a 3 2 3; vpor a 2 4 4;
+    (* Stage 5 (stride 16) *)
+    vpaddd a 4 0 2; vpsubd a 2 0 2; vpor a 0 4 4;
+    vpaddd a 4 1 3; vpsubd a 3 1 3; vpor a 1 4 4;
+    for k = 0 to 3 do vmovdqu_store a ~base:rsp ~disp:(64 + k * 32) k done;
+    (* max_abs across ymm0..3 *)
+    vpabsd a 4 0; vpabsd a 5 1; vpmaxsd a 4 4 5;
+    vpabsd a 5 2; vpmaxsd a 4 4 5;
+    vpabsd a 5 3; vpmaxsd a 4 4 5;
+    vextracti128 a 5 4 1;
+    vpmaxsd_128 a 4 4 5;
+    vpshufd_128 a 5 4 78;
+    vpmaxsd_128 a 4 4 5;
+    vpshufd_128 a 5 4 177;
+    vpmaxsd_128 a 4 4 5;
+    vmovd_r32_xmm a rax 4; (* max_abs *)
+    test_r32_r32 a rax rax;
+    jcc_lbl a 0x84 l_zero;
+    mov_mem_r32 a ~base:rsp ~disp:196 rax; (* max_abs *)
+    (* sc = p16_encode_mant(0, q_max - 3, max_abs << 11) *)
+    mov_r32_r32 a rdx rax;
+    shl_r32_imm8 a rdx 11;
+    mov_r32_mem a rsi ~base:rsp ~disp:192;
+    sub_r32_imm32 a rsi 67; (* q_max - 3 = q_max_u - 67 *)
+    xor_r32_r32 a rdi rdi;
+    call_sym a "p16_encode_mant";
+    mov_r32_r32 a rbx rax; (* rbx = sc *)
+    cmp_r64_imm32 a r15 32;
+    let l_sc_store = fresh_lbl a in
+    jcc_lbl a 0x83 l_sc_store; (* jae *)
+    mov_r32_r32 a rdi r15;
+    call_sym a "p16_of_pos_int";
+    mov_r32_r32 a r15 rax; (* reuse r15d as p16(len) *)
+    mov_r32_imm32 a rdi 32;
+    call_sym a "p16_of_pos_int";
+    mov_r32_r32 a rdi r15;
+    mov_r32_r32 a rsi rax;
+    call_sym a "p16_div";
+    mov_r32_r32 a rdi rax;
+    call_sym a "p16_sqrt";
+    mov_r32_r32 a rdi rbx;
+    mov_r32_r32 a rsi rax;
+    call_sym a "p16_mul";
+    mov_r32_r32 a rbx rax;
+    bind_lbl a l_sc_store;
+    mov_mem_r16 a ~base:r14 ~disp:0 rbx;
+    (* rec_v = ptlf_ext_m_quant_lin_rec(9, max_abs) *)
+    mov_r32_imm32 a rdi 9;
+    mov_r32_mem a rsi ~base:rsp ~disp:196;
+    call_sym a "ptlf_ext_m_quant_lin_rec";
+    (* Vectorized quant32_signed(fx[0..3], 511, rec_v, 0) *)
+    vmovd_xmm_r32 a 8 rax; vpbroadcastd a 8 8;
+    mov_r32_imm32 a rax 511;
+    vmovd_xmm_r32 a 9 rax; vpbroadcastd a 9 9;
+    mov_r32_imm32 a rax 131072;
+    vmovd_xmm_r32 a 10 rax; vpbroadcastd a 10 10;
+    for k = 0 to 3 do
+      vmovdqu_load a k ~base:rsp ~disp:(64 + k * 32);
+      vpabsd a 5 k;
+      vpmulld a 5 5 8;
+      vpaddd a 5 5 10;
+      vpsrad_imm a 5 5 18;
+      vpminsd a 5 5 9;
+      vpsignd a k 5 k
+    done;
+    test_r64_r64 a r13 r13;
+    let l_chk_u32 = fresh_lbl a in
+    jcc_lbl a 0x84 l_chk_u32;
+    vpackssdw a 4 0 1; vpermq a 4 4 0xD8;
+    vpackssdw a 5 2 3; vpermq a 5 5 0xD8;
+    vmovdqu_store a ~base:r13 ~disp:0 4;
+    vmovdqu_store a ~base:r13 ~disp:32 5;
+    bind_lbl a l_chk_u32;
+    test_r64_r64 a r12 r12;
+    jcc_lbl a 0x84 l_ret;
+    for k = 0 to 3 do vmovdqu_store a ~base:rsp ~disp:(64 + k * 32) k done;
+    mov_r64_r64 a rdi r12;
+    lea_r64_mem a rsi ~base:rsp ~disp:64;
+    mov_r32_imm32 a rdx 9;
+    call_sym a "ptlf_pack_poly_blk_u32";
+    jmp_lbl a l_ret;
+    bind_lbl a l_zero;
+    test_r64_r64 a r13 r13;
+    let l_z_u32 = fresh_lbl a in
+    jcc_lbl a 0x84 l_z_u32;
+    vpxor a 0 0 0;
+    vmovdqu_store a ~base:r13 ~disp:0 0;
+    vmovdqu_store a ~base:r13 ~disp:32 0;
+    bind_lbl a l_z_u32;
+    test_r64_r64 a r12 r12;
+    let l_z_sc = fresh_lbl a in
+    jcc_lbl a 0x84 l_z_sc;
+    vpxor a 0 0 0;
+    for k = 0 to 3 do vmovdqu_store a ~base:rsp ~disp:(64 + k * 32) 0 done;
+    mov_r64_r64 a rdi r12;
+    lea_r64_mem a rsi ~base:rsp ~disp:64;
+    mov_r32_imm32 a rdx 9;
+    call_sym a "ptlf_pack_poly_blk_u32";
+    bind_lbl a l_z_sc;
+    xor_r32_r32 a rax rax;
+    mov_mem_r16 a ~base:r14 ~disp:0 rax;
+    bind_lbl a l_ret;
+    add_r64_imm32 a rsp 216;
     pop_r64 a r15;
     pop_r64 a r14;
     pop_r64 a r13;

@@ -9,11 +9,14 @@
 #include "../ggml/src/ptlf/ptlf_oracle.h"
 #include "../ggml/src/ptlf/ptlf_diffusion.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -403,6 +406,33 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                     }
                 }
                 if (pm->bpw_user > 0) {
+                    if (!dst_l.is_recr) {
+                        if (dst_l.kv_src_layer >= 0) {
+                            dst_l.kv_heads = pm->layers[dst_l.kv_src_layer].kv_heads;
+                        } else if (dst_l.n_head_kv > 0) {
+                            dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_m7_head_t));
+                        }
+                    }
+                } else if (!dst_l.is_recr && dst_l.n_head_kv > 0) {
+                    if (dst_l.kv_src_layer >= 0) {
+                        dst_l.kv_heads_p16 = pm->layers[dst_l.kv_src_layer].kv_heads_p16;
+                    } else {
+                        dst_l.kv_heads_p16 = (ptlf_radix_p16_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_p16_head_t));
+                    }
+                }
+            }
+            if (pm->bpw_user > 0 && pm->n_layer > 0) {
+                std::atomic<int> next_layer{0};
+                unsigned hw = std::thread::hardware_concurrency();
+                unsigned n_workers = hw > 0 ? hw : 1u;
+                if ((int) n_workers > pm->n_layer) n_workers = (unsigned) pm->n_layer;
+                auto pack_worker = [&]() {
+                    for (;;) {
+                        int l = next_layer.fetch_add(1, std::memory_order_relaxed);
+                        if (l >= pm->n_layer) break;
+                        const auto & src_l = model.layers[l];
+                        ptlf_packed_layer_t & dst_l = pm->layers[l];
+                        const ggml_tensor * wv_t = src_l.wv ? src_l.wv : src_l.wk;
                     if (dst_l.is_recr) {
                         if (src_l.wqkv_z) {
                             ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_qkvz.weight", src_l.wqkv_z, dst_l.attn_norm, &dst_l.wqkv_z);
@@ -418,11 +448,6 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                         }
                         ptlf_pack_ggml_2d(pm->bpw_user, "ssm_out.weight", src_l.ssm_out, &dst_l.ssm_out);
                     } else {
-                        if (dst_l.kv_src_layer >= 0) {
-                            dst_l.kv_heads = pm->layers[dst_l.kv_src_layer].kv_heads;
-                        } else if (dst_l.n_head_kv > 0) {
-                            dst_l.kv_heads = (ptlf_radix_m7_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_m7_head_t));
-                        }
                         ptlf_pack_ggml_2d_gamma(pm->bpw_user, "attn_q.weight", src_l.wq, dst_l.attn_norm, &dst_l.wq);
                         if (!dst_l.attn_q_norm && !dst_l.bq && !dst_l.has_q_gate && dst_l.attn_scale != PTLF_ONE16) {
                             dst_l.wq.s_T = p16_mul(dst_l.wq.s_T, dst_l.attn_scale);
@@ -529,13 +554,15 @@ void * ptlf_get_or_init_packed_model(const llama_model & model) {
                         ptlf_release_tensor_rss(src_l.ffn_up,   model.tok_embd);
                         ptlf_release_tensor_rss(src_l.ffn_down, model.tok_embd);
                     }
-                } else if (!dst_l.is_recr && dst_l.n_head_kv > 0) {
-                    if (dst_l.kv_src_layer >= 0) {
-                        dst_l.kv_heads_p16 = pm->layers[dst_l.kv_src_layer].kv_heads_p16;
-                    } else {
-                        dst_l.kv_heads_p16 = (ptlf_radix_p16_head_t *) calloc((size_t) dst_l.n_head_kv, sizeof(ptlf_radix_p16_head_t));
                     }
+                };
+                std::vector<std::thread> workers;
+                workers.reserve(n_workers > 1 ? n_workers - 1 : 0);
+                for (unsigned w = 1; w < n_workers; ++w) {
+                    workers.emplace_back(pack_worker);
                 }
+                pack_worker();
+                for (auto & th : workers) th.join();
             }
             reg[&model] = pm;
             {
