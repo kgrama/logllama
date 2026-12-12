@@ -21,6 +21,10 @@ type target_regs = {
   gpr_caller : int list;
   vec_caller : int list;
   allow_b256 : bool;
+  (* callees the encoder lowers inline using only non-allocatable scratch regs *)
+  inline_callee : string -> bool;
+  (* BAsr / BLsl / BU32Shr are lowered inline, not as helper calls *)
+  inline_shifts : bool;
 }
 
 type alloc_result = {
@@ -40,7 +44,7 @@ let reg_class_of_ty ~allow_b256 = function
   | TVoid | TStruct _ -> None
 
 (* Extract (defs, uses, is_call, move_pair option) for an MIR instruction *)
-let instr_def_use = function
+let instr_def_use (tregs : target_regs) = function
   | IConstI32 (d, _) | IConstI64 (d, _) | ILeaSym (d, _) | IAlloca (d, _)
   | IV16Lanes d | IV32Lanes d ->
     ([d], [], false, None)
@@ -59,8 +63,8 @@ let instr_def_use = function
     ([d], [s], is_c, None)
   | IBinop (d, op, a, b) ->
     let is_c = match op with
-      | BZDiv | BZMod | BZPow | BAsr | BLsl | BTestBit
-      | BU32Shr | BU32Div | BU32Mod -> true
+      | BAsr | BLsl | BU32Shr -> not tregs.inline_shifts
+      | BZDiv | BZMod | BZPow | BTestBit | BU32Div | BU32Mod -> true
       | _ -> false
     in
     ([d], [a; b], is_c, None)
@@ -72,8 +76,8 @@ let instr_def_use = function
     ([d], [idx; defv], true, None)
   | IStructMake (d, _, fields) ->
     ([d], fields, false, None)
-  | ICall (d, _, args) ->
-    ([d], args, true, None)
+  | ICall (d, callee, args) ->
+    ([d], args, not (tregs.inline_callee callee), None)
   | ICallVoid (_, args) ->
     ([], args, true, None)
   | IV16Op (d, op, args) ->
@@ -108,7 +112,7 @@ let compute_loop_weights (fn : func) : float array =
     10.0 ** float_of_int d)
 
 (* Backward liveness analysis over CFG blocks for a single register class *)
-let compute_liveness (fn : func) (is_rc : vreg -> bool) =
+let compute_liveness (tregs : target_regs) (fn : func) (is_rc : vreg -> bool) =
   let blks = Array.of_list fn.fn_blocks in
   let n = Array.length blks in
   let lbl_to_idx = Hashtbl.create (n + 1) in
@@ -122,7 +126,7 @@ let compute_liveness (fn : func) (is_rc : vreg -> bool) =
     let u = ref IntSet.empty in
     let d = ref IntSet.empty in
     List.iter (fun ins ->
-      let defs, uses, _, _ = instr_def_use ins in
+      let defs, uses, _, _ = instr_def_use tregs ins in
       List.iter (fun v -> if is_rc v && not (IntSet.mem v !d) then u := IntSet.add v !u) uses;
       List.iter (fun v -> if is_rc v then d := IntSet.add v !d) defs
     ) blks.(i).b_instrs;
@@ -152,6 +156,7 @@ let compute_liveness (fn : func) (is_rc : vreg -> bool) =
 
 (* Iterated Register Coalescing (Chaitin-Briggs + conservative Briggs/George coalescing) *)
 let color_class
+    (tregs : target_regs)
     (fn : func)
     ~(allow_b256 : bool)
     (rc : reg_class)
@@ -172,7 +177,7 @@ let color_class
          | None -> false)
       | None -> false
     in
-    let blks, _live_in, live_out = compute_liveness fn is_rc in
+    let blks, _live_in, live_out = compute_liveness tregs fn is_rc in
     let n_blks = Array.length blks in
 
     (* Collect all active vregs in this class, spill costs, call crossings, interference, moves *)
@@ -226,7 +231,7 @@ let color_class
       let instrs = Array.of_list b.b_instrs in
       for ii = Array.length instrs - 1 downto 0 do
         let ins = instrs.(ii) in
-        let defs, uses, is_call, mv_opt = instr_def_use ins in
+        let defs, uses, is_call, mv_opt = instr_def_use tregs ins in
         let defs_rc = List.filter is_rc defs in
         let uses_rc = List.filter is_rc uses in
         List.iter (fun d -> add_cost d w) defs_rc;
@@ -278,20 +283,34 @@ let color_class
     let node_cc = Hashtbl.copy crosses_call in
     let active_nodes = ref !nodes in
 
+    (* George test: every neighbour of [x] already interferes with [y] or has low degree *)
+    let george x y =
+      let adj_y = Hashtbl.find active_adj y in
+      IntSet.for_all (fun t ->
+        IntSet.mem t adj_y || IntSet.cardinal (Hashtbl.find active_adj t) < k_colors
+      ) (Hashtbl.find active_adj x)
+    in
     List.iter (fun (d, s, _w) ->
-      let u = find d and v = find s in
-      if u <> v then begin
-        let adj_u = Hashtbl.find active_adj u in
-        if not (IntSet.mem v adj_u) then begin
-          let adj_v = Hashtbl.find active_adj v in
-          let combined = IntSet.union adj_u adj_v in
+      let u0 = find d and v0 = find s in
+      if u0 <> v0 then begin
+        let adj_u0 = Hashtbl.find active_adj u0 in
+        if not (IntSet.mem v0 adj_u0) then begin
+          let adj_v0 = Hashtbl.find active_adj v0 in
+          let combined = IntSet.union adj_u0 adj_v0 in
           let high_deg = IntSet.fold (fun nb acc ->
             let deg = IntSet.cardinal (Hashtbl.find active_adj nb) in
-            let deg' = if IntSet.mem u (Hashtbl.find active_adj nb) && IntSet.mem v (Hashtbl.find active_adj nb)
+            let deg' = if IntSet.mem u0 (Hashtbl.find active_adj nb) && IntSet.mem v0 (Hashtbl.find active_adj nb)
                        then deg - 1 else deg in
             if deg' >= k_colors then acc + 1 else acc
           ) combined 0 in
-          if high_deg < k_colors then begin
+          (* merge v into u; swap so the George test holds for v when only that direction passes *)
+          let ok, u, v =
+            if high_deg < k_colors || george v0 u0 then (true, u0, v0)
+            else if george u0 v0 then (true, v0, u0)
+            else (false, u0, v0)
+          in
+          let adj_v = Hashtbl.find active_adj v in
+          if ok then begin
             (* Coalesce v into u *)
             Hashtbl.replace parent v u;
             active_nodes := IntSet.remove v !active_nodes;
@@ -396,8 +415,8 @@ let color_class
 
 let allocate (tregs : target_regs) (fn : func) : alloc_result =
   let weights = compute_loop_weights fn in
-  let gpr_reg, call_save_gpr = color_class fn ~allow_b256:tregs.allow_b256 RCGpr tregs.gpr_callee tregs.gpr_caller weights in
-  let vec_reg, call_save_vec = color_class fn ~allow_b256:tregs.allow_b256 RCVec [] tregs.vec_caller weights in
+  let gpr_reg, call_save_gpr = color_class tregs fn ~allow_b256:tregs.allow_b256 RCGpr tregs.gpr_callee tregs.gpr_caller weights in
+  let vec_reg, call_save_vec = color_class tregs fn ~allow_b256:tregs.allow_b256 RCVec [] tregs.vec_caller weights in
   let callee_set = List.fold_left (fun s r -> IntSet.add r s) IntSet.empty tregs.gpr_callee in
   let used_set = Hashtbl.fold (fun _ r acc ->
     if IntSet.mem r callee_set then IntSet.add r acc else acc

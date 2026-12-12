@@ -39,6 +39,38 @@ let mulhrs4 b wrel_p xrel =
   let s3 = call b TI32 "ptlf_ext_m_mulhrs_s16" [ld b WI16 wrel_p 6; xrel] in
   (s0, s1, s2, s3)
 
+let zero_b256_slots b p n =
+  let z = b8_zero b in
+  for i = 0 to n - 1 do b256_store b (ptr_add b p (c64 b (i * 32))) z done
+
+(* One chunk [b0, bend) of a 4-row x 2-token raw i8 tile. Lane (t, r) is
+   b8_mac_i8 with scale m_mulhrs_s16 (w_rel r) (x_rel t), the same lane as
+   b8_mac2x2_i8. The 8 accumulators are TB256 so they can stay in registers.
+   Then tot[slot0 + 4t + r] := chunk_acc (tot[slot0 + 4t + r], acc(t, r)). *)
+let tile4x2_i8_chunk b ~wi8_tile ~wrel_tile ~xi8:(xi8 : vreg array) ~xrel:(xrel : vreg array)
+    ~b0 ~bend ~tot ~slot0 ~sh_chunk =
+  let acc = Array.init 2 (fun _ -> Array.init 4 (fun _ ->
+    let c = vreg b TB256 in mov b c (b8_zero b); c)) in
+  for_u64 b b0 bend (c64 b 1) (fun bi ->
+    let wrp = ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)) in
+    let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
+    for t = 0 to 1 do
+      let xr = ld b WI16 (ptr_idx2 b xrel.(t) bi) 0 in
+      let s0, s1, s2, s3 = mulhrs4 b wrp xr in
+      let sc = [| s0; s1; s2; s3 |] in
+      let vx = b256_load b (ptr_add b xi8.(t) (bin64 b B64Shl bi (c64 b 5))) in
+      for r = 0 to 3 do
+        let w = b256_load b (ptr_add b wp (c64 b (r * 32))) in
+        mov b acc.(t).(r) (call b TB256 "ptlf_ext_isa_mac_i8_b8" [acc.(t).(r); vx; w; sc.(r)])
+      done
+    done);
+  for t = 0 to 1 do
+    for r = 0 to 3 do
+      let p = ptr_add b tot (c64 b ((slot0 + t * 4 + r) * 32)) in
+      b256_store b p (call b TB256 "ptlf_ext_isa_chunk_acc_b8" [b256_load b p; acc.(t).(r); sh_chunk])
+    done
+  done
+
 let min_u64 b a c =
   let r = vreg b TI64 in
   if_else b (bin64 b B64CmpULt a c)
@@ -254,32 +286,11 @@ let simd_tiles_funcs () : func list = [
      ("nb", TI64); ("sh_chunk", TI32)] TVoid
     (fun b -> function [out_hsum; wi8_tile; wrel_tile; xi8_0; xrel_0; xi8_1; xrel_1; nb; sh_chunk] ->
       let tot = alloca b 256 in
-      zero_mem b tot (c64 b 256);
+      zero_b256_slots b tot 8;
       for_u64 b (c64 b 0) nb (c64 b 16) (fun b0 ->
         let bend = min_u64 b (bin64 b B64Add b0 (c64 b 16)) nb in
-        let c01 = vreg b (TStruct "b32_i32_t") in mov b c01 (b32_i32_zero b);
-        let c23 = vreg b (TStruct "b32_i32_t") in mov b c23 (b32_i32_zero b);
-        for_u64 b b0 bend (c64 b 1) (fun bi ->
-          let wrp = ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)) in
-          let xr0 = ld b WI16 (ptr_idx2 b xrel_0 bi) 0 in
-          let xr1 = ld b WI16 (ptr_idx2 b xrel_1 bi) 0 in
-          let s00, s01, s02, s03 = mulhrs4 b wrp xr0 in
-          let s10, s11, s12, s13 = mulhrs4 b wrp xr1 in
-          let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
-          let vx0 = b256_load b (ptr_add b xi8_0 (bin64 b B64Shl bi (c64 b 5))) in
-          let vx1 = b256_load b (ptr_add b xi8_1 (bin64 b B64Shl bi (c64 b 5))) in
-          mov b c01 (call b (TStruct "b32_i32_t") "ptlf_ext_isa_mac2x2_i8_b8"
-            [c01; vx0; vx1; b256_load b wp; b256_load b (ptr_add b wp (c64 b 32)); s00; s01; s10; s11]);
-          mov b c23 (call b (TStruct "b32_i32_t") "ptlf_ext_isa_mac2x2_i8_b8"
-            [c23; vx0; vx1; b256_load b (ptr_add b wp (c64 b 64)); b256_load b (ptr_add b wp (c64 b 96)); s02; s03; s12; s13]));
-        let acc_slot slot_idx src field_idx =
-          let p = ptr_add b tot (c64 b (slot_idx * 32)) in
-          let f = vreg b TB256 in
-          ins b (IStructGet (f, src, "b32_i32_t", field_idx));
-          b256_store b p (call b TB256 "ptlf_ext_isa_chunk_acc_b8" [b256_load b p; f; sh_chunk])
-        in
-        acc_slot 0 c01 0; acc_slot 1 c01 1; acc_slot 2 c23 0; acc_slot 3 c23 1;
-        acc_slot 4 c01 2; acc_slot 5 c01 3; acc_slot 6 c23 2; acc_slot 7 c23 3);
+        tile4x2_i8_chunk b ~wi8_tile ~wrel_tile ~xi8:[| xi8_0; xi8_1 |] ~xrel:[| xrel_0; xrel_1 |]
+          ~b0 ~bend ~tot ~slot0:0 ~sh_chunk);
       for i = 0 to 7 do
         st b WI32 out_hsum (i * 4) (call b TI32 "ptlf_ext_isa_hsum8_shr3_b8" [b256_load b (ptr_add b tot (c64 b (i * 32)))])
       done;
@@ -292,7 +303,7 @@ let simd_tiles_funcs () : func list = [
      ("nb", TI64); ("sh_chunk", TI32)] TVoid
     (fun b -> function [out_hsum; wi8_tile; wrel_tile; x_buf; stride; t0; nb; sh_chunk] ->
       let tot = alloca b 768 in
-      zero_mem b tot (c64 b 768);
+      zero_b256_slots b tot 24;
       let off_i8 = bin64 b B64Shl nb (c64 b 6) in
       let off_rel = bin64 b B64Add off_i8 (bin64 b B64Shl nb (c64 b 5)) in
       let b0_p = ptr_add b x_buf (bin64 b B64Mul t0 stride) in
@@ -307,51 +318,11 @@ let simd_tiles_funcs () : func list = [
                   ptr_add b b3_p off_rel; ptr_add b b4_p off_rel; ptr_add b b5_p off_rel |] in
       for_u64 b (c64 b 0) nb (c64 b 16) (fun b0 ->
         let bend = min_u64 b (bin64 b B64Add b0 (c64 b 16)) nb in
-        let c01_0 = vreg b (TStruct "b32_i32_t") in mov b c01_0 (b32_i32_zero b);
-        let c23_0 = vreg b (TStruct "b32_i32_t") in mov b c23_0 (b32_i32_zero b);
-        let c01_1 = vreg b (TStruct "b32_i32_t") in mov b c01_1 (b32_i32_zero b);
-        let c23_1 = vreg b (TStruct "b32_i32_t") in mov b c23_1 (b32_i32_zero b);
-        let c01_2 = vreg b (TStruct "b32_i32_t") in mov b c01_2 (b32_i32_zero b);
-        let c23_2 = vreg b (TStruct "b32_i32_t") in mov b c23_2 (b32_i32_zero b);
-        for_u64 b b0 bend (c64 b 1) (fun bi ->
-          let wrp = ptr_add b wrel_tile (bin64 b B64Shl bi (c64 b 3)) in
-          let wp = ptr_add b wi8_tile (bin64 b B64Shl bi (c64 b 7)) in
-          let w0 = b256_load b wp in
-          let w1 = b256_load b (ptr_add b wp (c64 b 32)) in
-          let w2 = b256_load b (ptr_add b wp (c64 b 64)) in
-          let w3 = b256_load b (ptr_add b wp (c64 b 96)) in
-          let bi32 = bin64 b B64Shl bi (c64 b 5) in
-          let step_pair p c01 c23 =
-            let r0 = ld b WI16 (ptr_idx2 b xr.(p * 2) bi) 0 in
-            let r1 = ld b WI16 (ptr_idx2 b xr.(p * 2 + 1) bi) 0 in
-            let s00, s01, s02, s03 = mulhrs4 b wrp r0 in
-            let s10, s11, s12, s13 = mulhrs4 b wrp r1 in
-            let vx0 = b256_load b (ptr_add b xi.(p * 2) bi32) in
-            let vx1 = b256_load b (ptr_add b xi.(p * 2 + 1) bi32) in
-            mov b c01 (call b (TStruct "b32_i32_t") "ptlf_ext_isa_mac2x2_i8_b8"
-              [c01; vx0; vx1; w0; w1; s00; s01; s10; s11]);
-            mov b c23 (call b (TStruct "b32_i32_t") "ptlf_ext_isa_mac2x2_i8_b8"
-              [c23; vx0; vx1; w2; w3; s02; s03; s12; s13])
-          in
-          step_pair 0 c01_0 c23_0;
-          step_pair 1 c01_1 c23_1;
-          step_pair 2 c01_2 c23_2);
-        let acc_pair p c01 c23 =
-          let acc_slot slot_idx src field_idx =
-            let ptr = ptr_add b tot (c64 b (slot_idx * 32)) in
-            let f = vreg b TB256 in
-            ins b (IStructGet (f, src, "b32_i32_t", field_idx));
-            b256_store b ptr (call b TB256 "ptlf_ext_isa_chunk_acc_b8" [b256_load b ptr; f; sh_chunk])
-          in
-          let base = p * 8 in
-          acc_slot (base + 0) c01 0; acc_slot (base + 1) c01 1;
-          acc_slot (base + 2) c23 0; acc_slot (base + 3) c23 1;
-          acc_slot (base + 4) c01 2; acc_slot (base + 5) c01 3;
-          acc_slot (base + 6) c23 2; acc_slot (base + 7) c23 3
-        in
-        acc_pair 0 c01_0 c23_0;
-        acc_pair 1 c01_1 c23_1;
-        acc_pair 2 c01_2 c23_2);
+        (* 24 accumulators do not fit 16 ymm: one token pair per pass, weights stay in L1 *)
+        for p = 0 to 2 do
+          tile4x2_i8_chunk b ~wi8_tile ~wrel_tile ~xi8:[| xi.(p * 2); xi.(p * 2 + 1) |]
+            ~xrel:[| xr.(p * 2); xr.(p * 2 + 1) |] ~b0 ~bend ~tot ~slot0:(p * 8) ~sh_chunk
+        done);
       for i = 0 to 23 do
         st b WI32 out_hsum (i * 4) (call b TI32 "ptlf_ext_isa_hsum8_shr3_b8" [b256_load b (ptr_add b tot (c64 b (i * 32)))])
       done;

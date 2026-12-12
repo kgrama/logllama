@@ -571,6 +571,39 @@ Theorem ptlf_simd_sym_i8_clamp_satisfies_T1 : forall v,
   -127 <= ptlf_simd_sym_i8_clamp v <= 127.
 Proof. intros v. unfold ptlf_simd_sym_i8_clamp. lia. Qed.
 
+(* T5: block scale folded into vpmaddwd. The pair sums p0, p1 of vpmaddubsw
+   (T1: |p| <= 32258) times a broadcast i16 scale give the same lane as
+   vpmaddwd(p, 1) then vpmulld(sc), and the i32 lane never overflows.
+   m_mulhrs_q12_bounds gives 0 <= sc <= 1732 for loader scales; the x86
+   lowering checks the i16 range and keeps the vpmulld path otherwise. *)
+Definition ptlf_simd_maddwd_scale (p0 p1 sc : Z) : Z := p0 * sc + p1 * sc.
+
+Theorem ptlf_simd_maddwd_scale_exact : forall p0 p1 sc,
+  -32258 <= p0 <= 32258 -> -32258 <= p1 <= 32258 ->
+  -32768 <= sc <= 32767 ->
+  ptlf_simd_maddwd_scale p0 p1 sc = (p0 + p1) * sc /\
+  -2147483648 <= ptlf_simd_maddwd_scale p0 p1 sc <= 2147483647.
+Proof.
+  intros p0 p1 sc Hp0 Hp1 Hsc. unfold ptlf_simd_maddwd_scale.
+  split; [ring | nia].
+Qed.
+
+Theorem ptlf_simd_maddwd_scale_mac_lane : forall acc x0 x1 x2 x3 w0 w1 w2 w3 sc,
+  -127 <= x0 <= 127 -> -127 <= x1 <= 127 -> -127 <= x2 <= 127 -> -127 <= x3 <= 127 ->
+  -127 <= w0 <= 127 -> -127 <= w1 <= 127 -> -127 <= w2 <= 127 -> -127 <= w3 <= 127 ->
+  -32768 <= sc <= 32767 ->
+  acc + ptlf_simd_maddwd_scale
+          (Z.abs x0 * ptlf_simd_vpsignb w0 x0 + Z.abs x1 * ptlf_simd_vpsignb w1 x1)
+          (Z.abs x2 * ptlf_simd_vpsignb w2 x2 + Z.abs x3 * ptlf_simd_vpsignb w3 x3) sc =
+  acc + (x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3) * sc.
+Proof.
+  intros acc x0 x1 x2 x3 w0 w1 w2 w3 sc Hx0 Hx1 Hx2 Hx3 Hw0 Hw1 Hw2 Hw3 Hsc.
+  pose proof (ptlf_simd_maddubsw_abs_sign_no_sat x0 x1 w0 w1 Hx0 Hx1 Hw0 Hw1) as (_ & _ & _ & _ & E01 & B01).
+  pose proof (ptlf_simd_maddubsw_abs_sign_no_sat x2 x3 w2 w3 Hx2 Hx3 Hw2 Hw3) as (_ & _ & _ & _ & E23 & B23).
+  destruct (ptlf_simd_maddwd_scale_exact _ _ sc B01 B23 Hsc) as [Hs _].
+  rewrite Hs, E01, E23. ring.
+Qed.
+
 (* P1 & P2: AVX2 16-YMM register-blocked GEMM tile budget & weight-reuse factor. *)
 Definition ptlf_simd_avx2_tile_regs (m_rows n_toks n_scratch : Z) : Z :=
   m_rows * n_toks + n_scratch.

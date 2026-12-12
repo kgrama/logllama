@@ -535,6 +535,8 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
     gpr_caller = [12; 13; 14; 15];                         (* x12..x15 *)
     vec_caller = [16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 30; 31]; (* v16..v31 *)
     allow_b256 = false;
+    inline_callee = (fun _ -> false);
+    inline_shifts = false;
   } in
   let ra = Regalloc.allocate tregs fn in
   let callee_slots = List.map (fun r -> (r, alloc_slot 8 8)) ra.used_gpr_callee in

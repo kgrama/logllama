@@ -351,6 +351,22 @@ let shr_r64_imm8 a dst imm =
   rex a ~w:1 ~r:0 ~x:0 ~b:(dst lsr 3);
   emit_u8 a 0xC1; modrm a ~md:3 ~reg:5 ~rm:dst; emit_u8 a imm
 
+let movsx_r32_r16 a dst src =
+  rex a ~w:0 ~r:(dst lsr 3) ~x:0 ~b:(src lsr 3);
+  emit_u8 a 0x0F; emit_u8 a 0xBF; modrm a ~md:3 ~reg:dst ~rm:src
+
+let and_r64_imm32 a dst imm =
+  rex a ~w:1 ~r:0 ~x:0 ~b:(dst lsr 3);
+  emit_u8 a 0x81; modrm a ~md:3 ~reg:4 ~rm:dst; emit_i32 a imm
+
+let imul_r32_imm32 a dst src imm =
+  rex a ~w:0 ~r:(dst lsr 3) ~x:0 ~b:(src lsr 3);
+  emit_u8 a 0x69; modrm a ~md:3 ~reg:dst ~rm:src; emit_i32 a imm
+
+let imul_r64_imm32 a dst src imm =
+  rex a ~w:1 ~r:(dst lsr 3) ~x:0 ~b:(src lsr 3);
+  emit_u8 a 0x69; modrm a ~md:3 ~reg:dst ~rm:src; emit_i32 a imm
+
 let or_r64_r64 a dst src =
   rex a ~w:1 ~r:(src lsr 3) ~x:0 ~b:(dst lsr 3);
   emit_u8 a 0x09; modrm a ~md:3 ~reg:src ~rm:dst
@@ -1515,6 +1531,44 @@ let emit_runtime_helpers (isa : x86_isa) (a : asm) (syms : sym list ref) =
     ret a
   )
 
+(* Callees lowered inline by compile_func (ICall match below).
+   Each lowering may only clobber rax, rcx, rdx and vector regs 0..8, so the
+   register allocator does not treat them as calls. compile_func fails if a
+   listed callee is not lowered inline. *)
+let x86_inline_callees = [
+  "ptlf_isa_b8_set1"; "ptlf_isa_b8_add"; "ptlf_isa_b8_uadd"; "ptlf_isa_b8_sub";
+  "ptlf_isa_b8_mullo"; "ptlf_isa_b8_and"; "ptlf_isa_b8_or"; "ptlf_isa_b8_xor";
+  "ptlf_isa_b8_min"; "ptlf_isa_b8_max"; "ptlf_isa_b8_abs"; "ptlf_isa_b8_cmpgt";
+  "ptlf_isa_b8_select"; "ptlf_isa_b8_sra_var"; "ptlf_isa_b8_lo_s16"; "ptlf_isa_b8_hi_s16";
+  "ptlf_isa_b8_hmax"; "ptlf_isa_b8_hsum"; "ptlf_isa_b32_set1_i8"; "ptlf_isa_b32_u8_bias128";
+  "ptlf_isa_b32_sad_u8"; "ptlf_isa_b16_pack_s32"; "ptlf_isa_b32_pack_s16";
+  "ptlf_isa_b8_dpwssd"; "ptlf_isa_b8_dpbusd";
+  "ptlf_isa_b8_mac_i8"; "ptlf_ext_isa_mac_i8_b8"; "ptlf_ext_m_mulhrs_s16";
+  "ptlf_ext_oracle_block_scale_q16"; "ptlf_ext_oracle_block_accum";
+  "ptlf_ext_isa_chunk_acc_b8"; "ptlf_ext_isa_hsum8_shr3_b8"; "ptlf_ext_isa_dot32_i16_b32";
+  "ptlf_isa_b8_lut_trib"; "ptlf_isa_b8_lut_mant"; "ptlf_isa_b8_dot_i16";
+  "ptlf_isa_b8_mac_m9"; "ptlf_ext_isa_mac_m9_b8"; "ptlf_isa_b8_dot_i16_i8";
+  "ptlf_isa_b8_bfly4"; "ptlf_isa_b8_bfly2"; "ptlf_isa_b8_bfly1";
+  "ptlf_isa_b8_sdot_i8"; "ptlf_isa_b8_dpbusd_pair";
+  "ptlf_isa_b8_mac2x2_i8"; "ptlf_ext_isa_mac2x2_i8_b8";
+  "ptlf_isa_b32_oracle_dot_i8"; "ptlf_isa_b32_oracle_bit_mask"; "ptlf_isa_b32_oracle_shuf_mask";
+  "ptlf_isa_b32_oracle_dot_i8_pre"; "ptlf_ext_isa_wsum_v_i16_mac_b32"; "ptlf_ext_isa_sra_add_b32";
+  "ptlf_ext_isa_amx_epilogue_b8"; "ptlf_isa_b16_mulhrs_bcast";
+]
+
+let x86_inline_callee_tbl =
+  let t = Hashtbl.create 64 in
+  List.iter (fun n -> Hashtbl.replace t n ()) x86_inline_callees;
+  t
+
+let x86_is_inline_callee name = Hashtbl.mem x86_inline_callee_tbl name
+
+(* inline lowerings that write only ymm0..ymm5 and GPR scratch *)
+let x86_low_vec_scratch_callees = [
+  "ptlf_isa_b8_set1"; "ptlf_isa_b8_mac_i8"; "ptlf_ext_isa_mac_i8_b8";
+  "ptlf_ext_m_mulhrs_s16"; "ptlf_ext_isa_chunk_acc_b8"; "ptlf_ext_isa_hsum8_shr3_b8"; "ptlf_isa_b8_hsum";
+]
+
 (* ---- Compile a single MIR function to x86-64 machine code ---- *)
 
 let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func) : sym =
@@ -1580,14 +1634,86 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   ) fn.fn_blocks;
 
   (* Run graph-coloring register allocator (GPR + vector, coalescing + call-site splitting) *)
+  (* ymm6..ymm8 are free when every lowering in fn uses only ymm0..ymm5 as scratch *)
+  let low_vec_scratch =
+    isa = AVX2 &&
+    List.for_all (fun blk ->
+      List.for_all (function
+        | IConstI32 _ | IConstI64 _ | ILeaSym _ | IAlloca _ | IMov _
+        | II32ToI64S _ | II32ToI64Z _ | II64ToI32 _ | IUnop _ | IBinop _ | IBinop64 _
+        | IPtrAdd _ | ILoad _ | IStore _ | IB256LoadU _ | IB256StoreU _ | IB8ShiftImm _ -> true
+        | ICall (_, callee, _) -> List.mem callee x86_low_vec_scratch_callees
+        | _ -> false
+      ) blk.b_instrs
+    ) fn.fn_blocks
+  in
   let tregs : Regalloc.target_regs = {
     gpr_callee = [3; 12; 13; 14; 15]; (* rbx, r12..r15 *)
     gpr_caller = [10; 11];            (* r10, r11 *)
-    vec_caller = [9; 10; 11; 12; 13; 14; 15]; (* ymm9..ymm15 *)
+    vec_caller = (if low_vec_scratch then [6; 7; 8] else []) @ [9; 10; 11; 12; 13; 14; 15];
     allow_b256 = true;
+    inline_callee = x86_is_inline_callee;
+    inline_shifts = true;
   } in
   let ra = Regalloc.allocate tregs fn in
   let callee_slots = List.map (fun r -> (r, alloc_slot 8 8)) ra.used_gpr_callee in
+
+  (* vregs with exactly one def that is a constant; such operands become immediates *)
+  let n_defs = Hashtbl.create 64 in
+  let k32_tbl = Hashtbl.create 32 and k64_tbl = Hashtbl.create 32 in
+  let bump v = Hashtbl.replace n_defs v (1 + Option.value ~default:0 (Hashtbl.find_opt n_defs v)) in
+  List.iteri (fun i _ -> bump i) fn.fn_params;
+  List.iter (fun blk ->
+    List.iter (fun ins ->
+      let defs, _, _, _ = Regalloc.instr_def_use tregs ins in
+      List.iter bump defs;
+      match ins with
+      | IConstI32 (d, k) -> Hashtbl.replace k32_tbl d k
+      | IConstI64 (d, k) -> Hashtbl.replace k64_tbl d k
+      | _ -> ()
+    ) blk.b_instrs
+  ) fn.fn_blocks;
+  let single_def v = Hashtbl.find_opt n_defs v = Some 1 in
+  (* signed 32-bit value of an i32 constant operand *)
+  let const_i32 v =
+    if single_def v then Option.map (fun k -> Int32.to_int (Int32.of_int k)) (Hashtbl.find_opt k32_tbl v)
+    else None
+  in
+  (* i64 constant operand that fits a sign-extended imm32 *)
+  let const_i64_imm32 v =
+    if not (single_def v) then None
+    else match Hashtbl.find_opt k64_tbl v with
+      | Some k when Int64.compare k (-2147483648L) >= 0 && Int64.compare k 2147483647L <= 0 -> Some (Int64.to_int k)
+      | _ -> None
+  in
+  let fold32_op = function
+    | BAdd | BU32Add | BSub | BU32Sub | BMul | BU32Mul | BAnd | BAsr | BLsl | BU32Shr
+    | BCmpEq | BCmpNe | BCmpLt | BCmpLe | BCmpGt | BCmpGe -> true
+    | _ -> false
+  in
+  let fold64_op = function B64UDiv | B64URem | B64Or | B64Xor -> false | _ -> true in
+  (* uses that still read the vreg after immediate folding; a constant with none is not materialised *)
+  let live_uses = Hashtbl.create 64 in
+  let add_use v = Hashtbl.replace live_uses v (1 + Option.value ~default:0 (Hashtbl.find_opt live_uses v)) in
+  List.iter (fun blk ->
+    List.iter (fun ins ->
+      let _, uses, _, _ = Regalloc.instr_def_use tregs ins in
+      let folded = match ins with
+        | IBinop (_, op, _, vb) when fold32_op op && const_i32 vb <> None -> Some vb
+        | IBinop64 (_, op, _, vb) when fold64_op op && const_i64_imm32 vb <> None -> Some vb
+        | IPtrAdd (_, _, off) when const_i64_imm32 off <> None -> Some off
+        | _ -> None
+      in
+      let rec drop_one = function
+        | [] -> []
+        | u :: rest -> if Some u = folded then rest else u :: drop_one rest
+      in
+      List.iter add_use (List.rev (drop_one (List.rev uses)))
+    ) blk.b_instrs;
+    let tuses, _ = Regalloc.term_uses_succs blk.b_term in
+    List.iter add_use tuses
+  ) fn.fn_blocks;
+  let const_unused v = single_def v && not (Hashtbl.mem live_uses v) in
 
   let frame_size = ((!cur_sp + !max_out_stack + 15) land (lnot 15)) in
 
@@ -1644,6 +1770,31 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
     match Hashtbl.find_opt ra.vec_reg v with
     | Some r -> if r <> reg then vpor a r reg reg
     | None -> vmovdqu_store a ~base:rbp ~disp:(slot v) reg
+  in
+  (* register that holds TB256 [v]; a spilled [v] is loaded into [scratch] *)
+  let vsrc scratch v =
+    match Hashtbl.find_opt ra.vec_reg v with
+    | Some r -> r
+    | None -> vmovdqu_load a scratch ~base:rbp ~disp:(slot v); scratch
+  in
+  (* lanes[i] = (p0 + p1) * sc for vpmaddubsw pairs in [p] (ptlf_simd_maddwd_scale_mac_lane).
+     sc in i16 range: one vpmaddwd with broadcast sc; else vpmaddwd(1) + vpmulld.
+     Clobbers rax, rcx and [tmp]. *)
+  let emit_pairs_times_scale ~p ~tmp vsc =
+    let l_slow = fresh_lbl a and l_done = fresh_lbl a in
+    load_i32 rax vsc;
+    movsx_r32_r16 a rcx rax;
+    cmp_r32_r32 a rcx rax;
+    jcc_lbl a 0x85 l_slow;
+    vmovd_xmm_r32 a tmp rax; vpbroadcastw a tmp tmp;
+    vpmaddwd a p p tmp;
+    jmp_lbl a l_done;
+    bind_lbl a l_slow;
+    vpcmpeqw a tmp tmp tmp; vpsrlw_imm a tmp tmp 15;
+    vpmaddwd a p p tmp;
+    vmovd_xmm_r32 a tmp rax; vpbroadcastd a tmp tmp;
+    vpmulld a p p tmp;
+    bind_lbl a l_done
   in
 
   (* Save incoming ABI parameters into their assigned regs or stack slots *)
@@ -1733,6 +1884,7 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
   List.iter (fun b -> Hashtbl.add blk_lbls b.b_label (fresh_lbl a)) fn.fn_blocks;
 
   let emit_instr = function
+    | IConstI32 (dst, _) | IConstI64 (dst, _) when const_unused dst -> ()
     | IConstI32 (dst, imm) ->
       mov_r32_imm32 a rax imm;
       store_i32 dst rax
@@ -1784,6 +1936,24 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
     | II64ToI32 (dst, src) ->
       load_i32 rax src;
       store_i32 dst rax
+    | IBinop64 (dst, op, va, vb) when fold64_op op && const_i64_imm32 vb <> None ->
+      let k = Option.get (const_i64_imm32 vb) in
+      let cmp_set cc = load_i64 rdi va; cmp_r64_imm32 a rdi k; setcc_al a cc; movzx_r32_al a rax; store_i32 dst rax in
+      let tr = match Hashtbl.find_opt ra.gpr_reg dst with Some r -> r | None -> rax in
+      (match op with
+       | B64Add -> load_i64 tr va; if k <> 0 then add_r64_imm32 a tr k; store_i64 dst tr
+       | B64Sub -> load_i64 tr va; if k <> 0 then sub_r64_imm32 a tr k; store_i64 dst tr
+       | B64Mul -> load_i64 tr va; imul_r64_imm32 a tr tr k; store_i64 dst tr
+       | B64And -> load_i64 tr va; and_r64_imm32 a tr k; store_i64 dst tr
+       | B64Shl -> load_i64 tr va; if k land 63 <> 0 then shl_r64_imm8 a tr (k land 63); store_i64 dst tr
+       | B64Shr -> load_i64 tr va; if k land 63 <> 0 then shr_r64_imm8 a tr (k land 63); store_i64 dst tr
+       | B64CmpEq  -> cmp_set 0x94
+       | B64CmpNe  -> cmp_set 0x95
+       | B64CmpULt -> cmp_set 0x92
+       | B64CmpULe -> cmp_set 0x96
+       | B64CmpUGt -> cmp_set 0x97
+       | B64CmpUGe -> cmp_set 0x93
+       | B64UDiv | B64URem | B64Or | B64Xor -> assert false)
     | IBinop64 (dst, op, va, vb) ->
       load_i64 rdi va;
       load_i64 rsi vb;
@@ -1805,26 +1975,38 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
        | B64CmpUGt -> cmp_r64_r64 a rdi rsi; setcc_al a 0x97; movzx_r32_al a rax; store_i32 dst rax
        | B64CmpUGe -> cmp_r64_r64 a rdi rsi; setcc_al a 0x93; movzx_r32_al a rax; store_i32 dst rax)
     | IPtrAdd (dst, bp, off) ->
-      load_i64 rax bp;
-      load_i64 rcx off;
-      add_r64_r64 a rax rcx;
-      store_i64 dst rax
+      let tr = match Hashtbl.find_opt ra.gpr_reg dst with Some r -> r | None -> rax in
+      (match const_i64_imm32 off with
+       | Some k -> load_i64 tr bp; if k <> 0 then add_r64_imm32 a tr k
+       | None -> load_i64 rcx off; load_i64 tr bp; add_r64_r64 a tr rcx);
+      store_i64 dst tr
     | ILoad (dst, w, ptr, disp) ->
-      load_i64 rcx ptr;
+      let base = match Hashtbl.find_opt ra.gpr_reg ptr with
+        | Some r -> r
+        | None -> load_i64 rcx ptr; rcx
+      in
+      let tr = match Hashtbl.find_opt ra.gpr_reg dst with Some r -> r | None -> rax in
       (match w with
-       | WU8  -> movzx_r32_m8 a rax ~base:rcx ~disp; store_i32 dst rax
-       | WI8  -> movsx_r32_m8 a rax ~base:rcx ~disp; store_i32 dst rax
-       | WU16 -> movzx_r32_m16 a rax ~base:rcx ~disp; store_i32 dst rax
-       | WI16 -> movsx_r32_m16 a rax ~base:rcx ~disp; store_i32 dst rax
-       | WI32 -> mov_r32_mem a rax ~base:rcx ~disp; store_i32 dst rax
-       | WI64 -> mov_r64_mem a rax ~base:rcx ~disp; store_i64 dst rax)
+       | WU8  -> movzx_r32_m8 a tr ~base ~disp; store_i32 dst tr
+       | WI8  -> movsx_r32_m8 a tr ~base ~disp; store_i32 dst tr
+       | WU16 -> movzx_r32_m16 a tr ~base ~disp; store_i32 dst tr
+       | WI16 -> movsx_r32_m16 a tr ~base ~disp; store_i32 dst tr
+       | WI32 -> mov_r32_mem a tr ~base ~disp; store_i32 dst tr
+       | WI64 -> mov_r64_mem a tr ~base ~disp; store_i64 dst tr)
     | IStore (w, ptr, disp, v) ->
-      load_i64 rcx ptr;
+      let base = match Hashtbl.find_opt ra.gpr_reg ptr with
+        | Some r -> r
+        | None -> load_i64 rcx ptr; rcx
+      in
+      let vr = match Hashtbl.find_opt ra.gpr_reg v with
+        | Some r -> r
+        | None -> (match w with WI64 -> load_i64 rax v | _ -> load_i32 rax v); rax
+      in
       (match w with
-       | WU8 | WI8   -> load_i32 rax v; mov_m8_r8 a ~base:rcx ~disp rax
-       | WU16 | WI16 -> load_i32 rax v; mov_m16_r16 a ~base:rcx ~disp rax
-       | WI32        -> load_i32 rax v; mov_mem_r32 a ~base:rcx ~disp rax
-       | WI64        -> load_i64 rax v; mov_mem_r64 a ~base:rcx ~disp rax)
+       | WU8 | WI8   -> mov_m8_r8 a ~base ~disp vr
+       | WU16 | WI16 -> mov_m16_r16 a ~base ~disp vr
+       | WI32        -> mov_mem_r32 a ~base ~disp vr
+       | WI64        -> mov_mem_r64 a ~base ~disp vr)
     | IUnop (dst, op, src) ->
       load_i32 rdi src;
       (match op with
@@ -1833,6 +2015,27 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
        | UAbs -> call_sym a "ptlf_ext_abs"
        | UZToNat -> call_sym a "ptlf_ext_z_to_nat");
       store_i32 dst rax
+    | IBinop (dst, op, va, vb) when fold32_op op && const_i32 vb <> None ->
+      let k = Option.get (const_i32 vb) in
+      let tr = match Hashtbl.find_opt ra.gpr_reg dst with Some r -> r | None -> rax in
+      let cmp_set cc = load_i32 rdi va; cmp_r32_imm32 a rdi k; setcc_al a cc; movzx_r32_al a rax; store_i32 dst rax in
+      let arith f = load_i32 tr va; f (); store_i32 dst tr in
+      (match op with
+       | BAdd | BU32Add -> arith (fun () -> if k <> 0 then add_r32_imm32 a tr k)
+       | BSub | BU32Sub -> arith (fun () -> if k <> 0 then sub_r32_imm32 a tr k)
+       | BMul | BU32Mul -> arith (fun () -> imul_r32_imm32 a tr tr k)
+       | BAnd -> arith (fun () -> and_r32_imm32 a tr k)
+       (* shift counts are clamped at compile time exactly as in ptlf_ext_asr / _lsl / _u32_shr *)
+       | BAsr -> arith (fun () -> if k > 0 then sar_r32_imm8 a tr (min k 31))
+       | BLsl -> arith (fun () -> if k >= 32 then xor_r32_r32 a tr tr else if k > 0 then shl_r32_imm8 a tr k)
+       | BU32Shr -> arith (fun () -> if k >= 32 then xor_r32_r32 a tr tr else if k > 0 then shr_r32_imm8 a tr k)
+       | BCmpEq -> cmp_set 0x94
+       | BCmpNe -> cmp_set 0x95
+       | BCmpLt -> cmp_set 0x9C
+       | BCmpLe -> cmp_set 0x9E
+       | BCmpGt -> cmp_set 0x9F
+       | BCmpGe -> cmp_set 0x9D
+       | _ -> assert false)
     | IBinop (dst, op, va, vb) ->
       load_i32 rdi va;
       load_i32 rsi vb;
@@ -1854,10 +2057,38 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
        | BZDiv    -> call_sym a "ptlf_ext_zdiv"
        | BZMod    -> call_sym a "ptlf_ext_zmod"
        | BZPow    -> call_sym a "ptlf_ext_zpow"
-       | BAsr     -> call_sym a "ptlf_ext_asr"
-       | BLsl     -> call_sym a "ptlf_ext_lsl"
+       | BAsr ->
+         (* same result as ptlf_ext_asr: shift count clamped to [0, 31] *)
+         mov_r32_r32 a rcx rsi;
+         xor_r32_r32 a rdx rdx;
+         test_r32_r32 a rcx rcx;
+         cmovcc_r32 a 0x4C rcx rdx; (* cmovl *)
+         mov_r32_imm32 a rdx 31;
+         cmp_r32_r32 a rcx rdx;
+         cmovcc_r32 a 0x4F rcx rdx; (* cmovg *)
+         mov_r32_r32 a rax rdi;
+         sar_r32_cl a rax
+       | BLsl ->
+         (* same result as ptlf_ext_lsl: n <= 0 -> a, n >= 32 -> 0 *)
+         mov_r32_r32 a rcx rsi;
+         xor_r32_r32 a rdx rdx;
+         test_r32_r32 a rcx rcx;
+         cmovcc_r32 a 0x4C rcx rdx; (* cmovl *)
+         mov_r32_r32 a rax rdi;
+         shl_r32_cl a rax;
+         cmp_r32_imm32 a rsi 32;
+         cmovcc_r32 a 0x4D rax rdx (* cmovge *)
        | BTestBit -> call_sym a "ptlf_ext_testbit"
-       | BU32Shr  -> call_sym a "ptlf_ext_u32_shr"
+       | BU32Shr ->
+         (* same result as ptlf_ext_u32_shr: n <= 0 -> a, n >= 32 -> 0 *)
+         mov_r32_r32 a rcx rsi;
+         xor_r32_r32 a rdx rdx;
+         test_r32_r32 a rcx rcx;
+         cmovcc_r32 a 0x4C rcx rdx; (* cmovl *)
+         mov_r32_r32 a rax rdi;
+         shr_r32_cl a rax;
+         cmp_r32_imm32 a rsi 32;
+         cmovcc_r32 a 0x4D rax rdx (* cmovge *)
        | BU32Div  -> call_sym a "ptlf_ext_u32_div"
        | BU32Mod  -> call_sym a "ptlf_ext_u32_mod");
       store_i32 dst rax
@@ -1983,13 +2214,16 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           end;
           store_b256 dst 0; true
         | ("ptlf_isa_b8_mac_i8" | "ptlf_ext_isa_mac_i8_b8"), [vacc; vx; vw; vsc] ->
-          (* T1 (ptlf_simd_maddubsw_abs_sign_no_sat): exact 32-byte s8*s8 dot via vpabsb+vpsignb+vpmaddubsw+vpmaddwd *)
-          load_b256 0 vacc; load_b256 1 vx; load_b256 2 vw;
-          vpabsb a 3 1; vpsignb a 5 2 1; vpmaddubsw a 3 3 5;
-          mov_r32_imm32 a rax 0x00010001; vmovd_xmm_r32 a 4 rax; vpbroadcastd a 4 4;
-          vpmaddwd a 3 3 4;
-          load_i32 rax vsc; vmovd_xmm_r32 a 4 rax; vpbroadcastd a 4 4;
-          vpmulld a 3 3 4; vpaddd a 0 0 3; store_b256 dst 0; true
+          (* T1 (ptlf_simd_maddubsw_abs_sign_no_sat) + T5 (ptlf_simd_maddwd_scale_mac_lane) *)
+          let rx = vsrc 1 vx in
+          let rw = vsrc 2 vw in
+          vpabsb a 3 rx; vpsignb a 5 rw rx; vpmaddubsw a 3 3 5;
+          emit_pairs_times_scale ~p:3 ~tmp:4 vsc;
+          let racc = vsrc 0 vacc in
+          (match Hashtbl.find_opt ra.vec_reg dst with
+           | Some rd -> vpaddd a rd racc 3
+           | None -> vpaddd a 0 racc 3; store_b256 dst 0);
+          true
         | "ptlf_ext_m_mulhrs_s16", [va; vb] ->
           load_i32 rax va; load_i32 rcx vb;
           imul_r32_r32 a rax rcx;
@@ -2117,25 +2351,23 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           end;
           true
         | ("ptlf_isa_b8_mac2x2_i8" | "ptlf_ext_isa_mac2x2_i8_b8"), [acc; vx0; vx1; wa; wb; sc0a; sc0b; sc1a; sc1b] ->
-          (* T1 (ptlf_simd_maddubsw_abs_sign_no_sat): single-pass 32B vpmaddubsw across 2x2 tile *)
-          mov_r32_imm32 a rax 0x00010001; vmovd_xmm_r32 a 0 rax; vpbroadcastd a 0 0;
-          load_b256 1 vx0; vpabsb a 2 1;
-          load_b256 3 vx1; vpabsb a 4 3;
-          load_b256 5 wa;  load_b256 6 wb;
+          (* T1 (ptlf_simd_maddubsw_abs_sign_no_sat) + T5 (ptlf_simd_maddwd_scale_mac_lane) across 2x2 tile *)
+          let rx0 = vsrc 1 vx0 in vpabsb a 2 rx0;
+          let rx1 = vsrc 3 vx1 in vpabsb a 4 rx1;
+          let rwa = vsrc 5 wa in
+          let rwb = vsrc 6 wb in
           let emit_mac_ubsw ~acc_off ~dst_off ~x_reg ~ax_reg ~w_reg ~sc_v =
             vpsignb a 7 w_reg x_reg;
             vpmaddubsw a 7 ax_reg 7;
-            vpmaddwd a 7 7 0;
-            load_i32 rax sc_v; vmovd_xmm_r32 a 8 rax; vpbroadcastd a 8 8;
-            vpmulld a 7 7 8;
+            emit_pairs_times_scale ~p:7 ~tmp:8 sc_v;
             vmovdqu_load a 8 ~base:rbp ~disp:(slot acc + acc_off);
             vpaddd a 7 8 7;
             vmovdqu_store a ~base:rbp ~disp:(slot dst + dst_off) 7
           in
-          emit_mac_ubsw ~acc_off:0  ~dst_off:0  ~x_reg:1 ~ax_reg:2 ~w_reg:5 ~sc_v:sc0a;
-          emit_mac_ubsw ~acc_off:32 ~dst_off:32 ~x_reg:1 ~ax_reg:2 ~w_reg:6 ~sc_v:sc0b;
-          emit_mac_ubsw ~acc_off:64 ~dst_off:64 ~x_reg:3 ~ax_reg:4 ~w_reg:5 ~sc_v:sc1a;
-          emit_mac_ubsw ~acc_off:96 ~dst_off:96 ~x_reg:3 ~ax_reg:4 ~w_reg:6 ~sc_v:sc1b;
+          emit_mac_ubsw ~acc_off:0  ~dst_off:0  ~x_reg:rx0 ~ax_reg:2 ~w_reg:rwa ~sc_v:sc0a;
+          emit_mac_ubsw ~acc_off:32 ~dst_off:32 ~x_reg:rx0 ~ax_reg:2 ~w_reg:rwb ~sc_v:sc0b;
+          emit_mac_ubsw ~acc_off:64 ~dst_off:64 ~x_reg:rx1 ~ax_reg:4 ~w_reg:rwa ~sc_v:sc1a;
+          emit_mac_ubsw ~acc_off:96 ~dst_off:96 ~x_reg:rx1 ~ax_reg:4 ~w_reg:rwb ~sc_v:sc1b;
           true
         | "ptlf_isa_b32_oracle_dot_i8", [vsign; vkeep; va] ->
           mov_r64_imm64 a rax 0x8040201008040201L;
@@ -2229,6 +2461,8 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           store_b256 dst 0; true
         | _ -> false
       in
+      if not inline_b8_handled && x86_is_inline_callee callee then
+        failwith (Printf.sprintf "%s: %s is listed in x86_inline_callees but not lowered inline" fn.fn_name callee);
       if not inline_b8_handled then begin
       let dst_t = vty dst in
       let dst_sz = ty_size structs dst_t in
@@ -2481,13 +2715,19 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
        | V32Slli -> vpslld_imm a 0 0 imm);
       store_b256 dst 0
     | IB256LoadU (dst, ptr) ->
-      load_i64 rcx ptr;
-      vmovdqu_load a 0 ~base:rcx ~disp:0;
-      store_b256 dst 0
+      let base = match Hashtbl.find_opt ra.gpr_reg ptr with
+        | Some r -> r
+        | None -> load_i64 rcx ptr; rcx
+      in
+      (match Hashtbl.find_opt ra.vec_reg dst with
+       | Some rd -> vmovdqu_load a rd ~base ~disp:0
+       | None -> vmovdqu_load a 0 ~base ~disp:0; store_b256 dst 0)
     | IB256StoreU (ptr, src) ->
-      load_i64 rcx ptr;
-      load_b256 0 src;
-      vmovdqu_store a ~base:rcx ~disp:0 0
+      let base = match Hashtbl.find_opt ra.gpr_reg ptr with
+        | Some r -> r
+        | None -> load_i64 rcx ptr; rcx
+      in
+      vmovdqu_store a ~base ~disp:0 (vsrc 0 src)
   in
 
   let emit_epilogue () =
