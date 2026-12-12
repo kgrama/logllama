@@ -3834,10 +3834,13 @@ let emit_fast_hot_fn (isa : x86_isa) (a : asm) (name : string) : sym option =
     vmovdqu_store a ~base:rsp ~disp:32 1;
     jmp_lbl a l_after_mirror;
     bind_lbl a l_len_lt32;
-    mov_r64_r64 a rdi rsp;
-    mov_r64_mem a rsi ~base:rsp ~disp:200;
-    mov_r64_r64 a rdx r15;
-    call_sym a "ptlf_mirror_sign32_p16";
+    mov_r64_r64 a rdi r12;
+    mov_r64_r64 a rsi r13;
+    mov_r64_r64 a rdx r14;
+    mov_r64_mem a rcx ~base:rsp ~disp:200;
+    mov_r64_r64 a r8  r15;
+    call_sym a "ptlf_rot32_to_m9_act_tail";
+    jmp_lbl a l_ret;
     bind_lbl a l_after_mirror;
     (* r_max = ptlf_p16_max_r_vec_simd(tmp, 32) *)
     mov_r64_r64 a rdi rsp;

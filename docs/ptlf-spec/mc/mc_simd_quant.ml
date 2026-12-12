@@ -196,13 +196,85 @@ let simd_quant_funcs () : func list = [
                     st b WU16 (ptr_idx2 b rot32 i) 0 code))));
       term b TRetVoid | _ -> assert false);
 
+  (* Binary block-diagonal Hadamard on fx[0..len-1] for 0 < len < 32 (ptlf_hadamard.v):
+     splits len into disjoint power-of-2 blocks (16, 8, 4, 2, 1), scales each H_{2^k}
+     by sqrt(32 / 2^k) so T^T T = 32*I_len, and leaves fx[len..31] strictly 0. *)
+  def_fn "ptlf_fwht_block_diag_i32" [("fx", TPtr); ("len", TI64)] TVoid
+    (fun b -> function [fx; len] ->
+      let fwht_sub off m =
+        let rec stage s =
+          if s < m then begin
+            let step = s * 2 in
+            for_u64 b (c64 b 0) (c64 b m) (c64 b step) (fun i ->
+              for_u64 b (c64 b 0) (c64 b s) (c64 b 1) (fun j ->
+                let p0 = ptr_idx4 b fx (bin64 b B64Add off (bin64 b B64Add i j)) in
+                let p1 = ptr_idx4 b fx (bin64 b B64Add off (bin64 b B64Add (bin64 b B64Add i j) (c64 b s))) in
+                let va = ld b WI32 p0 0 in
+                let vb = ld b WI32 p1 0 in
+                st b WI32 p0 0 (bin b BAdd va vb);
+                st b WI32 p1 0 (bin b BSub va vb)));
+            stage step
+          end
+        in
+        stage 1
+      in
+      let scale_sqrt2_sh v sh half_i =
+        let neg = bin b BCmpLt v (c32 b 0) in
+        let av = i32_to_i64z b (unop b UAbs v) in
+        let prod = bin64 b B64Add (bin64 b B64Mul av (c64 b 46341)) (c64 b half_i) in
+        let q = i64_to_i32 b (bin64 b B64Shr prod (c64 b sh)) in
+        let out = vreg b TI32 in
+        if_else b neg (fun () -> mov b out (unop b UNeg q)) (fun () -> mov b out q);
+        out
+      in
+      let off = vreg b TI64 in mov b off (c64 b 0);
+      (* Bit 4: m = 16, scale = sqrt(2) = 46341 / 32768 *)
+      if_then b (bin64 b B64CmpNe (bin64 b B64And len (c64 b 16)) (c64 b 0)) (fun () ->
+        fwht_sub off 16;
+        for_u64 b (c64 b 0) (c64 b 16) (c64 b 1) (fun i ->
+          let p = ptr_idx4 b fx (bin64 b B64Add off i) in
+          st b WI32 p 0 (scale_sqrt2_sh (ld b WI32 p 0) 15 16384));
+        mov b off (bin64 b B64Add off (c64 b 16)));
+      (* Bit 3: m = 8, scale = 2 (exact << 1) *)
+      if_then b (bin64 b B64CmpNe (bin64 b B64And len (c64 b 8)) (c64 b 0)) (fun () ->
+        fwht_sub off 8;
+        for_u64 b (c64 b 0) (c64 b 8) (c64 b 1) (fun i ->
+          let p = ptr_idx4 b fx (bin64 b B64Add off i) in
+          st b WI32 p 0 (bin b BLsl (ld b WI32 p 0) (c32 b 1)));
+        mov b off (bin64 b B64Add off (c64 b 8)));
+      (* Bit 2: m = 4, scale = 2*sqrt(2) = 46341 / 16384 *)
+      if_then b (bin64 b B64CmpNe (bin64 b B64And len (c64 b 4)) (c64 b 0)) (fun () ->
+        fwht_sub off 4;
+        for_u64 b (c64 b 0) (c64 b 4) (c64 b 1) (fun i ->
+          let p = ptr_idx4 b fx (bin64 b B64Add off i) in
+          st b WI32 p 0 (scale_sqrt2_sh (ld b WI32 p 0) 14 8192));
+        mov b off (bin64 b B64Add off (c64 b 4)));
+      (* Bit 1: m = 2, scale = 4 (exact << 2) *)
+      if_then b (bin64 b B64CmpNe (bin64 b B64And len (c64 b 2)) (c64 b 0)) (fun () ->
+        fwht_sub off 2;
+        for_u64 b (c64 b 0) (c64 b 2) (c64 b 1) (fun i ->
+          let p = ptr_idx4 b fx (bin64 b B64Add off i) in
+          st b WI32 p 0 (bin b BLsl (ld b WI32 p 0) (c32 b 2)));
+        mov b off (bin64 b B64Add off (c64 b 2)));
+      (* Bit 0: m = 1, scale = 4*sqrt(2) = 46341 / 8192 *)
+      if_then b (bin64 b B64CmpNe (bin64 b B64And len (c64 b 1)) (c64 b 0)) (fun () ->
+        let p = ptr_idx4 b fx off in
+        st b WI32 p 0 (scale_sqrt2_sh (ld b WI32 p 0) 13 4096));
+      term b TRetVoid | _ -> assert false);
+
   def_fn "ptlf_pad_rot32_exact" [("rot32", TPtr); ("src", TPtr); ("len", TI64)] TVoid
     (fun b -> function [rot32; src; len] ->
       if_else b (bin64 b B64CmpEq len (c64 b 0))
         (fun () -> zero_mem b rot32 (c64 b 64))
         (fun () ->
           let tmp = alloca b 64 in
-          callv b "ptlf_mirror_sign32_p16" [tmp; src; len];
+          let is_tail = bin64 b B64CmpULt len (c64 b 32) in
+          if_else b is_tail
+            (fun () ->
+              zero_mem b tmp (c64 b 64);
+              for_u64 b (c64 b 0) len (c64 b 1) (fun i ->
+                st b WU16 (ptr_idx2 b tmp i) 0 (ld b WU16 (ptr_idx2 b src i) 0)))
+            (fun () -> callv b "ptlf_mirror_sign32_p16" [tmp; src; c64 b 32]);
           let r_max = call b TI32 "ptlf_p16_max_r_vec_simd" [tmp; c64 b 32] in
           if_else b (bin b BCmpEq r_max (c32 b 0))
             (fun () -> zero_mem b rot32 (c64 b 64))
@@ -211,12 +283,9 @@ let simd_quant_funcs () : func list = [
               let q_out = bin b BSub (bin b BSub q_max_u (c32 b 64)) (c32 b 3) in
               let fx = alloca b 128 in
               callv b "ptlf_decode_rot_fx_exact_vec_simd" [fx; tmp; c64 b 32; q_max_u; c32 b 0];
-              callv b "ptlf_fwht32_i32_simd" [fx];
-              let sc = vreg b TI32 in mov b sc (c32 b 16384);
-              if_then b (bin64 b B64CmpULt len (c64 b 32)) (fun () ->
-                let n16 = call b TI32 "p16_of_pos_int" [i64_to_i32 b len] in
-                let d32 = call b TI32 "p16_of_pos_int" [c32 b 32] in
-                mov b sc (call b TI32 "p16_sqrt" [call b TI32 "p16_div" [n16; d32]]));
+              if_else b is_tail
+                (fun () -> callv b "ptlf_fwht_block_diag_i32" [fx; len])
+                (fun () -> callv b "ptlf_fwht32_i32_simd" [fx]);
               for_u64 b (c64 b 0) (c64 b 32) (c64 b 1) (fun i ->
                 let v = ld b WI32 (ptr_idx4 b fx i) 0 in
                 if_else b (bin b BCmpEq v (c32 b 0))
@@ -224,9 +293,7 @@ let simd_quant_funcs () : func list = [
                   (fun () ->
                     let neg = bin b BCmpLt v (c32 b 0) in
                     let mag = unop b UAbs v in
-                    let code = vreg b TI32 in
-                    mov b code (call b TI32 "p16_encode_mant" [neg; q_out; call b TI32 "ptlf_ext_m_mul_32_div_49" [mag]]);
-                    if_then b (bin b BCmpNe sc (c32 b 16384)) (fun () -> mov b code (call b TI32 "p16_mul" [code; sc]));
+                    let code = call b TI32 "p16_encode_mant" [neg; q_out; call b TI32 "ptlf_ext_m_mul_32_div_49" [mag]] in
                     st b WU16 (ptr_idx2 b rot32 i) 0 code))));
       term b TRetVoid | _ -> assert false);
 
@@ -265,7 +332,7 @@ let simd_quant_funcs () : func list = [
                   done)));
       term b TRetVoid | _ -> assert false);
 
-  def_fn "ptlf_rot32_to_m9_act_simd" [("dst_u32", TPtr); ("dst_i16", TPtr); ("out_sc", TPtr); ("src", TPtr); ("len", TI64)] TVoid
+  def_fn "ptlf_rot32_to_m9_act_tail" [("dst_u32", TPtr); ("dst_i16", TPtr); ("out_sc", TPtr); ("src", TPtr); ("len", TI64)] TVoid
     (fun b -> function [dst_u32; dst_i16; out_sc; src; len] ->
       let zero_out () =
         if_then b (bin64 b B64CmpNe dst_u32 (c64 b 0)) (fun () ->
@@ -276,21 +343,20 @@ let simd_quant_funcs () : func list = [
       in
       if_else b (bin64 b B64CmpEq len (c64 b 0)) zero_out (fun () ->
         let tmp = alloca b 64 in
-        callv b "ptlf_mirror_sign32_p16" [tmp; src; len];
+        zero_mem b tmp (c64 b 64);
+        for_u64 b (c64 b 0) len (c64 b 1) (fun i ->
+          st b WU16 (ptr_idx2 b tmp i) 0 (ld b WU16 (ptr_idx2 b src i) 0));
         let r_max = call b TI32 "ptlf_p16_max_r_vec_simd" [tmp; c64 b 32] in
         if_else b (bin b BCmpEq r_max (c32 b 0)) zero_out (fun () ->
           let q_max_u = bin b BU32Shr r_max (c32 b 8) in
           let q_max = bin b BSub q_max_u (c32 b 64) in
           let fx = alloca b 128 in
           callv b "ptlf_decode_rot_fx_vec_simd" [fx; tmp; c64 b 32; q_max_u];
-          let vfx = call b (TStruct "b32_i32_t") "ptlf_ext_isa_fwht32_b32" [load_b32_i32 b fx] in
+          callv b "ptlf_fwht_block_diag_i32" [fx; len];
+          let vfx = load_b32_i32 b fx in
           let max_abs = call b TI32 "ptlf_ext_isa_max_abs_b32" [vfx] in
           if_else b (bin b BCmpEq max_abs (c32 b 0)) zero_out (fun () ->
-            let sc = vreg b TI32 in
-            mov b sc (call b TI32 "p16_encode_mant" [c32 b 0; bin b BSub q_max (c32 b 3); bin b BLsl max_abs (c32 b 11)]);
-            if_then b (bin64 b B64CmpULt len (c64 b 32)) (fun () ->
-              let pad = call b TI32 "p16_sqrt" [call b TI32 "p16_div" [call b TI32 "p16_of_pos_int" [i64_to_i32 b len]; call b TI32 "p16_of_pos_int" [c32 b 32]]] in
-              mov b sc (call b TI32 "p16_mul" [sc; pad]));
+            let sc = call b TI32 "p16_encode_mant" [c32 b 0; bin b BSub q_max (c32 b 3); bin b BLsl max_abs (c32 b 11)] in
             st b WU16 out_sc 0 sc;
             let rec_v = call b TI32 "ptlf_ext_m_quant_lin_rec" [c32 b 9; max_abs] in
             let vq = call b (TStruct "b32_i32_t") "ptlf_ext_isa_quant32_signed_b32" [vfx; c32 b 511; rec_v; c32 b 0] in
@@ -300,6 +366,41 @@ let simd_quant_funcs () : func list = [
               let qv = alloca b 128 in
               store_b32_i32 b qv vq;
               callv b "ptlf_pack_poly_blk_u32" [dst_u32; qv; c32 b 9]))));
+      term b TRetVoid | _ -> assert false);
+
+  def_fn "ptlf_rot32_to_m9_act_simd" [("dst_u32", TPtr); ("dst_i16", TPtr); ("out_sc", TPtr); ("src", TPtr); ("len", TI64)] TVoid
+    (fun b -> function [dst_u32; dst_i16; out_sc; src; len] ->
+      if_else b (bin64 b B64CmpULt len (c64 b 32))
+        (fun () -> callv b "ptlf_rot32_to_m9_act_tail" [dst_u32; dst_i16; out_sc; src; len])
+        (fun () ->
+          let zero_out () =
+            if_then b (bin64 b B64CmpNe dst_u32 (c64 b 0)) (fun () ->
+              let zqv = alloca b 128 in zero_mem b zqv (c64 b 128);
+              callv b "ptlf_pack_poly_blk_u32" [dst_u32; zqv; c32 b 9]);
+            if_then b (bin64 b B64CmpNe dst_i16 (c64 b 0)) (fun () -> zero_mem b dst_i16 (c64 b 64));
+            st b WU16 out_sc 0 (c32 b 0)
+          in
+          let tmp = alloca b 64 in
+          callv b "ptlf_mirror_sign32_p16" [tmp; src; c64 b 32];
+          let r_max = call b TI32 "ptlf_p16_max_r_vec_simd" [tmp; c64 b 32] in
+          if_else b (bin b BCmpEq r_max (c32 b 0)) zero_out (fun () ->
+            let q_max_u = bin b BU32Shr r_max (c32 b 8) in
+            let q_max = bin b BSub q_max_u (c32 b 64) in
+            let fx = alloca b 128 in
+            callv b "ptlf_decode_rot_fx_vec_simd" [fx; tmp; c64 b 32; q_max_u];
+            let vfx = call b (TStruct "b32_i32_t") "ptlf_ext_isa_fwht32_b32" [load_b32_i32 b fx] in
+            let max_abs = call b TI32 "ptlf_ext_isa_max_abs_b32" [vfx] in
+            if_else b (bin b BCmpEq max_abs (c32 b 0)) zero_out (fun () ->
+              let sc = call b TI32 "p16_encode_mant" [c32 b 0; bin b BSub q_max (c32 b 3); bin b BLsl max_abs (c32 b 11)] in
+              st b WU16 out_sc 0 sc;
+              let rec_v = call b TI32 "ptlf_ext_m_quant_lin_rec" [c32 b 9; max_abs] in
+              let vq = call b (TStruct "b32_i32_t") "ptlf_ext_isa_quant32_signed_b32" [vfx; c32 b 511; rec_v; c32 b 0] in
+              if_then b (bin64 b B64CmpNe dst_i16 (c64 b 0)) (fun () ->
+                store_b32_i16 b dst_i16 (call b (TStruct "b32_i16_t") "ptlf_ext_isa_pack_i32_to_i16_b32" [vq]));
+              if_then b (bin64 b B64CmpNe dst_u32 (c64 b 0)) (fun () ->
+                let qv = alloca b 128 in
+                store_b32_i32 b qv vq;
+                callv b "ptlf_pack_poly_blk_u32" [dst_u32; qv; c32 b 9]))));
       term b TRetVoid | _ -> assert false);
 
   def_fn "ptlf_quant32_exact_b8_all" [("qv", TPtr); ("fx", TPtr); ("max_abs", TI32); ("B", TI32)] TVoid
@@ -333,22 +434,25 @@ let simd_quant_funcs () : func list = [
       in
       if_else b (bin64 b B64CmpEq len (c64 b 0)) zero_out (fun () ->
         let tmp = alloca b 64 in
-        callv b "ptlf_mirror_sign32_p16" [tmp; src; len];
+        let is_tail = bin64 b B64CmpULt len (c64 b 32) in
+        if_else b is_tail
+          (fun () ->
+            zero_mem b tmp (c64 b 64);
+            for_u64 b (c64 b 0) len (c64 b 1) (fun i ->
+              st b WU16 (ptr_idx2 b tmp i) 0 (ld b WU16 (ptr_idx2 b src i) 0)))
+          (fun () -> callv b "ptlf_mirror_sign32_p16" [tmp; src; c64 b 32]);
         let r_max = call b TI32 "ptlf_p16_max_r_vec_simd" [tmp; c64 b 32] in
         if_else b (bin b BCmpEq r_max (c32 b 0)) zero_out (fun () ->
           let q_max_u = bin b BU32Shr r_max (c32 b 8) in
           let q_max = bin b BSub q_max_u (c32 b 64) in
           let fx = alloca b 128 in
           callv b "ptlf_decode_rot_fx_exact_vec_simd" [fx; tmp; c64 b 32; q_max_u; c32 b 0];
-          callv b "ptlf_fwht32_i32_simd" [fx];
+          if_else b is_tail
+            (fun () -> callv b "ptlf_fwht_block_diag_i32" [fx; len])
+            (fun () -> callv b "ptlf_fwht32_i32_simd" [fx]);
           let max_abs = call b TI32 "ptlf_ext_isa_max_abs_b32" [load_b32_i32 b fx] in
           if_else b (bin b BCmpEq max_abs (c32 b 0)) zero_out (fun () ->
-            let pad = vreg b TI32 in mov b pad (c32 b 16384);
-            if_then b (bin64 b B64CmpULt len (c64 b 32)) (fun () ->
-              mov b pad (call b TI32 "p16_sqrt" [call b TI32 "p16_div" [call b TI32 "p16_of_pos_int" [i64_to_i32 b len]; call b TI32 "p16_of_pos_int" [c32 b 32]]]));
-            let sc = vreg b TI32 in
-            mov b sc (call b TI32 "p16_encode_mant" [c32 b 0; bin b BSub q_max (c32 b 3); call b TI32 "ptlf_ext_m_mul_32_div_49" [max_abs]]);
-            if_then b (bin64 b B64CmpULt len (c64 b 32)) (fun () -> mov b sc (call b TI32 "p16_mul" [sc; pad]));
+            let sc = call b TI32 "p16_encode_mant" [c32 b 0; bin b BSub q_max (c32 b 3); call b TI32 "ptlf_ext_m_mul_32_div_49" [max_abs]] in
             st b WU16 out_sc 0 sc;
             let qv = alloca b 128 in
             callv b "ptlf_quant32_exact_b8_all" [qv; fx; max_abs; bpw];
@@ -364,9 +468,7 @@ let simd_quant_funcs () : func list = [
                   (fun () ->
                     let neg = bin b BCmpLt rfx (c32 b 0) in
                     let rmag = unop b UAbs rfx in
-                    let rc = vreg b TI32 in
-                    mov b rc (call b TI32 "p16_encode_mant" [neg; bin b BSub q_max (c32 b 3); call b TI32 "ptlf_ext_m_mul_32_div_49" [rmag]]);
-                    if_then b (bin64 b B64CmpULt len (c64 b 32)) (fun () -> mov b rc (call b TI32 "p16_mul" [rc; pad]));
+                    let rc = call b TI32 "p16_encode_mant" [neg; bin b BSub q_max (c32 b 3); call b TI32 "ptlf_ext_m_mul_32_div_49" [rmag]] in
                     st b WU16 (ptr_idx2 b out_res i) 0 rc))))));
       term b TRetVoid | _ -> assert false);
 

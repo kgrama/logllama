@@ -1772,10 +1772,9 @@ let emit_fast_hot_fn (isa : aarch64_isa) (a : asm) (name : string) : sym option 
     done;
     b_lbl a l_after_m;
     bind_lbl a l_lt32;
-    mov_sp_x a x0 sp;
-    mov_x a x1 22;
-    mov_x a x2 23;
-    bl_sym a "ptlf_mirror_sign32_p16";
+    mov_x a x0 19; mov_x a x1 20; mov_x a x2 21; mov_x a x3 22; mov_x a x4 23;
+    bl_sym a "ptlf_rot32_to_m9_act_tail";
+    b_lbl a l_ret;
     bind_lbl a l_after_m;
     mov_sp_x a x0 sp;
     movz_x a x1 32 0;
