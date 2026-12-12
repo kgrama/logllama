@@ -950,10 +950,20 @@ let compile_func (a : asm) (structs : (string, struct_def) Hashtbl.t) (fn : func
     List.iteri (fun ii ins ->
       let g_saves = match Hashtbl.find_opt ra.call_save_gpr (bi, ii) with Some l -> l | None -> [] in
       let v_saves = match Hashtbl.find_opt ra.call_save_vec (bi, ii) with Some l -> l | None -> [] in
-      List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); str_x_0 a r x11) g_saves;
+      List.iter (fun (v, r) ->
+        lea_base_disp a x11 x29 (slot v);
+        match vty v with
+        | TI32 -> str_w_0 a r x11
+        | _ -> str_x_0 a r x11
+      ) g_saves;
       List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); str_q_0 a r x11) v_saves;
       emit_instr ins;
-      List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); ldr_x_0 a r x11) g_saves;
+      List.iter (fun (v, r) ->
+        lea_base_disp a x11 x29 (slot v);
+        match vty v with
+        | TI32 -> ldr_w_0 a r x11
+        | _ -> ldr_x_0 a r x11
+      ) g_saves;
       List.iter (fun (v, r) -> lea_base_disp a x11 x29 (slot v); ldr_q_0 a r x11) v_saves
     ) blk.b_instrs;
     match blk.b_term with

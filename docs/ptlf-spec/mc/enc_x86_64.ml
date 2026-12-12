@@ -2004,14 +2004,22 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
     List.iteri (fun ii ins ->
       let g_saves = match Hashtbl.find_opt ra.call_save_gpr (bi, ii) with Some l -> l | None -> [] in
       let v_saves = match Hashtbl.find_opt ra.call_save_vec (bi, ii) with Some l -> l | None -> [] in
-      List.iter (fun (v, r) -> mov_mem_r64 a ~base:rbp ~disp:(slot v) r) g_saves;
+      List.iter (fun (v, r) ->
+        match vty v with
+        | TI32 -> mov_mem_r32 a ~base:rbp ~disp:(slot v) r
+        | _ -> mov_mem_r64 a ~base:rbp ~disp:(slot v) r
+      ) g_saves;
       List.iter (fun (v, r) ->
         match vty v with
         | TB256 -> vmovdqu_store a ~base:rbp ~disp:(slot v) r
         | _ -> vec_store ~base:rbp ~disp:(slot v) r
       ) v_saves;
       emit_instr ins;
-      List.iter (fun (v, r) -> mov_r64_mem a r ~base:rbp ~disp:(slot v)) g_saves;
+      List.iter (fun (v, r) ->
+        match vty v with
+        | TI32 -> mov_r32_mem a r ~base:rbp ~disp:(slot v)
+        | _ -> mov_r64_mem a r ~base:rbp ~disp:(slot v)
+      ) g_saves;
       List.iter (fun (v, r) ->
         match vty v with
         | TB256 -> vmovdqu_load a r ~base:rbp ~disp:(slot v)
