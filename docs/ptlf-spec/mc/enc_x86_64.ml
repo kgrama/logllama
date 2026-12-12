@@ -2180,6 +2180,36 @@ let compile_func (isa : x86_isa) (a : asm) (structs : (string, struct_def) Hasht
           vpshufd_128 a 1 0 78; vpaddd_128 a 0 0 1;
           vpshufd_128 a 1 0 177; vpaddd_128 a 0 0 1;
           vmovd_r32_xmm a rax 0; store_i32 dst rax; true
+        | "ptlf_ext_isa_wsum_v_i16_mac_b32", [vacc; vv; vpr] ->
+          load_i32 rax vpr; vmovd_xmm_r32 a 0 rax; vpbroadcastd a 0 0;
+          vmovdqu_load a 1 ~base:rbp ~disp:(slot vv);
+          vpmovsxwd a 2 1; vpmulld a 2 2 0;
+          vmovdqu_load a 3 ~base:rbp ~disp:(slot vacc);
+          vpaddd a 2 3 2; vmovdqu_store a ~base:rbp ~disp:(slot dst) 2;
+          vextracti128 a 2 1 1; vpmovsxwd a 2 2; vpmulld a 2 2 0;
+          vmovdqu_load a 3 ~base:rbp ~disp:(slot vacc + 32);
+          vpaddd a 2 3 2; vmovdqu_store a ~base:rbp ~disp:(slot dst + 32) 2;
+          vmovdqu_load a 1 ~base:rbp ~disp:(slot vv + 32);
+          vpmovsxwd a 2 1; vpmulld a 2 2 0;
+          vmovdqu_load a 3 ~base:rbp ~disp:(slot vacc + 64);
+          vpaddd a 2 3 2; vmovdqu_store a ~base:rbp ~disp:(slot dst + 64) 2;
+          vextracti128 a 2 1 1; vpmovsxwd a 2 2; vpmulld a 2 2 0;
+          vmovdqu_load a 3 ~base:rbp ~disp:(slot vacc + 96);
+          vpaddd a 2 3 2; vmovdqu_store a ~base:rbp ~disp:(slot dst + 96) 2;
+          true
+        | "ptlf_ext_isa_sra_add_b32", [vtot; vacc; vsh] ->
+          load_i32 rax vsh;
+          xor_r32_r32 a rdx rdx; test_r32_r32 a rax rax; cmovcc_r32 a 0x48 rax rdx;
+          vmovd_xmm_r32 a 0 rax;
+          for k = 0 to 3 do
+            let off = k * 32 in
+            vmovdqu_load a 1 ~base:rbp ~disp:(slot vtot + off);
+            vmovdqu_load a 2 ~base:rbp ~disp:(slot vacc + off);
+            vpsrad_xmm a 2 2 0;
+            vpaddd a 1 1 2;
+            vmovdqu_store a ~base:rbp ~disp:(slot dst + off) 1
+          done;
+          true
         | _ -> false
       in
       if not inline_b8_handled then begin
